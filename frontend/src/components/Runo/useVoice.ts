@@ -5,19 +5,21 @@ import type { Chat } from './useChats'
 import { useWakeVoice } from './useWakeVoice'
 import { createVoiceSession, type VoiceSnapshot, type VoiceSubmit } from './voiceSession'
 
-// Standby recognition, one-shot dictation and playback never own audio
-// simultaneously. An explicit send is still required after dictation.
+// The orb, capsule and chat share one session. The recorder is reserved for
+// hosts without working speech recognition and only runs on manual input.
 export function useVoice(options: {
   standby: boolean
   inChat: boolean
   chat: Chat
   open: () => void
-  append: (text: string) => void
+  finish: (showChat: boolean) => void
   submit: VoiceSubmit
   report: (reason: string) => void
+  onInterim?: (interim: string) => void
 }) {
   const [state, setState] = useState<VoiceState>('idle')
   const [key, reset] = useState(0)
+  const [fallback, setFallback] = useState(false)
   const [quick, setQuick] = useState(false)
   const mic = useRef<HTMLButtonElement>(null)
   const [read, setRead] = useState(false)
@@ -28,10 +30,14 @@ export function useVoice(options: {
   useLayoutEffect(() => { latest.current = options })
   const [snapshot, publish] = useState<VoiceSnapshot>({ phase: 'idle', interim: '' })
   const [session] = useState(() => createVoiceSession(
-    (text, signal) => latest.current.submit(text, signal), publish, reason => latest.current.report(reason),
+    (text, signal) => latest.current.submit(text, signal), publish, (reason, useRecorder) => {
+      if (useRecorder) setFallback(true)
+      latest.current.report(reason)
+    }, showChat => latest.current.finish(showChat),
+    interim => latest.current.onInterim?.(interim),
   ))
   const active = snapshot.phase !== 'idle'
-  const liveSupported = supported && !!getSpeechCtor()
+  const available = !fallback && !!getSpeechCtor()
   const previous = useRef({ chat, active })
   useLayoutEffect(() => session.stop, [session, chat.id, inChat])
 
@@ -61,12 +67,15 @@ export function useVoice(options: {
     setState(next)
     if (next === 'idle' || next === 'transcribing') setQuick(false)
   }, [])
-  function activate(command = '') {
+  function activate() {
     options.open()
-    if (command) options.append(command)
+    if (available) session.start('')
     else setQuick(true)
   }
-  const wake = useWakeVoice(options.standby && !recording && !active, activate)
+  const wake = useWakeVoice(options.standby && !recording && !active, command => {
+    options.open()
+    session.start(command)
+  })
   useEffect(() => {
     if (!quick) return
     // Let the standby recognizer release its input before opening a new one.
@@ -88,15 +97,21 @@ export function useVoice(options: {
   return {
     state, recording, wake, cancel, activate, key, supported, read, toggleRead: () => setRead(v => !v),
     live: {
-      ...snapshot, active, supported: liveSupported, stop: session.stop, interrupt: session.interrupt,
+      ...snapshot, active, supported: available, stop: session.stop, interrupt: session.interrupt,
       start: () => {
-        if (liveSupported && inChat && !recording && !document.hidden) session.start()
+        if (!available || recording || document.hidden) return
+        if (inChat && supported) session.start()
+        else activate()
       },
     },
     finish: () => state === 'listening' ? mic.current?.click() : cancel(),
     micProps: {
       buttonRef: mic, onStateChange,
-      onTranscript: options.append,
+      onTranscript: (text: string) => {
+        if (document.hidden || !text.trim()) return
+        latest.current.open()
+        session.start(text.trim())
+      },
       onError: (reason: string) => { setQuick(false); options.report(reason) },
     },
   }

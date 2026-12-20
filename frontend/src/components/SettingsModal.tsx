@@ -745,13 +745,16 @@ export const SettingsModal: React.FC<Props> = ({
                           onChange={(e) =>
                             setCfg({
                               ...cfg,
-                              ai_realtime_provider: e.target.value as 'pragmatic' | 'openai_realtime' | 'gemini_live',
+                              ai_realtime_provider: e.target.value as GlobalConfig['ai_realtime_provider'],
                             })
                           }
                         >
+                          <option value="hybrid_stream">{tr('混合流式双速引擎（边说边做 · 推荐）', 'Hybrid Stream (Mid-sentence Reflex)')}</option>
                           <option value="pragmatic">{tr('Pragmatic（本地 VAD + 省钱）', 'Pragmatic (Local VAD)')}</option>
-                          <option value="openai_realtime">{tr('OpenAI Realtime（全双工）', 'OpenAI Realtime WS')}</option>
-                          <option value="gemini_live">{tr('Gemini Live（多模态流）', 'Gemini Live WS')}</option>
+                          <option value="modular_stream">{tr('Rust VAD + 独立极速 ASR/TTS', 'Rust VAD + Independent ASR/TTS')}</option>
+                          <option value="openai_realtime">{tr('OpenAI Realtime（原生全双工）', 'OpenAI Realtime WS')}</option>
+                          <option value="gemini_live">{tr('Gemini Live（多模态双向流）', 'Gemini Live WS')}</option>
+                          <option value="local_private">{tr('纯本地离线隐私引擎（Ollama + 本地 ASR）', 'Local Private (Offline)')}</option>
                         </select>
                       </div>
                       <div className="min-w-0">

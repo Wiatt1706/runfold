@@ -13,6 +13,7 @@ from app.core.sensory_motor import get_sensory_motor
 from app.core.vision_engine import capture_to_base64_jpeg
 from app.core.web_engine import WebAccessRestricted
 from app.core.web_som import observe_web_som
+from app.engine.action_contract import ContractAssessment, verify_postconditions
 from app.engine.agent_actions import AgentActions, RejectedAction
 from app.engine.skill_cache import WebSkill
 
@@ -59,6 +60,7 @@ def run_bounded_agent(
     use_skill_cache: bool = True,
     vision_mode: str = "always",
     silent_desktop: bool = False,
+    prefer_background: bool = False,
     stream_actions: bool = False,
     model: str = "",
     window_title: str = "",
@@ -66,6 +68,8 @@ def run_bounded_agent(
     hud_fn: Optional[Callable[[str], None]] = None,
     on_action: Optional[Callable[[dict[str, Any]], None]] = None,
     reserve_web_action: Optional[Callable[[], None]] = None,
+    safety_gate: Optional[Callable[[ContractAssessment], tuple[bool, str]]] = None,
+    ghost_cursor_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict[str, Any]:
     """Execute a bounded Observe -> Think -> Act -> Verify loop against the live browser or desktop."""
     goal_text = str(goal or "").strip()
@@ -128,9 +132,11 @@ def run_bounded_agent(
         allow_pool=allow_pool_access,
         reserve_web_action=reserve_web_action,
         log=log,
-        include_uia=(not is_web and v_mode == "structure_first"),
+        include_uia=(not is_web and (v_mode == "structure_first" or silent_desktop)),
         silent_desktop=silent_desktop,
         allow_vision_escalation=(v_mode == "structure_first"),
+        safety_gate=safety_gate,
+        ghost_cursor_cb=ghost_cursor_cb,
     )
     skill = None
     if is_web and use_skill_cache and not success_criteria.strip():
@@ -197,7 +203,7 @@ def run_bounded_agent(
             hud_fn(f"🤖 AI 第 {step_idx}/{cap} 步 · {name}")
         if on_action:
             on_action({"step": step_idx, "tool": name, "ok": bool(res.get("ok")), "error": res.get("error", "")})
-        history_log.append({"step": step_idx, "tool": name, "args": args, "result": res})
+        history_log.append({"step": step_idx, "tool": name, "args": args, "result": res, "_pre_frame": frame})
         return res, None
 
     # An observation or provider failure after input is ambiguous. A retry of the
@@ -231,9 +237,21 @@ def run_bounded_agent(
                     sig = hashlib.blake2s(frame["data_url"].encode(), digest_size=16).hexdigest()
                     frame["signature"] = sig
                 else:
-                    frame = get_sensory_motor().observe_desktop(
-                        window_title=window_title, include_screenshot=need_vision, max_width=1440, quality=80,
-                    )
+                    try:
+                        frame = get_sensory_motor().observe_desktop(
+                            window_title=window_title,
+                            include_screenshot=need_vision,
+                            max_width=1440,
+                            quality=80,
+                            prefer_background=prefer_background,
+                        )
+                    except TypeError:
+                        frame = get_sensory_motor().observe_desktop(
+                            window_title=window_title,
+                            include_screenshot=need_vision,
+                            max_width=1440,
+                            quality=80,
+                        )
                     win = frame.get("window") or {}
                     elems = frame.get("elements") or []
                     if frame.get("data_url"):
@@ -254,6 +272,11 @@ def run_bounded_agent(
             else:
                 structure_only_steps += 1
             timings["observe_ms"] += round((time.perf_counter() - started) * 1000, 2)
+            if history_log and "_pre_frame" in history_log[-1]:
+                prev_entry = history_log[-1]
+                pre_f = prev_entry.pop("_pre_frame")
+                verdict = verify_postconditions(prev_entry["tool"], pre_f, frame, prev_entry["result"])
+                prev_entry["ensures"] = verdict.to_dict()
             stagnant_count = stagnant_count + 1 if sig == last_sig else 0
             last_sig = sig
             if stagnant_count >= stag_cap + 1:

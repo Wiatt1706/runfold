@@ -22,6 +22,7 @@ interface Props {
 const switches = [
   ['human_like', '贝塞尔拟真轨迹'],
   ['smart_pacing', tr('录制目标检查与自动等待', 'Recorded targets and auto waits')],
+  ['step_coupling', '步骤间状态耦合（前置未就绪自动补触发上一步）'],
   ['show_hud', '运行监控浮窗'],
   ['screenshot_on_error', '失败自动截屏'],
   ['failsafe_corner', '左上角急停'],
@@ -103,7 +104,7 @@ export function WorkflowSettingsModal({
               {switches.map(([key, label]) => (
                 <label key={key} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white border border-[#e4e4e7]">
                   <span>{label}</span>
-                  <Switch checked={key === 'smart_pacing' ? draft.settings[key] !== false : draft.settings[key]}
+                  <Switch checked={(key === 'smart_pacing' || key === 'step_coupling') ? draft.settings[key] !== false : draft.settings[key]}
                     onCheckedChange={value => updateSettings({ [key]: value })} />
                 </label>
               ))}

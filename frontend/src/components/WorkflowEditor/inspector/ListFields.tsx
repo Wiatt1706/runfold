@@ -120,7 +120,7 @@ export function ListFields({
         source_mode: 'web_cards',
         selector: res.selector || '',
         click_inner: res.inner_selector || '',
-        tab_index: res.tab?.index ?? p.tab_index ?? null,
+        tab_index: p.tab_index ?? null,
       })
       if ((res.empty_count || 0) > 0) {
         onNotify(
@@ -490,8 +490,9 @@ export function ListFields({
               </div>
             </div>
             {form.select('return_mode', '返回列表方式', 'none', [
-              { value: 'none', label: '使用循环体内录好的返回按钮（默认）' },
-              { value: 'close_new_tab', label: '自动关闭新开的详情页签并返回列表页' },
+              { value: 'auto', label: '智能恢复列表（自动关新开标签页 + 弹窗/详情自动后退 · 推荐）' },
+              { value: 'none', label: '使用循环体内录好的返回步骤（默认）' },
+              { value: 'close_new_tab', label: '自动关闭本轮新开的标签页并返回列表页' },
               { value: 'browser_back', label: '自动执行浏览器后退返回列表页' },
             ])}
           </details>

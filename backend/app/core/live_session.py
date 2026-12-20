@@ -14,10 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 from app.core.ai_architect import run_architect
-from app.core.ai_bridge import AIBridge, MissingModelConfig
+from app.core.ai_bridge import MissingModelConfig
+from app.core.audio_engines import synthesize_speech_flexible, transcribe_audio_flexible
 from app.core.code_sync import steps_to_python
 from app.core.intent_router import execute_control_command, match_control_command
 from app.core.runner import runner  # noqa: F401 - re-exported singleton for callers & test hooks
+from app.core.streaming_copilot import IncrementalClauseSegmenter, classify_fast_reflex, copilot_hub
 from app.core.workflow_planner import try_local_home
 
 logger = logging.getLogger(__name__)
@@ -288,6 +290,7 @@ class PragmaticLiveSession:
         self._transcribe_fn = transcribe_fn
         self._streaming_asr = streaming_asr
         self._architect_fn = architect_fn or run_architect
+        self._clause_segmenter = IncrementalClauseSegmenter()
 
     def configure_vad(
         self,
@@ -360,6 +363,22 @@ class PragmaticLiveSession:
                 events.append({"type": "partial_transcript", "text": partial})
                 if match_voice_control_command(partial) == "stop":
                     events.append(self._execute_control("stop"))
+                else:
+                    for clause in self._clause_segmenter.feed_partial(partial):
+                        events.append(copilot_hub.dispatch_clause(clause, is_partial=True))
+        return events
+
+    def feed_partial_transcript(self, partial_text: str) -> list[dict[str, Any]]:
+        """Accept interim transcripts directly from hybrid WebSpeech/streaming clients for mid-sentence execution."""
+        events: list[dict[str, Any]] = []
+        if not partial_text:
+            return events
+        if match_voice_control_command(partial_text) == "stop":
+            self._clause_segmenter.reset()
+            events.append(self._execute_control("stop"))
+            return events
+        for clause in self._clause_segmenter.feed_partial(partial_text):
+            events.append(copilot_hub.dispatch_clause(clause, is_partial=True))
         return events
 
     def flush_audio(self) -> list[dict[str, Any]]:
@@ -368,7 +387,7 @@ class PragmaticLiveSession:
     def _run_transcribe(self, wav_bytes: bytes) -> str:
         if self._transcribe_fn is not None:
             return self._transcribe_fn(wav_bytes)
-        return AIBridge().transcribe_audio(
+        return transcribe_audio_flexible(
             wav_bytes,
             filename="voice.wav",
             mime_type="audio/wav",
@@ -413,7 +432,15 @@ class PragmaticLiveSession:
 
         cmd = match_voice_control_command(prompt)
         if cmd is not None:
+            self._clause_segmenter.reset()
+            if cmd == "stop":
+                copilot_hub.abort_all(reason="voice_stop")
             return [self._execute_control(cmd)]
+
+        reflex = classify_fast_reflex(prompt)
+        if reflex is not None:
+            self._clause_segmenter.reset()
+            return [copilot_hub.execute_reflex(prompt, reflex)]
 
         local_home = try_local_home(prompt)
         if local_home is not None:
@@ -490,6 +517,7 @@ class PragmaticLiveSession:
             "source": res.get("source") or "ai",
             "route": res.get("route"),
             "reply": reply,
+            "tts": synthesize_speech_flexible(reply) if reply else None,
             "workflow": res.get("workflow"),
             "persist_suggestion": res.get("persist_suggestion"),
             "tool_trace": res.get("tool_trace") or [],

@@ -90,6 +90,11 @@ def handle_web_click(
         parent_index=card.get("index") if card else None,
         selector_candidates=candidates,
         parent_uid=str(card.get("uid", "")) if card else "",
+        action=str(p.get("action") or "click"),
+        until_selector=str(p.get("until_selector") or ""),
+        until_state=str(p.get("until_state") or "visible"),
+        until_timeout_ms=_safe_int(p.get("until_timeout_ms"), 2200),
+        until_attempts=_safe_int(p.get("until_attempts"), 3),
     )
     method = str((res or {}).get("click_method", "click"))
     if method == "force":
@@ -121,6 +126,13 @@ def handle_web_click(
         log_fn("目标疑似被遮挡，已通过滚动/悬停自动解除遮挡后点击", "info", step.id, step.name)
     if (res or {}).get("opened_new_tab"):
         log_fn("点击后已自动切换到新打开的标签页", "info", step.id, step.name)
+    if (res or {}).get("until_satisfied") and int((res or {}).get("attempts_used") or 1) > 1:
+        log_fn(
+            f"目标状态「{res.get('until_selector')}」在第 {res.get('attempts_used')} 次触发后就绪",
+            "info",
+            step.id,
+            step.name,
+        )
     return res
 
 
@@ -157,13 +169,21 @@ def handle_web_input(
     want = str(p.get("input_mode", "fill"))
     got = str((res or {}).get("input_mode") or want)
     if got != want:
-        label = "真实逐字键入" if got == "type" else got
-        log_fn(
-            f"严格反检测模式：为避免 fill/粘贴的无按键序列特征，已改为{label}",
-            "info",
-            step.id,
-            step.name,
-        )
+        if got in ("type", "insert_text") and settings.stealth_level != "strict":
+            log_fn(
+                "检测到富文本编辑器 (contenteditable)，已自动切换为真实键入以激活页面发送状态",
+                "info",
+                step.id,
+                step.name,
+            )
+        else:
+            label = "真实逐字键入" if got == "type" else got
+            log_fn(
+                f"严格反检测模式：为避免 fill/粘贴的无按键序列特征，已改为{label}",
+                "info",
+                step.id,
+                step.name,
+            )
     return res
 
 
@@ -275,6 +295,7 @@ def handle_web_switch_tab(
         match=str(p.get("match", "")),
         index=idx,
         new_url=str(p.get("new_url", "")),
+        close_current=bool(p.get("close_current", False)),
     )
 
 

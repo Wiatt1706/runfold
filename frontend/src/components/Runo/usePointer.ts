@@ -7,16 +7,22 @@ function center(button: HTMLButtonElement) {
 }
 
 // The desktop shell draws a non-interactive pointer on its own thread. Send
-// only lifecycle changes and a lease renewal, never a stream of coordinates.
-function followDesktop(button: HTMLButtonElement, reduced: boolean) {
+// only lifecycle changes, optional background AI ghost target, and a lease renewal.
+function followDesktop(button: HTMLButtonElement, reduced: boolean, ghostTarget?: [number, number] | null) {
   const update = (active: boolean) => {
     const origin = center(button).map(n => Math.round(n * devicePixelRatio))
-    void native!.invoke('pointer', { origin, active, reduced })
+    const payload: { active: boolean; origin: number[]; reduced: boolean; target?: number[] } = {
+      origin,
+      active,
+      reduced,
+    }
+    if (ghostTarget) payload.target = [Math.round(ghostTarget[0]), Math.round(ghostTarget[1])]
+    void native!.invoke('pointer', payload)
       .catch(error => console.warn('Runo pointer unavailable', error))
   }
   const release = () => update(false)
   // useRun must confirm ownership again on return to the foreground.
-  const renew = () => { if (!document.hidden) update(true) }
+  const renew = () => { if (!document.hidden || ghostTarget) update(true) }
   const timer = setInterval(renew, 4000)
   window.addEventListener('pagehide', release)
   renew()
@@ -27,11 +33,17 @@ function followDesktop(button: HTMLButtonElement, reduced: boolean) {
   }
 }
 
-// A browser tab can only dress its own pointer. Animate the offset on a
-// child so that the hotspot can follow new pointer events during the flight.
-export function usePointer(active: boolean, orb: RefObject<HTMLButtonElement>, reduced: boolean) {
+// A browser tab can dress its own pointer or render the AI Ghost Cursor directly at `ghostTarget`.
+export function usePointer(
+  active: boolean,
+  orb: RefObject<HTMLButtonElement>,
+  reduced: boolean,
+  ghostTarget?: [number, number] | null,
+) {
   const follower = useRef<HTMLDivElement>(null)
   const last = useRef<number[]>()
+  const gx = ghostTarget?.[0]
+  const gy = ghostTarget?.[1]
   useEffect(() => {
     if (native) return
     const node = follower.current!
@@ -39,8 +51,9 @@ export function usePointer(active: boolean, orb: RefObject<HTMLButtonElement>, r
     let raf = 0
     const paint = () => {
       raf = 0
-      if (!last.current || !active || !icon.naturalWidth) return
-      const [x, y] = last.current
+      const pt = gx !== undefined && gy !== undefined ? [gx, gy] : last.current
+      if (!pt || !active || !icon.naturalWidth) return
+      const [x, y] = pt
       node.style.transform = `translate3d(${x}px,${y}px,0)`
       if (node.hidden) {
         node.hidden = false
@@ -55,9 +68,13 @@ export function usePointer(active: boolean, orb: RefObject<HTMLButtonElement>, r
     const move = (e: PointerEvent) => {
       if (e.pointerType !== 'mouse') return
       last.current = [e.clientX, e.clientY]
-      if (active && !raf) raf = requestAnimationFrame(paint)
+      if (active && gx === undefined && !raf) raf = requestAnimationFrame(paint)
     }
-    const leave = () => { last.current = undefined; node.hidden = true }
+    const leave = () => {
+      if (gx !== undefined) return
+      last.current = undefined
+      node.hidden = true
+    }
     const ctrl = new AbortController()
     const { signal } = ctrl
     document.addEventListener('pointermove', move, { signal, passive: true })
@@ -71,9 +88,11 @@ export function usePointer(active: boolean, orb: RefObject<HTMLButtonElement>, r
       node.hidden = true
       icon.getAnimations().forEach(animation => animation.cancel())
     }
-  }, [active, orb, reduced])
+  }, [active, orb, reduced, gx, gy])
   useEffect(() => {
-    if (active && native && orb.current) return followDesktop(orb.current, reduced)
-  }, [active, orb, reduced])
+    if (active && native && orb.current) {
+      return followDesktop(orb.current, reduced, gx !== undefined && gy !== undefined ? [gx, gy] : null)
+    }
+  }, [active, orb, reduced, gx, gy])
   return follower
 }

@@ -1,6 +1,6 @@
 type Commands = {
-  clip: { rect: number[] }
-  pointer: { active: boolean; origin: number[]; reduced: boolean }
+  clip: { rect: number[]; shadow: boolean }
+  pointer: { active: boolean; origin: number[]; reduced: boolean; target?: number[] }
   open_studio: { models: boolean }
 }
 

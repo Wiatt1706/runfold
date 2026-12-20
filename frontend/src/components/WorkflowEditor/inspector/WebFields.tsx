@@ -1,8 +1,9 @@
 import { t as tr } from '../../../locale'
 import React from 'react'
 import Editor from '@monaco-editor/react'
-import { Globe, CheckCircle2, Loader2 } from 'lucide-react'
+import { Globe, CheckCircle2, Loader2, Crosshair, X } from 'lucide-react'
 import { SimpleSelect } from '../../ui/select'
+import { Switch } from '../../ui/switch'
 import type { StepFields } from './useStepFields'
 import { CleanFields } from './CleanFields'
 
@@ -85,6 +86,60 @@ export function WebFields({
             </button>
           </div>
           {!p.selector && form.text('selector', '元素选择器', '', { placeholder: '点击上方「拾取元素」自动生成' })}
+          {step.type === 'web_click' && (
+            <div className="space-y-2.5">
+              {form.select('action', '触发动作', 'click', [
+                { value: 'click', label: '点击元素（默认）' },
+                { value: 'hover', label: '仅鼠标悬停（展开「筛选」等悬停下拉菜单）' },
+              ])}
+              <div className="p-2.5 rounded-xl bg-[#fafafa] border border-[#eceef2] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#334155]">点击后确认目标状态（未出现自动补点）</span>
+                  {p.until_selector ? (
+                    <button
+                      type="button"
+                      onClick={() => updateParam('until_selector', '')}
+                      className="text-[10.5px] text-[#71717a] hover:text-[#dc2626] flex items-center gap-0.5"
+                    >
+                      <X className="w-3 h-3" /> 关闭
+                    </button>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    className="af-input font-mono text-xs flex-1"
+                    value={p.until_selector ?? ''}
+                    onChange={(e) => updateParam('until_selector', e.target.value)}
+                    placeholder="选填：期待出现的目标选择器（如单人私信输入框）"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handlePickWebElement('until_selector')}
+                    disabled={!!busyTool}
+                    className="af-btn-secondary px-2.5 py-1.5 text-xs shrink-0"
+                    title="从页面拾取期待出现的目标元素"
+                  >
+                    <Crosshair className="w-3.5 h-3.5 text-[#2563eb]" /> 拾取
+                  </button>
+                </div>
+                {String(p.until_selector || '').trim() ? (
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {form.select('until_state', '目标状态', 'visible', [
+                      { value: 'visible', label: '变为可见' },
+                      { value: 'hidden', label: '变为隐藏' },
+                      { value: 'attached', label: '已挂载' },
+                    ])}
+                    {form.number('until_timeout_ms', '单次等待(ms)', 2200, { min: 300, max: 15000, step: 200 })}
+                    {form.number('until_attempts', '最多尝试(次)', 3, { min: 1, max: 10 })}
+                  </div>
+                ) : (
+                  <p className="text-[10.5px] text-[#71717a] leading-snug">
+                    适合「点第 1 下只弹列表、再点第 2 下才出聊天框（有时 1 下直接出）」等场景：已出现立即放行，未出现自动补点。
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
           {step.type === 'web_wait' && (p.selector
             ? <SimpleSelect value={p.state || 'visible'} onValueChange={v => updateParam('state',v)}
                 options={[{value:'visible',label:'等待可见'},{value:'hidden',label:'等待隐藏'},{value:'attached',label:'等待出现'},{value:'detached',label:'等待移除'}]} />
@@ -161,8 +216,12 @@ export function WebFields({
 
       {step.type === 'web_switch_tab' && (
         <div className="space-y-3">
-          {form.text('match', '标题/URL关键词', '', { className: "af-input" })}
-          {form.text('new_url', '或打开新标签页 URL')}
+          <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#fafafa] border border-[#eceef2] text-xs text-[#27272a]">
+            <span>关闭当前活动标签页（自动切回上一页签）</span>
+            <Switch checked={!!p.close_current} onCheckedChange={(v) => updateParam('close_current', v)} />
+          </label>
+          {form.text('match', '切换至标题/URL关键词（选填）', '', { className: "af-input" })}
+          {form.text('new_url', '或打开新标签页 URL（选填）')}
         </div>
       )}
 

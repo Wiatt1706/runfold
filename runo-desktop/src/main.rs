@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod layered;
 mod pointer;
+mod shadow;
 
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::ptr::null;
@@ -11,6 +13,25 @@ use tauri::{
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
+
+// Tao rewrites the extended styles on show and resize. Keep the floating
+// window out of the taskbar and Alt+Tab without disabling keyboard input.
+unsafe extern "system" fn dock_style(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    _: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::{Shell::DefSubclassProc, WindowsAndMessaging::*};
+    if msg == WM_STYLECHANGING && wp as i32 == GWL_EXSTYLE {
+        // SAFETY: Windows supplies a writable STYLESTRUCT for WM_STYLECHANGING.
+        let style = unsafe { &mut *(lp as *mut STYLESTRUCT) };
+        style.styleNew = (style.styleNew | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
 
 struct Studio(u16);
 
@@ -84,20 +105,27 @@ fn quit(app: tauri::AppHandle) {
 
 // Only the dock receives mouse input. Do not expand the hit region for shadows.
 #[tauri::command]
-async fn clip(window: WebviewWindow, rect: [i32; 5]) -> Result<(), String> {
+async fn clip(window: WebviewWindow, rect: [i32; 5], shadow: Option<bool>) -> Result<(), String> {
     use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
     let [x, y, right, bottom, diameter] = rect;
     if right <= x || bottom <= y || right == i32::MAX || bottom == i32::MAX || diameter < 1 {
         return Err("Invalid dock geometry".into());
     }
-    // HRGN is binary. Leave the fractional edge to WebView2 by easing just
-    // the corner radius (less than one physical pixel at 45 degrees).
-    let diameter = (diameter - 4).max(1);
+    // A binary HRGN must enclose the whole WebView antialiasing fringe,
+    // including the four tangents on fractional DPI displays.
+    let pad = 2;
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     // SAFETY: SetWindowRgn takes ownership only on success. GDI excludes
     // the right/bottom endpoints of the rounded rectangle.
     unsafe {
-        let region = CreateRoundRectRgn(x, y, right + 1, bottom + 1, diameter, diameter);
+        let region = CreateRoundRectRgn(
+            x.saturating_sub(pad),
+            y.saturating_sub(pad),
+            right.saturating_add(pad + 1),
+            bottom.saturating_add(pad + 1),
+            diameter.saturating_add(2 * pad),
+            diameter.saturating_add(2 * pad),
+        );
         if region.is_null() {
             return Err("Could not create region".into());
         }
@@ -117,6 +145,14 @@ async fn clip(window: WebviewWindow, rect: [i32; 5]) -> Result<(), String> {
         } else {
             window.show().map_err(|e| e.to_string())?;
         }
+    }
+    if shadow.unwrap_or(true) {
+        let dock = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(handle) = dock.hwnd() {
+                shadow::place(handle.0, rect);
+            }
+        });
     }
     Ok(())
 }
@@ -144,10 +180,15 @@ fn main() {
         .manage(Studio(port))
         .manage(pointer::Controller::default())
         .setup(move |app| {
+            use windows_sys::Win32::UI::{
+                Shell::SetWindowSubclass,
+                WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE},
+            };
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.clone()))
                 .title("Runo")
                 .visible(false)
                 .focused(false)
+                .skip_taskbar(true)
                 .decorations(false)
                 .transparent(true)
                 .shadow(false)
@@ -156,6 +197,14 @@ fn main() {
                 .on_navigation(move |next| *next == url)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .build()?;
+            let hwnd = window.hwnd()?.0;
+            // SAFETY: setup runs on the owning thread with the window still hidden.
+            unsafe {
+                if SetWindowSubclass(hwnd, Some(dock_style), 1, 0) == 0 {
+                    return Err("Could not initialize the Runo dock".into());
+                }
+                SetWindowLongW(hwnd, GWL_EXSTYLE, GetWindowLongW(hwnd, GWL_EXSTYLE));
+            }
             if let Some(monitor) = window.current_monitor()? {
                 let area = monitor.work_area();
                 window.set_position(area.position)?;

@@ -1,5 +1,6 @@
 """Internal Windows development worker. Called by start.ps1 from backend/."""
 import multiprocessing as mp
+import os
 import sys
 import threading
 from pathlib import Path
@@ -24,6 +25,9 @@ def run(port):
     # A hidden Windows console cannot reliably deliver Uvicorn's CTRL_C_EVENT.
     # Use an event so FastAPI can run its lifespan shutdown before the next bind.
     stop = mp.Event()
+    exit_watch = threading.Event()
+    # Keep the icon and its WebView alive across API worker reloads.
+    with_tray = os.environ.pop("RUNFOLD_SERVICE_TRAY", None) == str(port)
 
     def start():
         stop.clear()
@@ -40,12 +44,19 @@ def run(port):
         worker.close()
 
     worker = start()
+    close_tray = None
     try:
-        for changes in watch(Path.cwd(), watch_filter=PythonFilter(), debounce=500):
+        if with_tray and sys.platform == "win32":
+            sys.path.insert(0, str(Path.cwd()))
+            from desktop_entry import start_service_tray
+            close_tray = start_service_tray(exit_watch.set)
+        for changes in watch(Path.cwd(), watch_filter=PythonFilter(), debounce=500, stop_event=exit_watch):
             print("Reloading", [path for _, path in changes], flush=True)
             shutdown(worker)
             worker = start()
     finally:
+        if close_tray:
+            close_tray()
         shutdown(worker)
 
 

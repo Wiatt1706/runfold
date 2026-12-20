@@ -3,13 +3,14 @@ Runfold — Production Windows Desktop Launcher (Frozen .exe & Source Safe)
 ================================================================================
 1. Fast-path CLI dispatcher: `--overlay <mode> [args...]` runs Tk DPI overlays
    (Recording Bar, Point Picker, Region Cropper, HUD, Toolbox) without booting FastAPI!
-2. Reuse the local service and launch Runo, or open Studio with --studio.
+2. Reuse the local service and open Studio in the browser, or launch Runo with --desktop.
 3. Windowed-mode safe Uvicorn logging (never crashes when sys.stdout is None in PyInstaller).
 4. Native Windows System Tray with Admin Relaunch (for Sunlogin/ToDesk), Data Folder, and graceful shutdown.
 """
 from __future__ import annotations
 
 import ctypes
+import logging
 from ctypes import wintypes
 import os
 import sys
@@ -116,13 +117,27 @@ from app.config import APP_VERSION, BUNDLE_DIR, DATA_DIR, IS_FROZEN, SERVER_HOST
 from app.desktop_client import DesktopClient
 from app.core.input_engine import is_running_as_admin
 
-user32 = ctypes.windll.user32
-shell32 = ctypes.windll.shell32
-kernel32 = ctypes.windll.kernel32
+# Private bindings keep pointer-sized handles intact on 64-bit Windows.
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+user32.CreateWindowExW.restype = user32.FindWindowW.restype = wintypes.HWND
+user32.CreatePopupMenu.restype = wintypes.HMENU
+user32.LoadImageW.restype = user32.LoadIconW.restype = wintypes.HICON
+user32.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+user32.AppendMenuW.argtypes = (wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR)
+user32.TrackPopupMenu.argtypes = (wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                 wintypes.UINT, wintypes.HWND, ctypes.c_void_p)
+user32.DestroyMenu.argtypes = (wintypes.HMENU,)
+user32.SetMenuDefaultItem.argtypes = (wintypes.HMENU, wintypes.UINT, wintypes.UINT)
+user32.DispatchMessageW.restype = ctypes.c_ssize_t
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
+WM_TIMER = 0x0113
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_HOTKEY = 0x0312
@@ -133,6 +148,7 @@ MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
 
 NIM_ADD = 0x00000000
+NIM_MODIFY = 0x00000001
 NIM_DELETE = 0x00000002
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
@@ -158,7 +174,7 @@ ID_OPEN_RUNO = 1010
 ID_HOTKEY_SPOTLIGHT = 9001
 ID_EXIT = 1007
 
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -185,6 +201,14 @@ class NOTIFYICONDATAW(ctypes.Structure):
         ("uCallbackMessage", wintypes.UINT),
         ("hIcon", wintypes.HICON),
         ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_byte * 16),
+        ("hBalloonIcon", wintypes.HICON),
     ]
 
 
@@ -241,18 +265,45 @@ def _relaunch_as_admin() -> bool:
         return False
 
 
-def main() -> None:
-    no_browser = "--no-browser" in sys.argv
-    studio = "--studio" in sys.argv
+def _desktop_client():
     runo_dir = BUNDLE_DIR / "bin/runo" if IS_FROZEN else BUNDLE_DIR.parent / "build/runo-target/release"
-    client = DesktopClient(SERVER_PORT, runo_dir / "runfold-runo.exe")
-    url = client.url
+    return DesktopClient(SERVER_PORT, runo_dir / "runfold-runo.exe")
+
+
+def _window_identity():
     cls_name = "AutoForgeStudioDesktopTrayClass" if IS_FROZEN else "AutoForgeStudioDevTrayClass"
     tray_title = f"Runfold :{SERVER_PORT}"
+    return cls_name, tray_title
+
+
+def main() -> None:
+    os.environ.pop("RUNFOLD_SERVICE_TRAY", None)
+    no_browser = "--no-browser" in sys.argv
+    studio = "--desktop" not in sys.argv or "--studio" in sys.argv
+    client = _desktop_client()
+    url = client.url
+    cls_name, tray_title = _window_identity()
 
     # Route a second launch to the tray that owns the service, including an
     # instance started silently at login. Never create a second queue.
     owner = user32.FindWindowW(cls_name, tray_title)
+    if "--stop-owner" in sys.argv:
+        pid = wintypes.DWORD()
+        if owner:
+            user32.GetWindowThreadProcessId(owner, ctypes.byref(pid))
+        allowed = sys.argv[sys.argv.index("--stop-owner") + 1:]
+        if owner and str(pid.value) in allowed and user32.PostMessageW(owner, WM_COMMAND, ID_EXIT, 0):
+            return
+        raise SystemExit(1)
+    if "--show-orb" in sys.argv:
+        # The launcher already checked the service profile and built Runo.
+        # Let the tray own the child so exiting the service closes it too.
+        for _ in range(20):
+            if owner and user32.PostMessageW(owner, WM_COMMAND, ID_OPEN_RUNO, 0):
+                return
+            time.sleep(0.05)
+            owner = user32.FindWindowW(cls_name, tray_title)
+        raise SystemExit(1)
     command = ID_OPEN_STUDIO if studio else ID_OPEN_RUNO
     if owner and (no_browser or user32.PostMessageW(owner, WM_COMMAND, command, 0)):
         return
@@ -315,22 +366,93 @@ def main() -> None:
             if not server.should_exit or not server.started:
                 _request_shutdown()
 
-    def _open_client(use_studio=False):
-        def _auto_open():
-            with httpx.Client(trust_env=False, timeout=0.8) as _hc:
-                for _ in range(45):
-                    if server.should_exit:
-                        return
-                    try:
-                        response = _hc.get(f"{url}/api/health")
-                        if response.status_code == 200:
-                            client.open(response.json(), studio=use_studio)
-                            return
-                    except (httpx.HTTPError, ValueError):
-                        pass
-                    time.sleep(0.25)
+    def ready(hwnd):
+        tray_hwnd_holder["hwnd"] = hwnd
+        threading.Thread(target=_run_server, daemon=True, name="AutoForgeUvicorn").start()
+        if not no_browser:
+            _open_client(client, studio)
 
-        threading.Thread(target=_auto_open, name="RunfoldClient", daemon=True).start()
+    try:
+        _run_tray(client, ready, _request_shutdown, standalone=True)
+    finally:
+        tray_hwnd_holder["hwnd"] = 0
+        server.should_exit = True
+        client.close()
+
+
+def start_service_tray(request_exit):
+    """Attach to the existing Uvicorn lifespan without starting another server."""
+    client = _desktop_client()
+    closing = threading.Event()
+    windows = []
+
+    def ready(hwnd):
+        windows.append(hwnd)
+        if closing.is_set():
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
+    thread = threading.Thread(target=_run_tray, args=(client, ready, request_exit),
+                              name="RunfoldTray", daemon=True)
+    thread.start()
+
+    def close():
+        closing.set()
+        if windows and thread.is_alive():
+            user32.PostMessageW(windows[0], WM_CLOSE, 0, 0)
+        thread.join(timeout=2)
+        client.close()
+
+    return close
+
+
+def _open_client(client, use_studio=True):
+    def _auto_open():
+        with httpx.Client(trust_env=False, timeout=0.8) as _hc:
+            for _ in range(45):
+                if client.closed:
+                    return
+                try:
+                    response = _hc.get(f"{client.url}/api/health")
+                    if response.status_code == 200:
+                        client.open(response.json(), studio=use_studio)
+                        return
+                except (httpx.HTTPError, ValueError):
+                    pass
+                time.sleep(0.25)
+
+    threading.Thread(target=_auto_open, name="RunfoldClient", daemon=True).start()
+
+
+def _menu_items(hotkey, standalone):
+    yield ID_OPEN_STUDIO, "打开 Runfold 网页工作台"
+    yield ID_OPEN_RUNO, "打开 Runo 悬浮助手"
+    yield 0, None
+    yield ID_OPEN_SPOTLIGHT, "语音胶囊" + ("\tAlt+Space" if hotkey else "")
+    yield ID_OPEN_TOOLBOX, "桌面调试工具箱"
+    yield ID_OPEN_MOBILE, "预览手机端"
+    yield ID_OPEN_DATA, "打开数据目录"
+    if IS_FROZEN:
+        yield ID_CHECK_UPDATE, "检查更新…"
+    yield 0, None
+    if standalone and not is_running_as_admin():
+        yield ID_RELAUNCH_ADMIN, "以管理员身份重启"
+    yield ID_STOP_ALL, "紧急停止所有任务和录制"
+    yield ID_EXIT, "退出 Runfold 后台服务"
+
+
+def _run_tray(client, ready, request_exit, standalone=False):
+    cls_name, tray_title = _window_identity()
+    url = client.url
+    taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+    hotkey = False
+
+    def add_icon():
+        if (shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+                or shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))):
+            user32.KillTimer(hwnd, 1)
+        else:
+            logging.warning("Runfold tray registration failed, retrying")
+            user32.SetTimer(hwnd, 1, 3000, None)
 
     hinst = kernel32.GetModuleHandleW(None)
     env_tag = "" if IS_FROZEN else " [DEV]"
@@ -340,36 +462,30 @@ def main() -> None:
         def _go():
             try:
                 with httpx.Client(trust_env=False, timeout=5.0) as _hc:
-                    _hc.post(f"{url}{path}", json={})
+                    _hc.post(f"{url}{path}", json={}).raise_for_status()
             except Exception:
-                pass
+                logging.exception("Tray action failed: %s", path)
 
         threading.Thread(target=_go, daemon=True).start()
 
     def wnd_proc(hwnd, msg, wparam, lparam):
+        if (taskbar_created and msg == taskbar_created) or (msg == WM_TIMER and wparam == 1):
+            add_icon()
+            return 0
         if msg == WM_TRAYICON:
             if lparam == WM_LBUTTONDBLCLK:
-                _open_client()
+                webbrowser.open(url)
             elif lparam == WM_RBUTTONUP:
                 menu = user32.CreatePopupMenu()
-                user32.AppendMenuW(menu, MF_STRING, ID_OPEN_RUNO, "打开 Runo 悬浮助手")
-                user32.AppendMenuW(menu, MF_STRING, ID_OPEN_STUDIO, f"打开 Runfold 工作台 (v{APP_VERSION})")
-                user32.AppendMenuW(menu, MF_STRING, ID_OPEN_SPOTLIGHT, "打开极速语音胶囊 (Alt+Space)")
-                user32.AppendMenuW(menu, MF_STRING, ID_OPEN_TOOLBOX, "弹出桌面悬浮调试小工具")
-                user32.AppendMenuW(menu, MF_STRING, ID_OPEN_MOBILE, "预览移动工作台")
-                user32.AppendMenuW(menu, MF_STRING, ID_OPEN_DATA, "打开用户数据目录 (流程与日志)")
-                user32.AppendMenuW(menu, MF_STRING, ID_CHECK_UPDATE, "检查软件更新...")
-                user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-                if not is_running_as_admin():
-                    user32.AppendMenuW(menu, MF_STRING, ID_RELAUNCH_ADMIN, "以管理员身份重启（支持向日葵/远程控制）")
-                user32.AppendMenuW(menu, MF_STRING, ID_STOP_ALL, "紧急停止全部任务 (F12)")
-                user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-                user32.AppendMenuW(menu, MF_STRING, ID_EXIT, "退出 Runfold 后台服务")
+                for command, label in _menu_items(hotkey, standalone):
+                    user32.AppendMenuW(menu, MF_STRING if command else MF_SEPARATOR, command, label)
+                user32.SetMenuDefaultItem(menu, ID_OPEN_STUDIO, False)
                 pt = wintypes.POINT()
                 user32.GetCursorPos(ctypes.byref(pt))
                 user32.SetForegroundWindow(hwnd)
                 user32.TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None)
                 user32.DestroyMenu(menu)
+                user32.PostMessageW(hwnd, 0, 0, 0)
             return 0
         elif msg == WM_HOTKEY:
             if wparam == ID_HOTKEY_SPOTLIGHT:
@@ -378,7 +494,7 @@ def main() -> None:
         elif msg == WM_COMMAND:
             cmd = wparam & 0xFFFF
             if cmd == ID_OPEN_RUNO:
-                _open_client()
+                _open_client(client, use_studio=False)
             elif cmd == ID_OPEN_STUDIO:
                 webbrowser.open(url)
             elif cmd == ID_OPEN_SPOTLIGHT:
@@ -392,9 +508,7 @@ def main() -> None:
                     os.startfile(str(DATA_DIR))
                 except Exception:
                     pass
-            elif cmd == ID_RELAUNCH_ADMIN:
-                server.should_exit = True
-                time.sleep(0.35)
+            elif cmd == ID_RELAUNCH_ADMIN and standalone:
                 if _relaunch_as_admin():
                     user32.DestroyWindow(hwnd)
             elif cmd == ID_STOP_ALL:
@@ -402,13 +516,15 @@ def main() -> None:
             elif cmd == ID_CHECK_UPDATE:
                 webbrowser.open(f"{url}/?check_update=1")
             elif cmd == ID_EXIT:
-                server.should_exit = True
-                user32.DestroyWindow(hwnd)
+                request_exit()
             return 0
         elif msg == WM_CLOSE:
             user32.DestroyWindow(hwnd)
             return 0
         elif msg == WM_DESTROY:
+            if hotkey:
+                user32.UnregisterHotKey(hwnd, ID_HOTKEY_SPOTLIGHT)
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -418,10 +534,12 @@ def main() -> None:
     wc.lpfnWndProc = proc_ref
     wc.hInstance = hinst
     wc.lpszClassName = cls_name
-    user32.RegisterClassW(ctypes.byref(wc))
+    if not user32.RegisterClassW(ctypes.byref(wc)):
+        raise ctypes.WinError(ctypes.get_last_error())
 
-    hwnd = user32.CreateWindowExW(0, cls_name, tray_title, 0, 0, 0, 0, 0, None, None, hinst, None)
-    tray_hwnd_holder["hwnd"] = int(hwnd)
+    hwnd = user32.CreateWindowExW(0, cls_name, tray_title, 0, 0, 0, 0, 0, None, None, wintypes.HINSTANCE(hinst), None)
+    if not hwnd:
+        raise ctypes.WinError(ctypes.get_last_error())
 
     nid = NOTIFYICONDATAW()
     nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
@@ -431,23 +549,19 @@ def main() -> None:
     nid.uCallbackMessage = WM_TRAYICON
     nid.hIcon = _load_tray_icon()
     nid.szTip = f"Runfold{env_tag} v{APP_VERSION}{admin_badge} (:{SERVER_PORT})"
-    shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
-    user32.RegisterHotKey(hwnd, ID_HOTKEY_SPOTLIGHT, MOD_ALT | MOD_NOREPEAT, VK_SPACE)
-    threading.Thread(target=_run_server, daemon=True, name="AutoForgeUvicorn").start()
-    if not no_browser:
-        _open_client(studio)
+    add_icon()
+    hotkey = user32.RegisterHotKey(hwnd, ID_HOTKEY_SPOTLIGHT, MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+    ready(hwnd)
 
     msg = wintypes.MSG()
     try:
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
     finally:
-        tray_hwnd_holder["hwnd"] = 0
-        user32.UnregisterHotKey(hwnd, ID_HOTKEY_SPOTLIGHT)
-        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
-        server.should_exit = True
-        client.close()
+        if user32.IsWindow(hwnd):
+            user32.DestroyWindow(hwnd)
+        user32.UnregisterClassW(cls_name, wintypes.HINSTANCE(hinst))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from app.core.run_context import StopRequestedError
 from app.core.sensory_motor import get_sensory_motor
 from app.core.vision_engine import click_patch_unchanged
 from app.database import db
+from app.engine.action_contract import ContractAssessment, evaluate_action_contract
 
 
 def build_agent_tools(
@@ -203,6 +204,21 @@ def build_agent_tools(
                         },
                     },
                 },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "desktop_scroll",
+                        "description": "在目标桌面窗口后台滚动翻页（不移动用户鼠标、不抢键盘焦点）",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "direction": {"type": "string", "enum": ["down", "up"]},
+                                "clicks": {"type": "integer", "description": "滚轮刻度（1~12，默认 4）"},
+                            },
+                            "required": ["direction"],
+                        },
+                    },
+                },
             ])
 
     if allow_vision_escalation:
@@ -337,12 +353,16 @@ class AgentActions:
         include_uia: bool = False,
         silent_desktop: bool = False,
         allow_vision_escalation: bool = False,
+        safety_gate: Callable[[ContractAssessment], tuple[bool, str]] | None = None,
+        ghost_cursor_cb: Callable[[int, int, str], None] | None = None,
     ):
         self.ctx = ctx
         self.is_web = is_web
         self.silent_desktop = silent_desktop
         self.reserve = reserve_web_action
         self.log = log
+        self.safety_gate = safety_gate
+        self.ghost_cursor_cb = ghost_cursor_cb
         self.tools = build_agent_tools(
             is_web=is_web,
             allow_human=allow_human,
@@ -419,6 +439,20 @@ class AgentActions:
             el = next((e for e in (frame.get("elements") or []) if e.get("id") == eid), None)
             if not el:
                 raise RejectedAction("桌面控件编号不存在，请重新观察")
+            if el.get("is_password") and self.safety_gate is None:
+                raise RejectedAction("目标为密码框，禁止自动填写")
+
+        contract = evaluate_action_contract(name, args, frame)
+        if contract.requires_confirmation and self.safety_gate is not None:
+            self.log(f"🛡️ 关键操作等待确认：{contract.summary}", "warn")
+            approved, resolved_by = self.safety_gate(contract)
+            if not approved:
+                if resolved_by in ("double_esc", "f12", "emergency_stop"):
+                    raise StopRequestedError("已紧急叫停当前操作")
+                raise StopRequestedError(f"用户已拦截敏感操作：{contract.summary}")
+        if self.ghost_cursor_cb is not None and contract.requires.target_point is not None:
+            gx, gy = contract.requires.target_point
+            self.ghost_cursor_cb(gx, gy, contract.summary)
 
         if effect:
             self._last_input = effect
@@ -534,13 +568,26 @@ class AgentActions:
                 if "click_reference" in frame and not click_patch_unchanged(frame, abs_x, abs_y):
                     raise RejectedAction("目标区域已变化，已取消点击，请重新观察")
                 ctx._stop_checker()
+                btn = str(args.get("button") or "left")
+                win_hwnd = int((frame.get("window") or {}).get("hwnd") or 0)
+                if self.silent_desktop and win_hwnd:
+                    if get_sensory_motor().background_click(win_hwnd, abs_x, abs_y, right_button=(btn == "right")):
+                        return {"ok": True, "x": abs_x, "y": abs_y, "silent": True}
                 ctx.mouse.click(
                     abs_x,
                     abs_y,
-                    button=str(args.get("button") or "left"),
+                    button=btn,
                     clicks=int(args.get("clicks") or 1),
                 )
-                return {"ok": True, "x": abs_x, "y": abs_y}
+                return {"ok": True, "x": abs_x, "y": abs_y, "silent": False}
+            if name == "desktop_scroll":
+                direction = str(args.get("direction") or "down")
+                clicks = max(1, min(12, int(args.get("clicks") or 4)))
+                signed = -clicks if direction == "down" else clicks
+                win_hwnd = int((frame.get("window") or {}).get("hwnd") or 0)
+                if win_hwnd and get_sensory_motor().background_scroll(win_hwnd, delta_clicks=signed):
+                    return {"ok": True, "scrolled_clicks": signed, "silent": True}
+                return {"ok": False, "error": "未找到可后台滚动的目标窗口"}
             if name == "desktop_type":
                 txt = str(args.get("text") or "")
                 ctx.input.type(txt, press_enter=bool(args.get("press_enter", False)))

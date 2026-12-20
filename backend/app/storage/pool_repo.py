@@ -393,8 +393,11 @@ class PoolRepositoryMixin:
         *,
         view_id: str = "",
         row_id: str = "",
+        exclude_ids: Optional[set[str]] = None,
     ) -> Optional[dict[str, Any]]:
-        return self._take_pool_item(pool_id_or_name, run_id, view_id, row_id, claim_step_id=None)
+        return self._take_pool_item(
+            pool_id_or_name, run_id, view_id, row_id, claim_step_id=None, exclude_ids=exclude_ids
+        )
 
     def claim_pool_item(
         self,
@@ -418,6 +421,7 @@ class PoolRepositoryMixin:
         row_id: str,
         *,
         claim_step_id: str | None,
+        exclude_ids: Optional[set[str]] = None,
     ) -> Optional[dict[str, Any]]:
         reliable = claim_step_id is not None
         with self._tx() as conn:  # type: ignore[attr-defined]
@@ -483,13 +487,20 @@ class PoolRepositoryMixin:
                     remaining = len(available)
                     item = random.choice(available)
                 else:
-                    remaining = len(available)
-                    cursor = int(pool["cycle_cursor"] or 0) % remaining
-                    item = available[cursor]
-                    conn.execute(
-                        "UPDATE data_pools SET cycle_cursor = ?, updated_at = ? WHERE id = ?",
-                        ((cursor + 1) % remaining, now, pid),
-                    )
+                    if exclude_ids is not None:
+                        unseen = [r for r in available if r["id"] not in exclude_ids]
+                        if not unseen:
+                            return None
+                        item = unseen[0]
+                        remaining = max(0, len(unseen) - 1)
+                    else:
+                        remaining = len(available)
+                        cursor = int(pool["cycle_cursor"] or 0) % remaining
+                        item = available[cursor]
+                        conn.execute(
+                            "UPDATE data_pools SET cycle_cursor = ?, updated_at = ? WHERE id = ?",
+                            ((cursor + 1) % remaining, now, pid),
+                        )
 
             result = {
                 "id": item["id"],

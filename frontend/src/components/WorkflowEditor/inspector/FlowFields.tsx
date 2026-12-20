@@ -5,10 +5,10 @@ import { SimpleSelect } from '../../ui/select'
 import { Switch } from '../../ui/switch'
 import { cn } from '../../../lib/utils'
 import type { StepFields } from './useStepFields'
+import { ConditionFields } from './ConditionFields'
 
-export function FlowFields({
-  step, p, form, updateParam, updateParams, readinessFields, pools,
-}: StepFields) {
+export function FlowFields(fields: StepFields) {
+  const { step, p, form, updateParam, updateParams, readinessFields, pools } = fields
   const [showWaitTune, setShowWaitTune] = useState(false)
   return (
     <>
@@ -179,6 +179,17 @@ export function FlowFields({
                     </p>}
                   </div>
                 )}
+                {(chosenPool?.mode === 'cycle') && (
+                  <div className="space-y-1 rounded-lg border border-[#eceef2] bg-white p-2.5">
+                    <label className="flex items-center justify-between gap-2 text-xs font-medium text-[#18181b]">
+                      <span>整表仅遍历一轮（每条配置执行 1 次即停）</span>
+                      <Switch checked={p.single_pass !== false} onCheckedChange={v => updateParam('single_pass', v)} />
+                    </label>
+                    <p className="text-[11px] leading-relaxed text-slate-600">
+                      适合「车型配置清单」等每日重复使用的配置表；关闭则按最大循环次数循环往复取值。
+                    </p>
+                  </div>
+                )}
                 {poolViews.length > 0 && form.select('view_id', '限定视图（仅遍历满足条件的行）', '', [
                   { value: '', label: '全部可用记录' },
                   ...poolViews.map(v => ({ value: v.id, label: `视图 · ${v.name}` })),
@@ -211,9 +222,19 @@ export function FlowFields({
               {form.number('max_items', '上限次数', 50, { min: 0, max: 500 })}
             </div>
           ) : p.loop_mode === 'while' ? (
-            <div className="space-y-2.5">
-              {form.text('expression', 'While 条件表达式', '', { placeholder: "ctx.check_screen_text('下一页')" })}
-              <div><label className="af-label">最大循环保护次数</label><input type="number" min={1} max={500} className="af-input font-mono text-xs" value={p.max_items ?? p.max_iterations ?? 50} onChange={(e) => updateParams({ max_items: Number(e.target.value), max_iterations: Number(e.target.value) })} /></div>
+            <div className="space-y-2.5 p-3 rounded-xl bg-[#fafafa] border border-[#eceef2]">
+              <ConditionFields {...fields} />
+              <div>
+                <label className="af-label">最大循环保护次数</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  className="af-input font-mono text-xs"
+                  value={p.max_items ?? p.max_iterations ?? 50}
+                  onChange={(e) => updateParams({ max_items: Number(e.target.value), max_iterations: Number(e.target.value) })}
+                />
+              </div>
             </div>
           ) : (
             form.number('times', '重复次数', 3, { min: 1, max: 500, className: "af-input font-mono" })

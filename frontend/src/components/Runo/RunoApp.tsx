@@ -1,20 +1,24 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft, AudioLines, CalendarClock, Check, ChevronDown, Database, ExternalLink, GripVertical, History as Clock,
-  MessageSquare, MicOff, Minus, MousePointer2, PanelTopOpen, Plus, Settings, Square, Volume2, VolumeX, Workflow, X,
+  MessageSquare, MicOff, Minus, MousePointer2, PanelTopOpen, Plus, RotateCcw, Settings, Square, Workflow, X,
 } from 'lucide-react'
 import { api } from '../../api/client'
+import { PopupBoundary } from '../ui/PopupBoundary'
 import { VoiceMicButton } from '../ui/VoiceMicButton'
 import { Conversation, History } from './Conversation'
 import { Resource } from './Resource'
 import { native, openStudio } from './desktop'
 import { useMotion } from './useMotion'
 import { useDock } from './useDock'
+import { wideEditor } from './geometry'
 import { useChats } from './useChats'
 import { useRun } from './useRun'
 import { usePointer } from './usePointer'
+import { useCopilot } from './useCopilot'
+import { AudioEngineSettings, CopilotActivityStrip, SafetyGateBanner } from './CopilotDeck'
 import { useVoice } from './useVoice'
-import { LiveVoice, VoicePrompt } from './LiveVoice'
+import { LiveVoice } from './LiveVoice'
 import { WakeSettings } from './WakeSettings'
 import type { Selection } from './Editor'
 import './runo.css'
@@ -33,45 +37,54 @@ const tabs = [
 ] as const
 type View = typeof tabs[number][0] | 'history' | 'settings' | 'run'
 type Level = 'boot' | 'orb' | 'input' | 'panel' | 'task'
-type Menu = 'session' | 'tools' | 'model' | 'voice' | null
+type Menu = 'session' | 'tools' | 'model' | null
 
 export default function RunoApp() {
   const [view, setView] = useState<View>('chat')
   const motion = useMotion()
   const run = useRun(() => show('run'), view === 'run')
+  const standby = native ? 'orb' : 'input'
   const [level, setLevel] = useState<Level>(() => run.active ? 'task'
-    : motion.reduced ? 'input' : 'boot')
+    : motion.reduced ? standby : 'boot')
   const [menu, setMenu] = useState<Menu>(null)
-  const [contentHeight, measure] = useState(0)
   const [selection, setSelection] = useState<Selection>()
-  const [inspecting, inspect] = useState(false)
   const [editState, changed] = useState<'clean' | 'dirty' | 'saving'>('clean')
   const [query, setQuery] = useState('')
   const [assetId, setAssetId] = useState('')
   const [focused, setFocused] = useState(false)
   const [voiceError, setVoiceError] = useState('')
+  const lastEscRef = useRef(0)
   const orb = useRef<HTMLButtonElement>(null)
-  const follower = usePointer(run.desktopControl, orb, motion.reduced)
+  const copilot = useCopilot({
+    enabled: level === 'panel' || level === 'task',
+    onSafetyPrompt: () => {
+      setLevel('panel')
+      setView('chat')
+    },
+    onNotice: msg => setVoiceError(msg),
+  })
+  const ghostTarget: [number, number] | null =
+    !run.desktopControl && copilot.ghost.active ? [copilot.ghost.x, copilot.ghost.y] : null
+  const follower = usePointer(run.desktopControl || copilot.ghost.active, orb, motion.reduced, ghostTarget)
   const input = useRef<HTMLTextAreaElement>(null)
   const panel = level === 'panel'
   const task = level === 'task'
   const open = panel || task || level === 'input'
   const chats = useChats()
   const { draft, model } = chats.chat
-  const empty = !chats.chat.turns.length && !chats.question && !chats.error
-  const chatHeight = empty ? 402 : Math.min(746, Math.max(402, contentHeight + 264))
-  const height = !panel || inspecting ? 746 : selection ? Math.min(682, Math.max(498, chatHeight))
-    : view === 'chat' ? chatHeight + (run.banner ? 68 : 0)
-    : view === 'settings' ? 720 : view === 'data' ? 686 : view === 'run' ? (run.status?.approval_id ? 556 : 484) : 572
-  const stage = selection ? (inspecting ? 'inspector' : 'editor') : level === 'boot' ? 'orb' : level
-  const { ref: dock, dragging } = useDock(stage, height, motion.reduced)
+  const stage = selection ? 'editor' : level
+  const { ref: dock, dragging, resetSize } = useDock(stage, motion.reduced)
   const voice = useVoice({
     standby: level === 'orb' && !run.active && !chats.busy && !dragging,
     inChat: panel && view === 'chat' && !run.active, chat: chats.chat,
     submit: chats.submit,
-    open: () => { setLevel('input'); setVoiceError('') },
-    append: text => { chats.append(text); setVoiceError(''); input.current?.focus() },
-    report: reason => { setVoiceError(reason); setLevel('panel') },
+    open: () => { if (!panel) setLevel('input'); setVoiceError('') },
+    finish: showChat => {
+      if (showChat || panel) show('chat')
+      else setLevel('orb')
+    },
+    report: reason => { setVoiceError(reason); setLevel('panel'); setView('chat') },
+    onInterim: copilot.streamInterim,
   })
   const { wake, recording, live, cancel: cancelVoice } = voice
 
@@ -82,10 +95,10 @@ export default function RunoApp() {
   }, [])
   useEffect(() => {
     if (level !== 'boot') return
-    if (motion.reduced) return setLevel('input')
-    const timer = setTimeout(() => setLevel('input'), 1100)
+    if (motion.reduced) return setLevel(standby)
+    const timer = setTimeout(() => setLevel(standby), 1100)
     return () => clearTimeout(timer)
-  }, [level, motion.reduced])
+  }, [level, motion.reduced, standby])
   useEffect(() => {
     if (!menu) return
     const close = (e: PointerEvent) => {
@@ -99,14 +112,14 @@ export default function RunoApp() {
   }, [view, run.run])
   useEffect(() => {
     if (!task || run.active) return
-    const timer = setTimeout(() => setLevel('input'), 4200)
+    const timer = setTimeout(() => setLevel(wake.enabled ? 'orb' : 'input'), 4200)
     return () => clearTimeout(timer)
-  }, [task, run.active])
+  }, [task, run.active, wake.enabled])
   useEffect(() => {
-    if (level !== 'input' || draft.trim() || focused || dragging || recording || run.active || chats.busy) return
+    if (level !== 'input' || live.active || draft.trim() || focused || dragging || recording || run.active || chats.busy) return
     const timer = setTimeout(() => setLevel('orb'), 12000)
     return () => clearTimeout(timer)
-  }, [level, draft, focused, dragging, recording, run.active, chats.busy])
+  }, [level, draft, focused, dragging, recording, live.active, run.active, chats.busy])
   useEffect(() => {
     // WebView2 can keep the textarea as activeElement after a desktop app
     // takes focus. Let an untouched capsule go back to standby in that case.
@@ -129,7 +142,6 @@ export default function RunoApp() {
   function releaseEditor() {
     if (editState === 'saving' || (editState === 'dirty' && !window.confirm('流程修改尚未保存，确定放弃修改？'))) return false
     setSelection(undefined)
-    inspect(false)
     changed('clean')
     return true
   }
@@ -147,7 +159,7 @@ export default function RunoApp() {
   }
   function show(next: View, asset = '') {
     setMenu(null)
-    if (selection && (next !== 'chat' || innerWidth < 850) && !releaseEditor()) return
+    if (selection && (next !== 'chat' || !wideEditor(innerWidth)) && !releaseEditor()) return
     setQuery('')
     setAssetId(asset)
     setLevel('panel')
@@ -163,7 +175,7 @@ export default function RunoApp() {
   }, [selection, editState])
   function openChat(id?: string) {
     setMenu(null)
-    if (selection && innerWidth < 850 && !releaseEditor()) return
+    if (selection && !wideEditor(innerWidth) && !releaseEditor()) return
     cancelVoice()
     chats.open(id)
     setView('chat')
@@ -172,7 +184,7 @@ export default function RunoApp() {
   }
   function send() {
     if (live.active || recording || chats.busy || !draft.trim()) return
-    if (selection && innerWidth < 850 && !releaseEditor()) return
+    if (selection && !wideEditor(innerWidth) && !releaseEditor()) return
     setVoiceError('')
     setMenu(null)
     setLevel('panel')
@@ -189,9 +201,28 @@ export default function RunoApp() {
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (e.isComposing || e.defaultPrevented || e.key !== 'Escape' || e.repeat) return
+      const now = performance.now()
+      const isDoubleEsc = now - lastEscRef.current <= 380
+      lastEscRef.current = now
+      if (isDoubleEsc) {
+        lastEscRef.current = 0
+        const hadWork = copilot.activeTasks.length > 0 || copilot.pendingGates.length > 0 || run.active
+        if (hadWork) {
+          void copilot.abortAll()
+          if (run.active) run.stop()
+          if (recording || live.active) cancelVoice()
+          if (chats.busy) chats.cancel()
+          setVoiceError('已双击 Esc 立刻叫停全部操作')
+          return
+        }
+      }
       if (run.active) return run.stop()
       if (menu) return setMenu(null)
-      if (recording || live.active) return cancelVoice()
+      if (recording || live.active) {
+        cancelVoice()
+        if (!panel && wake.enabled) setLevel('orb')
+        return
+      }
       if (chats.busy) return chats.cancel()
       if (document.querySelector('[data-radix-popper-content-wrapper], [role="dialog"]')) return
       if (selection) return flows('')
@@ -226,6 +257,9 @@ export default function RunoApp() {
       data-level={level} data-view={view} data-editing={!!selection} data-voice={voice.state} data-active={run.active}
       data-wake={wake.listening} data-control={run.desktopControl} data-live={live.phase}>
       <div className="rn-surface"/>
+      {panel && ['n', 'e', 's', 'w', 'ne', 'se', 'sw', 'nw'].map(edge =>
+        <div key={edge} className="rn-resize" data-resize={edge} title="拖动调整窗口大小"/>)}
+
       <header data-grip="" ref={node => { if (node) node.inert = !panel }}>
         {view !== 'chat' && <button aria-label="返回对话" onClick={() => show('chat')}><ArrowLeft/></button>}
         <button className="rn-title" aria-label="对话菜单" aria-expanded={menu === 'session'}
@@ -243,19 +277,20 @@ export default function RunoApp() {
       {menu === 'session' && <div className="rn-picker rn-session">
         <button onClick={() => studio()}><ExternalLink/>网页工作台</button>
         <button onClick={() => show('settings')}><Settings/>助手设置</button>
+        <button onClick={() => { setMenu(null); resetSize() }}><RotateCcw/>恢复默认尺寸</button>
         {native && <button onClick={() => {
           if (releaseEditor()) { chats.save(); void native?.invoke('quit') }
-        }}><X/>退出 Runo</button>}
+        }}><X/>隐藏到托盘</button>}
       </div>}
       {selection && <section className="rn-studio" aria-label="流程工作台">
-        <Suspense fallback="正在加载工作台…">
-          <Editor selection={selection} inspect={inspect} changed={changed}
+        <PopupBoundary.Provider value={dock}><Suspense fallback="正在加载工作台…">
+          <Editor selection={selection} changed={changed}
             leave={() => selection.repairStepId ? releaseEditor() && setView('run') : flows('')}
             saved={() => {
-              changed('clean'); inspect(false); setSelection(undefined)
+              changed('clean'); setSelection(undefined)
               setView(selection.repairStepId ? 'run' : 'flows')
             }}/>
-        </Suspense>
+        </Suspense></PopupBoundary.Provider>
       </section>}
       <div className="rn-side">
         <div className="rn-content" ref={node => { if (node) node.inert = !panel }}>
@@ -263,11 +298,21 @@ export default function RunoApp() {
             {tabs.map(([key, Icon, label]) => <button key={key} aria-pressed={view === key}
               onClick={() => show(key)}><Icon/>{label}</button>)}
           </nav>}
+          {panel && <SafetyGateBanner copilot={copilot}/>}
+          {panel && <CopilotActivityStrip copilot={copilot}/>}
           {panel && run.banner}
           {chats.storageFailed && <p role="alert">本地保存失败，关闭后可能丢失本次修改</p>}
           <section key={view} className="rn-panel" data-transcript="" aria-label="助手内容">
             {panel && <Suspense fallback="加载中…">
-              {view === 'chat' && <Conversation key={chats.chat.id} chats={chats} flows={flows} measure={measure}
+              {view === 'chat' && <Conversation key={chats.chat.id} chats={chats} flows={flows}
+                runOnce={run.active || selection ? undefined : async (goal, role) => {
+                  cancelVoice()
+                  await run.once(goal, role)
+                  chats.dismiss()
+                  chats.clearOffer()
+                  setMenu(null)
+                  setLevel('task')
+                }}
                 pool={id => show('data', id)} inspectWorkflow={id => show('flows', id)}
                 preview={chats.runName && !selection ? <Suspense fallback="正在查找流程…">
                   <RunPreview target={{ name: chats.runName }} active={run.active} start={start}
@@ -275,15 +320,18 @@ export default function RunoApp() {
                 </Suspense> : undefined}/>}
               {view === 'history' && <History chats={chats} open={openChat}/>}
               {view === 'run' && <RunDetails key={run.run?.id} monitor={run} start={start} editing={!!selection}
-                repair={(id, repairStepId) => { setSelection({ id, repairStepId }); inspect(true) }}/>}
+                repair={(id, repairStepId) => setSelection({ id, repairStepId })}/>}
               {view === 'flows' && <Flows key={assetId} query={query} initialPreview={assetId} active={run.active} start={start}
                 edit={(id, summaries) => { setSelection({ id, summaries }); setView('chat') }}/>}
               {view === 'data' && <Pools key={assetId} initialPool={assetId}/>}
               {view === 'schedules' && <Schedules/>}
               {view === 'settings' && <>
+                <h3>并行副驾与多音频引擎</h3>
+                <AudioEngineSettings copilot={copilot}/>
                 <h3>当前会话模型</h3>
                 {choices}
-                <WakeSettings wake={wake}/>
+                <WakeSettings wake={wake} read={voice.read} standby={() => shrink('orb')}
+                  toggleRead={voice.supported ? voice.toggleRead : undefined}/>
                 <label className="rn-motion">窗口动效
                   <select value={motion.mode} onChange={e => motion.choose(e.target.value)}>
                     <option value="system">跟随系统 · {motion.systemReduced ? '减少' : '完整'}</option>
@@ -295,7 +343,7 @@ export default function RunoApp() {
                 <button onClick={() => studio()}><ExternalLink/>打开网页工作台</button>
                 {native && <button className="rn-danger" onClick={() => {
                   if (releaseEditor()) { chats.save(); void native?.invoke('quit') }
-                }}>退出 Runo</button>}
+                }}>隐藏到托盘</button>}
               </>}
             </Suspense>}
           </section>
@@ -320,24 +368,18 @@ export default function RunoApp() {
               }}/>
             <button className="rn-plus" aria-label="常用工具" title="常用工具"
               aria-expanded={menu === 'tools'} onClick={() => setMenu(menu === 'tools' ? null : 'tools')}><Plus/></button>
-            {panel && voice.supported && <button className="rn-speak" aria-label="朗读回复" aria-pressed={voice.read}
-              title={voice.read ? '关闭朗读' : '朗读新回复'} onClick={voice.toggleRead}>
-              {voice.read ? <Volume2/> : <VolumeX/>}
-            </button>}
-            {panel && view === 'chat' && !run.active && live.supported &&
-              <button className="rn-talk" aria-label="语音对话" title="语音对话" aria-expanded={menu === 'voice'}
-                disabled={recording || chats.busy} onClick={() => setMenu(menu === 'voice' ? null : 'voice')}>
-                <AudioLines/><span>语音对话</span>
-              </button>}
             <button className="rn-model" aria-label="切换模型" aria-expanded={menu === 'model'} onClick={() => {
               if (!panel) show('chat')
               setMenu(menu === 'model' ? null : 'model')
             }}>
               {model === 'default' ? '自动' : '快速'}<ChevronDown/>
             </button>
-            <VoiceMicButton key={voice.key} {...voice.micProps} className="rn-mic" compact disabled={sending || live.active}/>
+            {live.supported ? <button className="rn-mic" aria-label="语音指令" title="语音指令 · 说完自动发送"
+              disabled={chats.busy || run.active} onClick={() => { setMenu(null); setVoiceError(''); live.start() }}>
+              <AudioLines/>
+            </button> : <VoiceMicButton key={voice.key} {...voice.micProps} className="rn-mic" compact disabled={chats.busy || run.active || live.active}/>}
           </div>
-          {live.active && <LiveVoice live={live}/>}
+          {live.active && <LiveVoice live={live} parallelMode={copilot.parallelMode} onToggleParallel={() => copilot.toggleParallel()}/>}
           {task && run.compact}
           {voiceError && <button role="alert" className="rn-notice" onClick={() => setVoiceError('')}>{voiceError}</button>}
           <button ref={orb} className="rn-orb" data-grip={!panel ? '' : undefined} aria-label={action}
@@ -353,7 +395,7 @@ export default function RunoApp() {
               if (!open && run.active) setLevel('task')
               else if (!open) { setLevel('input'); requestAnimationFrame(() => input.current?.focus()) }
               else if (task) run.active ? run.stop() : show('run')
-              else if (live.active) live.stop()
+              else if (live.active) { live.stop(); if (!panel && wake.enabled) setLevel('orb') }
               else if (recording) voice.finish()
               else if (sending) { if (e.detail < 2) chats.cancel() }
               else if (draft.trim()) send()
@@ -366,11 +408,6 @@ export default function RunoApp() {
           </button>
         </div>
         {menu === 'model' && <div className="rn-picker" aria-label="当前会话模型">{choices}</div>}
-        {menu === 'voice' && <VoicePrompt start={() => {
-          setMenu(null)
-          setVoiceError('')
-          if (!chats.busy) live.start()
-        }}/>}
         {menu === 'tools' && <nav className="rn-picker rn-tools" aria-label="常用工具">
           <button onClick={() => flows('')}><Workflow/>查看流程</button>
           <button onClick={() => studio()}><ExternalLink/>网页工作台</button>

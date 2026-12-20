@@ -1,0 +1,118 @@
+.rn-safety-card {
+  margin: 6px 14px 4px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: linear-gradient(180deg, #fff8eb, #fffdf9);
+  border: 1px solid #f2c97d;
+  box-shadow: 0 4px 14px #945d0014;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.rn-safety-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #9a5200;
+}
+.rn-safety-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #fde6b8;
+  color: #8a4300;
+  font-size: 11px;
+}
+.rn-safety-body {
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.42;
+  overflow-wrap: anywhere;
+}
+.rn-safety-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rn-safety-actions small {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.rn-copilot-strip {
+  margin: 4px 14px;
+  padding: 7px 10px;
+  border-radius: 11px;
+  background: #f2f7ff;
+  border: 1px solid #d5e4ff;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.rn-copilot-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #1a66ff;
+  box-shadow: 0 0 0 3px #1a66ff24;
+  flex: none;
+}
+.rn-copilot-info {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rn-copilot-tag {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: #e2edff;
+  color: #164ec9;
+  font-size: 11px;
+  flex: none;
+}
+
+.rn-audio-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f6f9fe;
+  border: 1px solid #e1eaf8;
+}
+.rn-audio-box label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.rn-audio-box select {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid #cdd9ec;
+  background: white;
+  font-size: 12px;
+  color: var(--ink);
+}
+.rn-toggle-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rn-live-chip {
+  padding: 2px 8px !important;
+  font-size: 11px !important;
+  border-radius: 999px !important;
+  background: #eef4ff;
+}
+.rn-live-chip[aria-pressed=true] {
+  background: #165dff !important;
+  color: white !important;
+}

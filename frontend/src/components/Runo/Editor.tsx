@@ -1,10 +1,12 @@
 import { lazy, memo, Suspense, useState } from 'react'
-import { ArrowLeft, ChevronRight, Plus, Trash2 } from 'lucide-react'
+import { ArrowLeft, ChevronRight, ListOrdered, Plus, Save, Trash2 } from 'lucide-react'
 import { api } from '../../api/client'
-import { ACTION_DEFS, createNewStep } from '../../constants/actions'
+import { createNewStep } from '../../constants/actions'
 import type { Workflow, WorkflowStep } from '../../types'
 import { findStepInTree, updateStepInTree, deleteStepInTree } from '../WorkflowEditor/stepTree'
 import { buildStepVisualSummary } from '../WorkflowEditor/stepRegistry'
+import { getStepVisualMeta } from '../ui/BrandIcons'
+import { ActionPickerPopover } from '../WorkflowEditor/ActionPickerPopover'
 import { Resource, message } from './Resource'
 
 const Inspector = lazy(() => import('../WorkflowEditor/StepInspector').then(m => ({ default: m.StepInspector })))
@@ -13,35 +15,36 @@ type Summaries = Awaited<ReturnType<typeof api.workflowSummaries>>
 export type Selection = { id: string; summaries?: Summaries; repairStepId?: string }
 type Props = {
   selection: Selection
-  inspect: (open: boolean) => void
   leave: () => void
   saved: () => void
   changed: (state: 'dirty' | 'saving') => void
 }
 
-function Outline({ steps, select }: { steps: WorkflowStep[]; select: (id: string) => void }) {
-  return <ol>{steps.map((step, index) =>
-    <li key={step.id}>
-      <button className="rn-node" onClick={() => select(step.id)}>
-        <span>{String(index + 1).padStart(2, '0')}</span>
+function Outline({ steps, selected, select }: {
+  steps: WorkflowStep[]; selected: string; select: (id: string) => void
+}) {
+  return <ol>{steps.map((step, index) => {
+    const { icon: Icon } = getStepVisualMeta(step.type)
+    const { accent, plainText } = buildStepVisualSummary(step)
+    return <li key={step.id}>
+      <button className="rn-node" aria-pressed={selected === step.id} onClick={() => select(step.id)}>
+        <span className="rn-index">{String(index + 1).padStart(2, '0')}</span>
+        <span className={`rn-action-icon ${accent.iconBg} ${accent.iconText}`}><Icon/></span>
         <div><strong>{step.name}{!step.enabled && ' · 已禁用'}</strong>
-          <small>{buildStepVisualSummary(step).plainText || step.type}</small>
+          <small title={plainText}>{plainText || step.type}</small>
         </div><ChevronRight/>
       </button>
-      {!!step.children?.length && <Outline steps={step.children} select={select}/>}
-      {!!step.else_children?.length && <><small>否则</small><Outline steps={step.else_children} select={select}/></>}
-    </li>)}</ol>
+      {!!step.children?.length && <Outline steps={step.children} selected={selected} select={select}/>}
+      {!!step.else_children?.length && <><small>否则</small><Outline steps={step.else_children} selected={selected} select={select}/></>}
+    </li>
+  })}</ol>
 }
 
-function Draft({ initial, selection, summaries, leave, saved, changed, inspect }: Props & {
+function Draft({ initial, selection, summaries, leave, saved, changed }: Props & {
   initial: Workflow; summaries: Summaries
 }) {
   const [draft, setDraft] = useState(initial)
-  const [selected, setSelected] = useState(selection.repairStepId || '')
-  function select(id: string) {
-    setSelected(id)
-    inspect(!!id)
-  }
+  const [selected, select] = useState(selection.repairStepId || '')
   const [saving, setSaving] = useState(false)
   const [notice, notify] = useState('')
   const step = findStepInTree(draft.steps, selected)
@@ -74,11 +77,26 @@ function Draft({ initial, selection, summaries, leave, saved, changed, inspect }
       <button aria-label={selection.repairStepId ? '返回任务' : '返回流程'} disabled={saving} onClick={leave}><ArrowLeft/></button>
       <input aria-label="流程名称" value={draft.name} disabled={saving} onChange={e => update({ name: e.target.value })}/>
       {draft !== initial && <small>未保存</small>}
-      <button className="rn-primary" onClick={save} disabled={saving || !draft.name.trim()}>{saving ? '保存中' : '保存'}</button>
+      <button className="rn-primary" onClick={save} disabled={saving || !draft.name.trim()}><Save/>{saving ? '保存中' : '保存'}</button>
     </div>
     {notice && <button className="rn-notice" role="alert" onClick={() => notify('')}>{notice}</button>}
     <div className="rn-editor-body" ref={node => { if (node) node.inert = saving }}>
-      {step ? <>
+      <div className="rn-canvas">
+        {scriptOnly ? <><p>此流程仅含脚本，请在完整工作台中修改代码。</p><pre>{draft.script_code}</pre></> : <>
+          <div className="rn-outline-head">
+            <strong><ListOrdered/>主步骤 · {draft.steps.length}</strong>
+            <ActionPickerPopover title="添加步骤" align="end" trigger={<button><Plus/>添加步骤</button>}
+              onSelect={type => {
+                const next = createNewStep(type)
+                update({ steps: [...draft.steps, next] })
+                select(next.id)
+              }}/>
+          </div>
+          <Outline steps={draft.steps} selected={selected} select={select}/>
+          {!draft.steps.length && <p className="rn-empty">添加第一个步骤，开始编排流程</p>}
+        </>}
+      </div>
+      {step && <div className="rn-detail">
         <div className="rn-bar">
           <button onClick={() => select('')}><ArrowLeft/>步骤列表</button>
           <button className="rn-danger" onClick={() => {
@@ -94,20 +112,6 @@ function Draft({ initial, selection, summaries, leave, saved, changed, inspect }
             onLink={(steps, focus) => { update({ steps }); select(focus) }}
             onChange={next => update({ steps: updateStepInTree(draft.steps, step.id, () => next) })}/>
         </Suspense></div>
-      </> : <div className="rn-canvas">
-        {scriptOnly ? <><p>此流程仅含脚本，请在完整工作台中修改代码。</p><pre>{draft.script_code}</pre></> : <>
-          <Outline steps={draft.steps} select={select}/>
-          <label><Plus/>添加步骤
-            <select aria-label="添加步骤" value="" onChange={e => {
-              const next = createNewStep(e.target.value)
-              update({ steps: [...draft.steps, next] })
-              select(next.id)
-            }}>
-              <option value="" disabled>选择动作</option>
-              {ACTION_DEFS.map(action => <option value={action.type} key={action.type}>{action.label}</option>)}
-            </select>
-          </label>
-        </>}
       </div>}
     </div>
   </>

@@ -1,24 +1,24 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { clamp, dockFrame, dragAnchor, interpolate, physicalRect, type Anchor, type Frame, type Stage } from './geometry'
+import { clamp, defaultSize, dockFrame, dragAnchor, interpolate, physicalRect, resizeFrame, type Anchor, type DockSize, type Frame, type Stage } from './geometry'
 import { native, type Native } from './desktop'
 
 // Only one IPC call in flight. Replace any intermediate pending frame with the
 // latest one, including the final frame if the animation has already stopped.
 function clipper(bridge: Native) {
-  let pending: number[] | undefined
+  let pending: { rect: number[]; shadow: boolean } | undefined
   let busy = false
   let last = ''
-  return async (frame: Frame) => {
-    pending = physicalRect(frame, window.devicePixelRatio)
+  return async (frame: Frame, shadow: boolean) => {
+    pending = { rect: physicalRect(frame, window.devicePixelRatio), shadow }
     if (busy) return
     busy = true
     try {
       while (pending) {
-        const rect = pending
+        const args = pending
         pending = undefined
-        const key = rect.join()
+        const key = args.rect.join() + args.shadow
         if (key === last) continue
-        await bridge.invoke('clip', { rect })
+        await bridge.invoke('clip', args)
         last = key
       }
     } catch (error) {
@@ -32,29 +32,41 @@ function clipper(bridge: Native) {
 
 const clip = native && clipper(native)
 const positionKey = 'runfold.runo.position.v1'
+const sizeKey = 'runfold.runo.size.v1'
+function initialSize(): DockSize {
+  try {
+    const size = JSON.parse(localStorage.getItem(sizeKey) || 'null')
+    if (Object.keys(defaultSize).every(k => Number.isFinite(size?.[k]) && size[k] > 0)) {
+      return { width: size.width, height: size.height, editorWidth: size.editorWidth }
+    }
+  } catch { /* Use defaults. */ }
+  return { ...defaultSize }
+}
+
 function initialPosition(): Anchor {
   try {
     const pos = JSON.parse(localStorage.getItem(positionKey) || 'null')
     if (Number.isFinite(pos?.x) && Number.isFinite(pos?.y) && pos.x >= 0 && pos.x <= 1 && pos.y >= 0 && pos.y <= 1) {
-      return { x: pos.x * innerWidth, y: pos.y * innerHeight }
+      return { x: pos.x * innerWidth, y: pos.y * innerHeight,
+        side: pos.side === 'left' || pos.side === 'right' ? pos.side : undefined }
     }
   } catch { /* Storage may be disabled. */ }
   return { x: innerWidth / 2 + Math.min(484, innerWidth - 28) / 2 - 30, y: innerHeight * .75 }
 }
 
-export function useDock(stage: Stage, preferredHeight: number, reduced: boolean) {
+export function useDock(stage: Stage, reduced: boolean) {
   const ref = useRef<HTMLDivElement>(null)
   const frame = useRef<Frame>()
-  const [initial] = useState(initialPosition)
-  const anchor = useRef(initial)
   const [dragging, setDragging] = useState(false)
-  const relayout = useRef<(stage: Stage, height: number, reduced: boolean) => void>()
+  const relayout = useRef<(stage: Stage, reduced: boolean, reset?: boolean) => void>()
 
   useLayoutEffect(() => {
     const dock = ref.current!
+    const size = initialSize()
+    let anchor = initialPosition()
     let raf = 0, dragFrame = 0
-    let currentStage = stage, currentHeight = preferredHeight
-    let drag: { id: number; x: number; y: number; start: Frame } | undefined
+    let currentStage = stage
+    let drag: { id: number; x: number; y: number; start: Frame; edge: string } | undefined
     let moved = false
     const draw = (f: Frame) => {
       const previous = frame.current
@@ -66,13 +78,13 @@ export function useDock(stage: Stage, preferredHeight: number, reduced: boolean)
       if (previous?.progress !== f.progress) css.setProperty('--p', String(f.progress))
       if (previous?.open !== f.open) css.setProperty('--open', String(f.open))
       if (previous?.extra !== f.extra) css.setProperty('--extra', f.extra + 'px')
-      void clip?.(f)
+      void clip?.(f, currentStage !== 'boot')
     }
     const layout = (animate = false) => {
       cancelAnimationFrame(raf)
       const from = frame.current
-      const to = dockFrame(currentStage, anchor.current, innerWidth, innerHeight, currentHeight)
-      const side = anchor.current.side ?? (anchor.current.x < innerWidth / 2 ? 'left' : 'right')
+      const to = dockFrame(currentStage, anchor, innerWidth, innerHeight, size)
+      const side = anchor.side ?? (anchor.x < innerWidth / 2 ? 'left' : 'right')
       if ((!from?.extra || to.extra) && dock.dataset.side !== side) dock.dataset.side = side
       const finish = () => {
         draw(to)
@@ -96,12 +108,14 @@ export function useDock(stage: Stage, preferredHeight: number, reduced: boolean)
     const down = (e: PointerEvent) => {
       moved = false
       const target = e.target as HTMLElement
-      if (e.button || !e.isPrimary || !target.closest('[data-grip]') ||
+      const grip = target.closest<HTMLElement>('[data-grip],[data-resize]')
+      if (e.button || !e.isPrimary || !grip ||
         target.closest('button:not([data-grip]),textarea,input')) return
       // The native hit region ends immediately at the orb. Capture before the
       // first movement so even a quick flick cannot fall through to the desktop.
-      target.closest('[data-grip]')!.setPointerCapture(e.pointerId)
-      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, start: frame.current! }
+      grip.setPointerCapture(e.pointerId)
+      if (dock.dataset.moving) layout()
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, start: frame.current!, edge: grip.dataset.resize || '' }
       setDragging(true)
     }
     const move = (e: PointerEvent) => {
@@ -109,7 +123,16 @@ export function useDock(stage: Stage, preferredHeight: number, reduced: boolean)
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y
       if (!moved && Math.hypot(dx, dy) < 4) return
       moved = true
-      anchor.current = dragAnchor(drag.start, dx, dy, innerWidth, innerHeight, dock.dataset.side === 'right')
+      const right = dock.dataset.side === 'right'
+      if (drag.edge) {
+        const next = resizeFrame(drag.start, drag.edge, dx, dy, innerWidth, innerHeight)
+        if (/[we]/.test(drag.edge)) size[next.extra ? 'editorWidth' : 'width'] = next.width
+        if (/[ns]/.test(drag.edge)) size.height = next.height
+        anchor = { x: next.x + (right ? next.width - 30 : 30), y: next.y + next.height - 30,
+          side: right ? 'right' : 'left' }
+      } else {
+        anchor = dragAnchor(drag.start, dx, dy, innerWidth, innerHeight, right)
+      }
       if (!dragFrame) dragFrame = requestAnimationFrame(() => { dragFrame = 0; layout() })
     }
     const end = (event: Event) => {
@@ -118,8 +141,9 @@ export function useDock(stage: Stage, preferredHeight: number, reduced: boolean)
       setDragging(false)
       if (!moved) return
       try {
-        const { x, y } = anchor.current
-        localStorage.setItem(positionKey, JSON.stringify({ x: x / innerWidth, y: y / innerHeight }))
+        localStorage.setItem(sizeKey, JSON.stringify(size))
+        const { x, y, side } = anchor
+        localStorage.setItem(positionKey, JSON.stringify({ x: x / innerWidth, y: y / innerHeight, side }))
       } catch { /* The current session still keeps its position. */ }
     }
     const click = (e: MouseEvent) => {
@@ -130,9 +154,12 @@ export function useDock(stage: Stage, preferredHeight: number, reduced: boolean)
       moved = false
     }
     const resize = () => layout()
-    relayout.current = (nextStage, height, instant) => {
+    relayout.current = (nextStage, instant, reset) => {
+      if (reset) {
+        Object.assign(size, defaultSize)
+        try { localStorage.removeItem(sizeKey) } catch { /* Keep defaults for this session. */ }
+      }
       currentStage = nextStage
-      currentHeight = height
       layout(!drag && !instant)
     }
     const controller = new AbortController()
@@ -151,6 +178,6 @@ export function useDock(stage: Stage, preferredHeight: number, reduced: boolean)
       cancelAnimationFrame(dragFrame)
     }
   }, [])
-  useLayoutEffect(() => relayout.current?.(stage, preferredHeight, reduced), [stage, preferredHeight, reduced])
-  return { ref, dragging }
+  useLayoutEffect(() => relayout.current?.(stage, reduced), [stage, reduced])
+  return { ref, dragging, resetSize: () => relayout.current?.(stage, reduced, true) }
 }

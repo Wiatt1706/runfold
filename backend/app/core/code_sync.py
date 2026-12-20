@@ -192,10 +192,23 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
 
     if t == "web_click":
         cands = p.get("selector_candidates") or []
-        extra = f", selector_candidates={list(cands)!r}" if isinstance(cands, list) and cands else ""
+        extras = []
+        if isinstance(cands, list) and cands:
+            extras.append(f"selector_candidates={list(cands)!r}")
+        if p.get("action") == "hover":
+            extras.append("action='hover'")
+        if str(p.get("until_selector") or "").strip():
+            extras.append(f"until_selector={str(p['until_selector']).strip()!r}")
+            if p.get("until_state") and p.get("until_state") != "visible":
+                extras.append(f"until_state={p['until_state']!r}")
+            if int(p.get("until_timeout_ms", 2200) or 2200) != 2200:
+                extras.append(f"until_timeout_ms={int(p['until_timeout_ms'])}")
+            if int(p.get("until_attempts", 3) or 3) != 3:
+                extras.append(f"until_attempts={int(p['until_attempts'])}")
+        extra_str = (", " + ", ".join(extras)) if extras else ""
         return [
             f"ctx.web.click({p.get('selector', '')!r}, button={p.get('button', 'left')!r}, "
-            f"clicks={int(p.get('clicks', 1) or 1)}{extra})"
+            f"clicks={int(p.get('clicks', 1) or 1)}{extra_str})"
         ]
 
     if t == "web_input":
@@ -233,7 +246,8 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         return [f"ctx.vars[{var_name!r}] = ctx.web.eval_js({p.get('script', '')!r})"]
 
     if t == "web_switch_tab":
-        return [f"ctx.web.switch_tab(match={p.get('match', '')!r}, new_url={p.get('new_url', '')!r})"]
+        extra_close = ", close_current=True" if p.get("close_current") else ""
+        return [f"ctx.web.switch_tab(match={p.get('match', '')!r}, new_url={p.get('new_url', '')!r}{extra_close})"]
 
     if t == "web_scroll":
         return [f"ctx.web.scroll(delta_y={int(p.get('delta_y', 600) or 600)}, selector={p.get('selector', '')!r})"]
@@ -402,6 +416,7 @@ def _render_condition_expr(p: dict[str, Any]) -> str:
         sel = str(p.get("selector") or "")
         mm = str(p.get("match_mode") or "exists")
         tgt = str(p.get("target") or "")
+        wms = int(p.get("wait_ms") or 0)
         kw = [f"{sel!r}"]
         if mm != "exists":
             kw.append(f"match_mode={mm!r}")
@@ -409,6 +424,8 @@ def _render_condition_expr(p: dict[str, Any]) -> str:
             kw.append(f"target={tgt!r}")
         if p.get("within_current_card"):
             kw.append("within_current_card=True")
+        if wms > 0:
+            kw.append(f"wait_ms={wms}")
         expr = f"ctx.check_web({', '.join(kw)})"
     else:
         expr = str(p.get("expression") or "True").strip() or "True"
@@ -474,17 +491,18 @@ def _parse_condition_test(test_node: ast.AST, expr_src: str) -> tuple[dict[str, 
                 mm = str(_arg_val(pos, kw, 1, "match_mode", "exists") or "exists")
                 tgt = str(_arg_val(pos, kw, 2, "target", "") or "")
                 wc = bool(_arg_val(pos, kw, 3, "within_current_card", False))
-                return (
-                    {
-                        "cond_type": "web_element",
-                        "selector": sel,
-                        "match_mode": mm,
-                        "target": tgt,
-                        "within_current_card": wc,
-                        "negate": negate,
-                    },
-                    f"判断网页元素 {sel[:16]}",
-                )
+                wms = int(_arg_val(pos, kw, 4, "wait_ms", 0) or 0)
+                c_out: dict[str, Any] = {
+                    "cond_type": "web_element",
+                    "selector": sel,
+                    "match_mode": mm,
+                    "target": tgt,
+                    "within_current_card": wc,
+                    "negate": negate,
+                }
+                if wms > 0:
+                    c_out["wait_ms"] = wms
+                return c_out, f"判断网页元素 {sel[:16]}"
 
     return {"cond_type": "expr", "expression": expr_src}, f"条件分支 ({expr_src[:20]})"
 
@@ -560,8 +578,12 @@ def steps_to_python(steps: list[WorkflowStep], indent: int = 0, *, _numbers: dic
             kw_parts = [f"source_mode={sm!r}"]
             if sm == "web_cards":
                 kw_parts.append(f"selector={p.get('selector', '')!r}")
+                if p.get("click_inner"):
+                    kw_parts.append(f"click_inner={p.get('click_inner')!r}")
                 if p.get("return_mode") and p.get("return_mode") != "none":
                     kw_parts.append(f"return_mode={p.get('return_mode')!r}")
+                if isinstance(p.get("filter"), dict) and p["filter"].get("enabled"):
+                    kw_parts.append(f"filter={p.get('filter')!r}")
             elif sm == "uia_items":
                 if p.get("window_title"):
                     kw_parts.append(f"window_title={p.get('window_title', '')!r}")
@@ -611,7 +633,8 @@ def steps_to_python(steps: list[WorkflowStep], indent: int = 0, *, _numbers: dic
                 pool_name = str(p.get("pool_name") or "").strip()
                 view_arg = f", view_id={p['view_id']!r}" if p.get("view_id") else ""
                 reliable_arg = ", reliable_consume=True" if p.get("reliable_consume") is True else ""
-                lines.append(f"{pad}for {item_var} in ctx.iter_pool({pool_name!r}, max_items={max_items_v}{view_arg}{reliable_arg}):")
+                sp_arg = ", single_pass=False" if p.get("single_pass") is False else ""
+                lines.append(f"{pad}for {item_var} in ctx.iter_pool({pool_name!r}, max_items={max_items_v}{view_arg}{reliable_arg}{sp_arg}):")
                 lines.append(f"{pad}    ctx.vars[{item_var!r}] = {item_var}")
             elif lmode == "text_lines":
                 item_var = str(p.get("item_var") or "kw").strip() or "kw"
@@ -970,7 +993,18 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
         btn = str(_arg_val(pos, kw, 1, "button", "left") or "left")
         clicks = int(_arg_val(pos, kw, 2, "clicks", 1) or 1)
-        return "web_click", f"点击网页元素 {sel[:22]}", {"selector": sel, "button": btn, "clicks": clicks}
+        params_c: dict[str, Any] = {"selector": sel, "button": btn, "clicks": clicks}
+        if "selector_candidates" in kw and isinstance(kw["selector_candidates"][1], list):
+            params_c["selector_candidates"] = list(kw["selector_candidates"][1])
+        if "action" in kw and kw["action"][1] == "hover":
+            params_c["action"] = "hover"
+        if "until_selector" in kw and str(kw["until_selector"][1] or "").strip():
+            params_c["until_selector"] = str(kw["until_selector"][1]).strip()
+            params_c["until_state"] = str(_arg_val(pos, kw, 99, "until_state", "visible") or "visible")
+            params_c["until_timeout_ms"] = int(_arg_val(pos, kw, 99, "until_timeout_ms", 2200) or 2200)
+            params_c["until_attempts"] = int(_arg_val(pos, kw, 99, "until_attempts", 3) or 3)
+        verb_lbl = "悬停网页元素" if params_c.get("action") == "hover" else "点击网页元素"
+        return "web_click", f"{verb_lbl} {sel[:22]}", params_c
 
     if chain == ["ctx", "web", "input_text"]:
         sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
@@ -1009,8 +1043,12 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
 
     if chain == ["ctx", "web", "switch_tab"]:
         match = str(_arg_val(pos, kw, 0, "match", "") or "")
-        new_url = str(_arg_val(pos, kw, 1, "new_url", "") or "")
-        return "web_switch_tab", "切换 / 新建标签页", {"match": match, "new_url": new_url}
+        new_url = str(_arg_val(pos, kw, 2, "new_url", _arg_val(pos, kw, 1, "new_url", "")) or "")
+        close_cur = bool(_arg_val(pos, kw, 3, "close_current", False))
+        p_tab: dict[str, Any] = {"match": match, "new_url": new_url}
+        if close_cur:
+            p_tab["close_current"] = True
+        return "web_switch_tab", "关闭当前标签页" if (close_cur and not match and not new_url) else "切换 / 新建标签页", p_tab
 
     if chain == ["ctx", "web", "scroll"]:
         dy = int(_arg_val(pos, kw, 0, "delta_y", 600) or 600)
@@ -1177,10 +1215,10 @@ def _static_pool_loop(stmt: ast.For, call: ast.Call, loop_var: str) -> bool:
     names = ("pool_name", "max_items")
     args = dict(zip(names, call.args))
     for kw in call.keywords:
-        if kw.arg in args or kw.arg not in (*names, "view_id", "reliable_consume"):
+        if kw.arg in args or kw.arg not in (*names, "view_id", "reliable_consume", "single_pass"):
             return False
         args[kw.arg] = kw.value
-    types = {"pool_name": str, "max_items": int, "view_id": str, "reliable_consume": bool}
+    types = {"pool_name": str, "max_items": int, "view_id": str, "reliable_consume": bool, "single_pass": bool}
     if "pool_name" not in args or any(type(_lit(node)[1]) is not types[key] for key, node in args.items()):
         return False
     body = stmt.body[1:] if _is_loop_boilerplate_stmt(stmt.body[0], loop_var) else stmt.body
@@ -1322,6 +1360,7 @@ def _merge_with_existing(
         if step_type == "loop":
             merged_params.pop("reliable_consume", None)
             merged_params.pop("view_id", None)
+            merged_params.pop("single_pass", None)
         merged_params.update(parsed_params)
 
         # Smart name refresh: if user edited key content in code (e.g., text_input text / web_goto url)
@@ -1663,6 +1702,8 @@ def _parse_block(
                         loop_params["reliable_consume"] = True
                         if sid not in existing_by_id:
                             loop_params["on_item_error"] = "fail"
+                    if _arg_val(pos_p, kw_p, 4, "single_pass", True) is False:
+                        loop_params["single_pass"] = False
                     loop_default_name = f"遍历数据池「{pname[:14]}」"
                 elif iter_chain == ["ctx", "iter_lines"]:
                     pos_l2, kw_l2 = _extract_call_args(stmt.iter)

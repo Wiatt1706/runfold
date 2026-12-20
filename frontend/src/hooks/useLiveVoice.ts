@@ -33,7 +33,13 @@ export type LiveVoiceControlEvent = {
   reply?: string
 }
 
-export type LiveVoiceMode = 'pragmatic' | 'openai_realtime' | 'gemini_live'
+export type LiveVoiceMode =
+  | 'pragmatic'
+  | 'hybrid_stream'
+  | 'modular_stream'
+  | 'openai_realtime'
+  | 'gemini_live'
+  | 'local_private'
 
 export type LiveVoiceOptions = {
   target?: Connection

@@ -1016,15 +1016,19 @@ class WorkflowRunner(StepExecutor):
         vision_mode: str = "structure_first",
         silent_desktop: bool = True,
         headless: bool = False,
+        parallel_background: bool = False,
+        enforce_safety_gate: bool = False,
         stream: Any = None,
         on_action: Optional[Callable[[dict[str, Any]], None]] = None,
         ai_bridge: Optional[AIBridge] = None,
     ) -> dict[str, Any]:
         """Run a one-off conversational agent task under desktop/stop coordination without persisting a workflow."""
         from app.core.ai_agent import run_bounded_agent
+        from app.core.streaming_copilot import copilot_hub
+        from app.engine.action_contract import ContractAssessment, safety_gate_broker
 
         scope_norm = str(scope or "auto").strip().lower()
-        needs_desktop = not (scope_norm == "web" and headless)
+        needs_desktop = not (scope_norm == "web" and headless) and not parallel_background
         stop_evt = threading.Event()
         with self._lock:
             if self._closing:
@@ -1083,6 +1087,22 @@ class WorkflowRunner(StepExecutor):
             elif scope_norm == "web" and getattr(ctx.web, "_page", None) is None:
                 ctx.web.connect(mode="persistent" if headless else "cdp", cdp_url=cfg.default_cdp_url or "http://127.0.0.1:9222", headless=headless)
 
+            def _gate_cb(assessment: ContractAssessment) -> tuple[bool, str]:
+                return safety_gate_broker.request_confirmation(
+                    assessment,
+                    timeout_sec=120.0,
+                    stop_checker=_check_stop,
+                )
+
+            def _ghost_cb(gx: int, gy: int, summary: str) -> None:
+                copilot_hub._update_ghost(
+                    active=True,
+                    x=gx,
+                    y=gy,
+                    label=summary,
+                    window_title=window_title,
+                )
+
             res = run_bounded_agent(
                 ctx,
                 goal=goal,
@@ -1093,12 +1113,17 @@ class WorkflowRunner(StepExecutor):
                 use_skill_cache=True,
                 vision_mode=vision_mode,
                 silent_desktop=silent_desktop,
+                prefer_background=bool(silent_desktop and not window_title),
                 window_title=window_title,
                 log_fn=lambda m, lvl: logs.append({"level": lvl, "message": m}),
                 on_action=on_action,
+                safety_gate=_gate_cb if enforce_safety_gate else None,
+                ghost_cursor_cb=_ghost_cb if silent_desktop else None,
             )
             return {**res, "logs": logs[-20:]}
         finally:
+            if silent_desktop:
+                copilot_hub._update_ghost(active=False)
             try:
                 web.close()
             finally:
@@ -1638,6 +1663,286 @@ class WorkflowRunner(StepExecutor):
                 handle.refresh_hud()
                 broadcaster.emit("assist_changed", {"run_id": handle.run_id})
 
+    _RETRIGGERABLE_UI_TYPES = frozenset({
+        "web_click", "web_scroll", "window_activate", "mouse_click", "uia_click", "ocr_click", "image_click",
+    })
+    _COMMIT_ACTION_WORDS = (
+        "发送", "提交", "支付", "付款", "确认支付", "删除", "清空", "注销", "下单", "购买", "转账",
+        "submit", "send", "pay", "delete", "checkout", "purchase",
+    )
+
+    @classmethod
+    def _is_safe_predecessor(
+        cls,
+        prev_info: Optional[dict[str, Any]],
+        settings: WorkflowSettings,
+        guarded: bool,
+        *,
+        explicit_retry_prev: bool = False,
+    ) -> bool:
+        if not prev_info or guarded or settings.assist_on_error:
+            return False
+        if not explicit_retry_prev and not getattr(settings, "step_coupling", True):
+            return False
+        if int(getattr(settings, "step_coupling_retries", 2) or 0) <= 0:
+            return False
+        prev_step: WorkflowStep = prev_info["step"]
+        if prev_step.type not in cls._RETRIGGERABLE_UI_TYPES:
+            return False
+        prev_params = prev_step.params or {}
+        if prev_params.get("completion_check"):
+            return False
+        if prev_step.type == "web_click":
+            if prev_info.get("opened_new_tab") or prev_info.get("url_changed"):
+                return False
+        if not explicit_retry_prev and not prev_params.get("allow_retrigger"):
+            hay = f"{prev_step.name or ''} {prev_params.get('selector', '')} {prev_params.get('query', '')}".lower()
+            if any(word in hay for word in cls._COMMIT_ACTION_WORDS):
+                return False
+        return True
+
+    @staticmethod
+    def _current_web_url(ctx: ExecutionContext) -> str:
+        web = getattr(ctx, "web", None)
+        if not (isinstance(WebSession, type) and isinstance(web, WebSession)):
+            return ""
+        sync_fn = getattr(web, "sync_latest_page", None)
+        if callable(sync_fn):
+            try:
+                sync_fn()
+            except Exception:
+                pass
+        page = getattr(web, "_page", None)
+        if page is None:
+            return ""
+        try:
+            if page.is_closed():
+                return ""
+            u = page.url
+            return u if isinstance(u, str) else ""
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _probe_implicit_target_ready(step: WorkflowStep, ctx: ExecutionContext) -> Optional[bool]:
+        """
+        Zero-config implicit readiness probe for web-targeted steps.
+        Returns True if the step's own target element is already visible, False if not yet visible,
+        or None if this step has no implicit web target (or WebSession is not live).
+        """
+        web = getattr(ctx, "web", None)
+        if not (isinstance(WebSession, type) and isinstance(web, WebSession)):
+            return None
+        sync_fn = getattr(web, "sync_latest_page", None)
+        if callable(sync_fn):
+            try:
+                sync_fn()
+            except Exception:
+                pass
+        page = getattr(web, "_page", None)
+        if page is None:
+            return None
+        try:
+            if page.is_closed():
+                return None
+        except Exception:
+            return None
+
+        p = render_template(step.params or {}, ctx.vars, ctx.secrets)
+        if step.type == "loop_list":
+            if str(p.get("source_mode") or "web_cards").strip() != "web_cards":
+                return None
+            sel = str(p.get("selector") or "").strip()
+            if not sel:
+                return None
+            try:
+                items = ctx.web.query_list_items(sel)
+                return bool(items)
+            except Exception:
+                return None
+
+        if step.type not in ("web_click", "web_input", "web_extract", "web_select"):
+            return None
+        sel = str(p.get("selector") or "").strip()
+        if not sel:
+            return None
+        cands = [str(c).strip() for c in (p.get("selector_candidates") or p.get("selectorCandidates") or []) if str(c).strip()]
+        all_sels = [sel] + [c for c in cands if c != sel]
+        card = ctx.current_card if p.get("within_current_card") else None
+        p_sel = str(card.get("selector", "")) if card else ""
+        p_idx = card.get("index") if card else None
+        p_uid = str(card.get("uid", "")) if card else ""
+
+        saw_real_count = False
+        for s in all_sels:
+            main, frames = ctx.web._scopes_for(page, s, p_sel, p_idx, parent_uid=p_uid)
+            for base, _lbl, _raw in [main] + frames:
+                try:
+                    cnt = base.count()
+                except Exception:
+                    continue
+                if isinstance(cnt, bool) or not isinstance(cnt, int):
+                    continue
+                saw_real_count = True
+                if cnt <= 0:
+                    continue
+                vis, status = ctx.web._first_visible_with_status(base)
+                if vis is not None and status == "visible":
+                    return True
+                if status == "unknown":
+                    return None
+        return False if saw_real_count else None
+
+    def _ensure_step_precondition(
+        self,
+        step: WorkflowStep,
+        prev_info: Optional[dict[str, Any]],
+        ctx: ExecutionContext,
+        settings: WorkflowSettings,
+        handle: Optional[ActiveRunHandle],
+        depth: int,
+        emit_log: Callable[..., None],
+        workflow_id: str,
+        guarded: bool,
+    ) -> None:
+        """
+        Enforce step-to-step causal coupling before executing `step`:
+        1) Explicit `params.precondition`: must hold before running `step`; optionally backtracks to re-trigger `prev_step`.
+        2) Zero-config implicit target readiness: when `prev_step` is a safe UI trigger and `step`'s own target is not
+           yet visible, automatically backtracks to re-trigger `prev_step` so swallowed clicks / two-step drawers self-heal.
+        """
+        raw_pre = (step.params or {}).get("precondition")
+        if raw_pre:
+            try:
+                pre_cond = ScreenCondition.model_validate(raw_pre)
+                if not pre_cond.value.strip():
+                    raise ValueError("请填写步骤前置条件")
+                timeout_sec = max(0, min(120, int(raw_pre.get("timeout_sec", 8))))
+                on_fail = str(raw_pre.get("on_fail") or "retry_prev").strip().lower()
+            except (TypeError, ValueError) as exc:
+                raise StopRequestedError("步骤前置条件配置无效，请检查步骤属性") from exc
+
+            can_retry_prev = on_fail == "retry_prev" and self._is_safe_predecessor(
+                prev_info, settings, guarded, explicit_retry_prev=True
+            )
+            max_backtracks = max(0, min(5, int(getattr(settings, "step_coupling_retries", 2) or 0))) if can_retry_prev else 0
+            interval = 0.45 if pre_cond.kind == "screen_text" else 0.14
+            overall_deadline = time.monotonic() + timeout_sec
+
+            for backtrack_idx in range(max_backtracks + 1):
+                if backtrack_idx < max_backtracks:
+                    round_deadline = min(overall_deadline, time.monotonic() + min(2.2, max(0.4, timeout_sec / max(1, max_backtracks + 1))))
+                else:
+                    round_deadline = overall_deadline
+
+                while True:
+                    if handle:
+                        handle.check_stop()
+                    ctx.web.check_access(flush=True, stop_text=settings.web_stop_text)
+                    res_state = observe(ctx, settings.interruption_rules, pre_cond)
+                    if res_state == "blocked":
+                        self._check_screen(step, ctx, settings, handle, before=True)
+                        continue
+                    if res_state == "ready":
+                        if backtrack_idx > 0:
+                            emit_log(
+                                f"✓ 回溯重触发上一步后，当前步骤「{step.name}」前置条件已满足",
+                                "success",
+                                step.id,
+                                step.name,
+                            )
+                        return
+                    if time.monotonic() >= round_deadline:
+                        break
+                    ctx.sleep(min(interval, max(0.05, round_deadline - time.monotonic())))
+
+                if backtrack_idx < max_backtracks and prev_info is not None:
+                    prev_step: WorkflowStep = prev_info["step"]
+                    emit_log(
+                        f"↺ 步骤「{step.name}」前置条件（{pre_cond.kind}: {pre_cond.value[:24]}）未就绪，自动回溯补触发上一步「{prev_step.name}」(第 {backtrack_idx + 1}/{max_backtracks} 次)",
+                        "warn",
+                        step.id,
+                        step.name,
+                    )
+                    u0 = self._current_web_url(ctx)
+                    r_prev = self._execute_step_core(prev_step, ctx, settings, handle, depth, emit_log, workflow_id=workflow_id)
+                    u1 = self._current_web_url(ctx)
+                    prev_info["opened_new_tab"] = bool(isinstance(r_prev, dict) and r_prev.get("opened_new_tab"))
+                    prev_info["url_changed"] = bool(u0 and u1 and u1 != u0)
+                    if prev_info["opened_new_tab"] or prev_info["url_changed"]:
+                        break
+
+            if on_fail == "assist" and handle:
+                emit_log(f"步骤「{step.name}」前置条件超时，已暂停等待远程协助确认", "warn", step.id, step.name)
+                fake_step = step.model_copy(deep=True)
+                fake_step.params = {**(step.params or {}), "completion_check": raw_pre}
+                self._check_screen(fake_step, ctx, settings, handle, before=False)
+                return
+            raise RuntimeError(
+                f"步骤「{step.name}」前置条件未满足（{pre_cond.kind}: {pre_cond.value}，等待 {timeout_sec}s 超时），已阻止盲目执行"
+            )
+
+        # Phase 2: Zero-config implicit causal coupling between safe UI predecessor and current web-targeted step
+        if prev_info is not None:
+            web = getattr(ctx, "web", None)
+            sync_fn = getattr(web, "sync_latest_page", None)
+            if callable(sync_fn):
+                try:
+                    sync_fn()
+                except Exception:
+                    pass
+            prev_page = prev_info.get("page_after")
+            cur_page = getattr(web, "_page", None) if web is not None else None
+            if prev_page is not None and cur_page is not None and cur_page is not prev_page:
+                prev_info["opened_new_tab"] = True
+        if not self._is_safe_predecessor(prev_info, settings, guarded):
+            return
+        ready = self._probe_implicit_target_ready(step, ctx)
+        if ready is not False:
+            return
+
+        max_backtracks = max(0, min(5, int(getattr(settings, "step_coupling_retries", 2) or 0)))
+        wait_window_s = 1.8
+        for backtrack_idx in range(max_backtracks + 1):
+            poll_end = time.monotonic() + wait_window_s
+            while time.monotonic() < poll_end:
+                if handle:
+                    handle.check_stop()
+                ctx.sleep(0.12)
+                if self._probe_implicit_target_ready(step, ctx) is not False:
+                    if backtrack_idx > 0:
+                        emit_log(
+                            f"✓ 回溯补触发「{prev_info['step'].name}」后，当前步骤「{step.name}」目标已就绪",
+                            "success",
+                            step.id,
+                            step.name,
+                        )
+                    return
+
+            if backtrack_idx < max_backtracks and prev_info is not None:
+                prev_step = prev_info["step"]
+                emit_log(
+                    f"↺ 步骤「{step.name}」目标尚未出现，自动回溯补触发上一步「{prev_step.name}」(第 {backtrack_idx + 1}/{max_backtracks} 次)",
+                    "warn",
+                    step.id,
+                    step.name,
+                )
+                u0 = self._current_web_url(ctx)
+                try:
+                    r_prev = self._execute_step_core(prev_step, ctx, settings, handle, depth, emit_log, workflow_id=workflow_id)
+                except (StopRequestedError, SkipRemainingError, TakeoverRecordError, WebAccessRestricted):
+                    raise
+                except Exception:
+                    # Predecessor trigger may have vanished because the target actually just rendered — re-probe once!
+                    if self._probe_implicit_target_ready(step, ctx) is True:
+                        return
+                    return
+                u1 = self._current_web_url(ctx)
+                prev_info["opened_new_tab"] = bool(isinstance(r_prev, dict) and r_prev.get("opened_new_tab"))
+                prev_info["url_changed"] = bool(u0 and u1 and u1 != u0)
+                if prev_info["opened_new_tab"] or prev_info["url_changed"]:
+                    return
+
     def _run_steps_list(
         self,
         steps: list[WorkflowStep],
@@ -1651,6 +1956,7 @@ class WorkflowRunner(StepExecutor):
         completed = 0
         total = len(steps)
         pool = getattr(ctx, "pool", None)
+        last_trigger: Optional[dict[str, Any]] = None
         for idx, step in enumerate(steps, 1):
             if handle:
                 handle.check_stop()
@@ -1741,6 +2047,18 @@ class WorkflowRunner(StepExecutor):
                             next_enabled = next((steps[j] for j in range(idx, len(steps)) if steps[j].enabled), None)
                         ctx.web.check_access(stop_text=settings.web_stop_text)
                         self._check_screen(live_step, ctx, settings, handle, before=True)
+                        self._ensure_step_precondition(
+                            live_step,
+                            last_trigger,
+                            ctx,
+                            settings,
+                            handle,
+                            depth,
+                            emit_log,
+                            workflow_id,
+                            guarded,
+                        )
+                        url_before_step = self._current_web_url(ctx)
                         res = self._execute_step_core(
                             live_step,
                             ctx,
@@ -1751,11 +2069,22 @@ class WorkflowRunner(StepExecutor):
                             workflow_id=workflow_id,
                             next_step=next_enabled,
                         )
+                        url_after_step = self._current_web_url(ctx)
                         ctx.web.check_access(
                             flush=live_step.type in ("web_goto", "web_click", "web_input", "web_select", "web_scroll", "web_extract"),
                             stop_text=settings.web_stop_text,
                         )
                         self._check_screen(live_step, ctx, settings, handle)
+                        if live_step.type in ("condition_if", "loop", "loop_list", "call_workflow", "human_approval", "web_goto", "web_switch_tab"):
+                            last_trigger = None
+                        elif live_step.type not in ("wait", "log_message", "set_var"):
+                            last_trigger = {
+                                "step": live_step,
+                                "result": res,
+                                "opened_new_tab": bool(isinstance(res, dict) and res.get("opened_new_tab")),
+                                "url_changed": bool(url_before_step and url_after_step and url_after_step != url_before_step),
+                                "page_after": getattr(ctx.web, "_page", None) if isinstance(WebSession, type) and isinstance(getattr(ctx, "web", None), WebSession) else None,
+                            }
                         if guarded and isinstance(res, dict):
                             if ((live_step.type == "ai_agent" and (res.get("needs_review") or not res.get("success")))
                                     or (live_step.type == "http_request" and res.get("ok") is False)

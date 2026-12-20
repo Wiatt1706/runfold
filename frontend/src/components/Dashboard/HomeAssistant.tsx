@@ -192,9 +192,18 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
     {started ? <div className="chat-top"><img src="./wordmark.svg" alt="Runfold" width="78"/>
       <button onClick={reset} disabled={busy}><Plus/>{t('新对话','New chat')}</button></div> :
       <div className="welcome">
-        <img src="./icon.svg" alt=""/>
+        <div className="welcome-art" aria-hidden="true">
+          <svg viewBox="0 0 356 120" fill="none">
+            <path d="M0 97H62Q74 97 83 88L113 58Q122 49 134 49H247M93 7H144Q156 7 165 16L191 42Q198 49 209 49" stroke="currentColor"/>
+            <path d="M42 72H69Q77 72 84 65L109 40Q116 33 128 33H253M117 108H164Q176 108 185 99L209 75Q218 66 230 66H331" stroke="currentColor" strokeDasharray="4 5"/>
+            <g fill="white" stroke="#8db5fa" strokeWidth="1.5">
+              <circle cx="142" cy="49" r="4"/><circle cx="164" cy="108" r="3"/><circle cx="91" cy="80" r="3"/>
+            </g>
+          </svg>
+          <img src="./icon.svg" alt=""/>
+        </div>
         <h1>{t('今天想自动化什么？','What would you like to automate?')}</h1>
-        <p>{t('描述你的工作，我会把它拆成可编辑的步骤。','Describe a task and I’ll turn it into editable steps.')}</p>
+        <p>{t('用一句话描述任务，生成可编辑的流程。','Describe a task to turn it into an editable workflow.')}</p>
       </div>}
     {started && <div className="thread" ref={log} role="log">
       {turns.map(({user,assistant},i) => <div key={i}>
@@ -295,13 +304,13 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
     <LiveVoiceBanner live={liveVoice} />
     <div className="composer glass">
       <textarea ref={composer} aria-label={t('描述流程','Describe a task')} rows={1} value={input} disabled={busy} maxLength={1600}
-        placeholder={t('描述任务、数据表或定时计划，或查找已有流程…','Describe a task, table or schedule, or find a workflow…')}
+        placeholder={t('例如，每天上午 9 点把昨天的订单汇总成表格…','For example, summarize yesterday’s orders at 9 AM…')}
         onChange={e => setInput(e.target.value)} onKeyDown={e => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send() }
         }}/>
       <div>
-        <button onClick={configure}><Settings2/>{t('模型设置','Model settings')}</button>
-        <div className="flex items-center gap-1.5">
+        <button className="model-settings" aria-label={t('模型设置','Model settings')} title={t('模型设置','Model settings')} onClick={configure}><Settings2/><span>{t('模型设置','Model settings')}</span></button>
+        <div className="voice-tools">
           <LiveVoiceButton live={liveVoice} disabled={busy} />
           <button
             type="button"
@@ -336,6 +345,7 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
     </div>
     {!started && <>
       <div className="examples">
+        <span>{t('试一试','Try')}</span>
         <button onClick={() => send(t('打开 https://example.com 并记录第一个标题','Open https://example.com and log the first heading'))}><Globe/>{t('提取网页标题','Extract a heading')}</button>
         <button onClick={() => send(t('等待 2 秒，然后输出日志：完成','Wait 2 seconds, then log: Done'))}><Timer/>{t('等待并记录结果','Wait and log')}</button>
         <button onClick={() => send(t('帮我建一个二手车车型和话术的多维表，并生成每天9点自动在抖音搜今日用户发私信的工作流','Create a used-car table and daily workflow'))}><Sparkles/>{t('定时搜客与建表','Plan lead capture')}</button>

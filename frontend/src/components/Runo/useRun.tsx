@@ -105,7 +105,15 @@ export function useRun(expand: () => void, inDetails: boolean) {
       }
     }
   }
-  async function start(workflowId: string, name: string, revision: string, pauseOnError: boolean) {
+  function start(workflowId: string, name: string, revision: string, pauseOnError: boolean) {
+    return launch(workflowId, name, () => api.runWorkflow(workflowId, {
+      expected_edit_revision: revision, pause_on_error: pauseOnError, companion_hud: !!native,
+    }))
+  }
+  function once(goal: string, model: 'default' | 'fast') {
+    return launch('', goal, () => api.runDesktopOnce(goal, model, !!native))
+  }
+  async function launch(workflowId: string, name: string, submit: () => Promise<{ run_id: string }>) {
     if (dispatching.current || active) throw new Error('已有任务正在运行')
     dispatching.current = true
     pending.current = undefined
@@ -115,9 +123,7 @@ export function useRun(expand: () => void, inDetails: boolean) {
     stopRequested.current = false
     setError('')
     try {
-      const { run_id } = await api.runWorkflow(workflowId, {
-        expected_edit_revision: revision, pause_on_error: pauseOnError, companion_hud: !!native,
-      })
+      const { run_id } = await submit()
       setSnapshot(undefined)
       setOffline(false)
       setRun({ id: run_id, name, workflowId })
@@ -159,7 +165,7 @@ export function useRun(expand: () => void, inDetails: boolean) {
   const desktopControl = !document.hidden && !offline && !controlling && !syncing
     && status?.id === id && status?.status === 'running'
     && !status.paused && !status.paused_reason && status.desktop_control === true
-  return { active: active || starting, desktopControl, start, stop, banner, compact, run, status,
+  return { active: active || starting, desktopControl, start, once, stop, banner, compact, run, status,
     controlling: controlling || syncing, offline, control,
     refresh: () => setTick(t => t + 1) }
 }

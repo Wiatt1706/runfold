@@ -10,17 +10,20 @@ use runfold_win32::audio::{
 };
 use runfold_win32::capture::{
     capture_dirty_screen, capture_primary_bgra_if_changed, capture_region_bgr, capture_region_bgra,
-    capture_screen_region, capture_stats as win_capture_stats, compute_dhash,
-    diff_luma_tiles as win_diff_luma_tiles, hamming_distance,
+    capture_screen_region, capture_stats as win_capture_stats, capture_window_surface,
+    compute_dhash, diff_luma_tiles as win_diff_luma_tiles, hamming_distance,
     sample_screen_luma as win_sample_screen_luma,
 };
 use runfold_win32::hooks::{
     NativeHookGuard, NativeInterventionGuard as WinNativeInterventionGuard,
 };
 use runfold_win32::uia::{
-    click_control, set_control_text, snapshot_actionable_controls, ControlTarget,
+    background_click_point, background_scroll_window, background_send_key, click_control,
+    set_control_text, snapshot_actionable_controls, ControlTarget,
 };
-use runfold_win32::window::{active_non_studio_window, find_window, list_windows, WindowInfo};
+use runfold_win32::window::{
+    active_non_studio_window, find_parallel_target_window, find_window, list_windows, WindowInfo,
+};
 use runfold_win32::{ensure_dpi_aware, NativeError};
 use std::sync::Mutex;
 
@@ -64,6 +67,10 @@ impl NativeStopGuard {
 
     fn is_stop_requested(&self) -> bool {
         self.inner.state.is_stop_requested()
+    }
+
+    fn stop_reason(&self) -> &'static str {
+        self.inner.state.stop_reason()
     }
 
     fn reset_stop(&self) {
@@ -215,7 +222,8 @@ impl NativeSensoryMotor {
         Ok(res.unbind())
     }
 
-    #[pyo3(signature = (window_title="", include_screenshot=true, max_elements=50, max_width=1440, quality=80))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (window_title="", include_screenshot=true, max_elements=50, max_width=1440, quality=80, prefer_background=false))]
     fn observe_desktop(
         &self,
         py: Python<'_>,
@@ -224,9 +232,12 @@ impl NativeSensoryMotor {
         max_elements: usize,
         max_width: u32,
         quality: u8,
+        prefer_background: bool,
     ) -> PyResult<Py<PyDict>> {
         let target = if !window_title.trim().is_empty() {
             find_window(window_title, "", None, false)
+        } else if prefer_background {
+            find_parallel_target_window("", "", true)
         } else {
             active_non_studio_window()
         };
@@ -249,7 +260,9 @@ impl NativeSensoryMotor {
             d.set_item("cx", el.cx)?;
             d.set_item("cy", el.cy)?;
             d.set_item("editable", el.editable)?;
+            d.set_item("is_password", el.is_password)?;
             d.set_item("supports_silent", el.supports_silent)?;
+            d.set_item("supports_scroll", el.supports_scroll)?;
             elems_list.append(d)?;
         }
         out.set_item("elements", elems_list)?;
@@ -261,8 +274,16 @@ impl NativeSensoryMotor {
         }
 
         if include_screenshot || elements.is_empty() {
-            let rect = target.as_ref().map(|w| w.rect);
-            let shot = capture_screen_region(rect, max_width, quality).map_err(to_py_err)?;
+            let shot = if let Some(ref win) = target {
+                if prefer_background || !win.foreground {
+                    capture_window_surface(win.hwnd, win.rect, max_width, quality)
+                        .map_err(to_py_err)?
+                } else {
+                    capture_screen_region(Some(win.rect), max_width, quality).map_err(to_py_err)?
+                }
+            } else {
+                capture_screen_region(None, max_width, quality).map_err(to_py_err)?
+            };
             out.set_item("data_url", &shot.data_url)?;
             out.set_item("orig_width", shot.orig_width)?;
             out.set_item("orig_height", shot.orig_height)?;
@@ -320,6 +341,7 @@ impl NativeSensoryMotor {
         d.set_item("cx", res.cx)?;
         d.set_item("cy", res.cy)?;
         d.set_item("silent", res.silent)?;
+        d.set_item("is_password", res.is_password)?;
         Ok(d.unbind())
     }
 
@@ -362,7 +384,49 @@ impl NativeSensoryMotor {
         d.set_item("cx", res.cx)?;
         d.set_item("cy", res.cy)?;
         d.set_item("silent", res.silent)?;
+        d.set_item("is_password", res.is_password)?;
         Ok(d.unbind())
+    }
+
+    #[pyo3(signature = (hwnd, screen_x, screen_y, right_button=false))]
+    fn background_click(
+        &self,
+        hwnd: isize,
+        screen_x: i32,
+        screen_y: i32,
+        right_button: bool,
+    ) -> PyResult<bool> {
+        background_click_point(hwnd, screen_x, screen_y, right_button).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (hwnd, delta_clicks=-3, screen_x=None, screen_y=None))]
+    fn background_scroll(
+        &self,
+        hwnd: isize,
+        delta_clicks: i32,
+        screen_x: Option<i32>,
+        screen_y: Option<i32>,
+    ) -> PyResult<bool> {
+        background_scroll_window(hwnd, delta_clicks, screen_x, screen_y).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (hwnd, key="PageDown"))]
+    fn background_key(&self, hwnd: isize, key: &str) -> PyResult<bool> {
+        background_send_key(hwnd, key).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (title_pattern="", process_pattern="", prefer_background=true))]
+    fn find_parallel_window(
+        &self,
+        py: Python<'_>,
+        title_pattern: &str,
+        process_pattern: &str,
+        prefer_background: bool,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        match find_parallel_target_window(title_pattern, process_pattern, prefer_background) {
+            Some(win) => Ok(Some(window_to_dict(py, &win)?)),
+            None => Ok(None),
+        }
     }
 }
 

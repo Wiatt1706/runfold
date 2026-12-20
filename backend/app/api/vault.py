@@ -106,8 +106,10 @@ def _config_response(cfg: GlobalConfig) -> dict:
     d = cfg.model_dump()
     if d.pop("mobile_pin_auto"):
         d["mobile_pin"] = ""
-    if d.get("ai_api_key"):
-        d["ai_api_key"] = "••••" + d["ai_api_key"][-4:] if len(d["ai_api_key"]) > 6 else "••••••"
+    for key_field in ("ai_api_key", "audio_asr_api_key", "audio_tts_api_key"):
+        if d.get(key_field):
+            val = d[key_field]
+            d[key_field] = "••••" + val[-4:] if len(val) > 6 else "••••••"
     for name in NETWORK_SECRETS:
         if d[name]:
             d[name] = _MASK
@@ -124,8 +126,9 @@ def save_config(cfg: GlobalConfig):
     prior = db.get_global_config()
     # Only explicit edits replace stored values. Never save the UI's placeholders.
     updates = cfg.model_dump(exclude_unset=True, exclude={"mobile_pin_auto"})
-    if updates.get("ai_api_key", "").startswith("••••"):
-        updates.pop("ai_api_key")
+    for key_field in ("ai_api_key", "audio_asr_api_key", "audio_tts_api_key"):
+        if updates.get(key_field, "").startswith("••••"):
+            updates.pop(key_field)
     if "mobile_pin" in updates:
         updates["mobile_pin"] = updates["mobile_pin"].strip()
         if prior.mobile_pin_auto and not updates["mobile_pin"]:

@@ -1,8 +1,10 @@
-import { Crop } from 'lucide-react'
+import { Crop, Globe, CheckCircle2, Loader2 } from 'lucide-react'
 import { SimpleSelect } from '../../ui/select'
 import type { StepFields } from './useStepFields'
 
-export function ConditionFields({ p, form, updateParam, handleCropTemplate, templates, busyTool }: StepFields) {
+export function ConditionFields({
+  p, form, updateParam, handleCropTemplate, handlePickWebElement, handleVerifyWebSelector, templates, busyTool,
+}: StepFields) {
   const condType = (p.cond_type || 'expr') as 'var_check' | 'screen_text' | 'screen_image' | 'web_element' | 'expr'
   return (
     <div className="space-y-3">
@@ -104,23 +106,36 @@ export function ConditionFields({ p, form, updateParam, handleCropTemplate, temp
 
       {condType === 'web_element' && (
         <div className="space-y-2.5">
-          {form.text('selector', '网页元素选择器 (CSS / XPath)', '', { placeholder: ".badge-online 或 button.chat" })}
           <div className="grid grid-cols-2 gap-2">
-            {form.select('match_mode', null, 'exists', [
-              { value: 'exists', label: '元素存在' },
-              { value: 'not_exists', label: '元素不存在' },
+            <button type="button" onClick={() => handlePickWebElement('selector')} disabled={!!busyTool} className="w-full af-btn-secondary border-[#c7d2fe] bg-[#eef2ff]/60 text-[#4338ca] hover:bg-[#e0e7ff] py-1.5 text-xs">
+              {busyTool === 'webpick' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}
+              拾取网页元素
+            </button>
+            <button type="button" onClick={() => handleVerifyWebSelector('selector')} disabled={!!busyTool} className="w-full af-btn-secondary border-[#bbf7d0] bg-[#f0fdf4]/70 text-[#15803d] hover:bg-[#dcfce7] py-1.5 text-xs">
+              {busyTool === 'webverify' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+              验证元素
+            </button>
+          </div>
+          {form.text('selector', '网页元素选择器 (CSS / XPath)', '', { placeholder: "如 #login-full-panel 或 button:has-text(\"登录\")" })}
+          <div className="grid grid-cols-2 gap-2">
+            {form.select('match_mode', '判断条件', 'visible', [
+              { value: 'visible', label: '元素可见（推荐 · 忽略隐藏节点）' },
+              { value: 'not_visible', label: '元素不可见或不存在' },
+              { value: 'exists', label: 'DOM 中存在（含隐藏）' },
+              { value: 'not_exists', label: 'DOM 中不存在' },
               { value: 'text_contains', label: '元素文字包含' },
               { value: 'text_not_contains', label: '元素文字不含' },
             ])}
-            <label className="flex items-center gap-1.5 text-xs text-[#15803d] font-medium cursor-pointer">
-              <input
-                type="checkbox"
-                checked={!!p.within_current_card}
-                onChange={(e) => updateParam('within_current_card', e.target.checked)}
-              />
-              限定当前卡片内
-            </label>
+            {form.number('wait_ms', '观察等待 (ms)', 0, { min: 0, max: 30000, step: 500 })}
           </div>
+          <label className="flex items-center gap-1.5 text-xs text-[#15803d] font-medium cursor-pointer">
+            <input
+              type="checkbox"
+              checked={!!p.within_current_card}
+              onChange={(e) => updateParam('within_current_card', e.target.checked)}
+            />
+            限定当前卡片内
+          </label>
           {(p.match_mode === 'text_contains' || p.match_mode === 'text_not_contains') && (
             form.text('target', null, '', { className: "af-input text-xs", placeholder: "匹配文字内容" })
           )}

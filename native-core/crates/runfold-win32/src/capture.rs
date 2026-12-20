@@ -403,6 +403,7 @@ mod imp {
     use std::sync::{mpsc, Mutex, OnceLock};
     use std::thread;
     use windows::core::Interface;
+    use windows::Win32::Foundation::{BOOL, HWND};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -417,12 +418,19 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
+        HDC, SRCCOPY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetSystemMetrics, IsWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+    }
+
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
     const DXGI_WAIT_TIMEOUT_HRESULT: i32 = 0x887A_0027_u32 as i32;
 
@@ -826,6 +834,94 @@ mod imp {
         encode_rgba_to_jpeg_data_url(rgba, rw, rh, ox, oy, max_width, quality)
     }
 
+    /// Zero-focus per-window surface capture via `PrintWindow(PW_RENDERFULLCONTENT)`.
+    /// Captures background or partially overlapped target windows without activating them,
+    /// falling back to screen-region capture if the target window rejects `PrintWindow` (e.g. blank surface).
+    pub fn capture_window_surface(
+        hwnd_val: isize,
+        rect: WindowRect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<CapturedFrame> {
+        let w = rect.width;
+        let h = rect.height;
+        if hwnd_val == 0 || w <= 0 || h <= 0 {
+            return capture_screen_region(Some(rect), max_width, quality);
+        }
+        let hwnd = HWND(hwnd_val as *mut _);
+        // SAFETY: `IsWindow` checks validity; GDI DC & bitmap handles are deterministically released before returning.
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return capture_screen_region(Some(rect), max_width, quality);
+            }
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return capture_screen_region(Some(rect), max_width, quality);
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return capture_screen_region(Some(rect), max_width, quality);
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return capture_screen_region(Some(rect), max_width, quality);
+            }
+            let old = SelectObject(mem_dc, bmp);
+            let mut printed = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
+            if !printed {
+                printed = PrintWindow(hwnd, mem_dc, 0).as_bool();
+            }
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            let lines = if printed {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h as u32,
+                    Some(bgra.as_mut_ptr().cast()),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+
+            // Guard against GPU apps that return `TRUE` from PrintWindow with an all-zero buffer.
+            let non_black = lines > 0
+                && bgra
+                    .as_chunks::<64>()
+                    .0
+                    .iter()
+                    .any(|chunk| chunk.iter().any(|&b| b > 4));
+            if !non_black {
+                return capture_screen_region(Some(rect), max_width, quality);
+            }
+            bgra_to_rgba_in_place(&mut bgra);
+            encode_rgba_to_jpeg_data_url(
+                bgra, w as u32, h as u32, rect.left, rect.top, max_width, quality,
+            )
+        }
+    }
+
     /// Capture raw 3-channel BGR bytes for direct zero-GDI-overhead OpenCV / NumPy integration.
     pub fn capture_region_bgr(region: Option<WindowRect>) -> Result<(Vec<u8>, u32, u32, i32, i32)> {
         let (bgra, rw, rh, ox, oy) = capture_region_bgra(region)?;
@@ -867,6 +963,15 @@ mod imp {
 
     pub fn capture_screen_region(
         _region: Option<WindowRect>,
+        _max_width: u32,
+        _quality: u8,
+    ) -> Result<CapturedFrame> {
+        Err(NativeError::Win32("Not running on Windows".into()))
+    }
+
+    pub fn capture_window_surface(
+        _hwnd_val: isize,
+        _rect: WindowRect,
         _max_width: u32,
         _quality: u8,
     ) -> Result<CapturedFrame> {
@@ -930,7 +1035,7 @@ pub fn maybe_encode_dirty_bgra(
 
 pub use imp::{
     capture_dirty_screen, capture_primary_bgra_if_changed, capture_region_bgr, capture_region_bgra,
-    capture_screen_region, sample_screen_luma,
+    capture_screen_region, capture_window_surface, sample_screen_luma,
 };
 
 #[cfg(test)]

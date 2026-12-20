@@ -1,16 +1,40 @@
-//! GIL-free Win32 low-level keyboard/mouse hooks for F12 emergency stop and human intervention detection.
+//! GIL-free Win32 low-level keyboard/mouse hooks for double-Esc / F12 emergency stop and human intervention detection.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const AUTOFORGE_SYNTHETIC_TAG: usize = 0xAF0F_6E01;
+pub const DOUBLE_ESC_WINDOW_MS: u64 = 380;
+pub const VK_ESCAPE_U32: u32 = 0x1B;
+pub const VK_F12_U32: u32 = 0x7B;
 
-#[derive(Debug, Default)]
+const STOP_REASON_NONE: u8 = 0;
+const STOP_REASON_F12: u8 = 1;
+const STOP_REASON_DOUBLE_ESC: u8 = 2;
+
+#[derive(Debug)]
 pub struct HookState {
     pub emergency_stop: AtomicBool,
     pub human_intervened: AtomicBool,
+    stop_reason_code: AtomicU8,
+    esc_held: AtomicBool,
+    last_esc_down_ms: AtomicU64,
+    epoch: Instant,
+}
+
+impl Default for HookState {
+    fn default() -> Self {
+        Self {
+            emergency_stop: AtomicBool::new(false),
+            human_intervened: AtomicBool::new(false),
+            stop_reason_code: AtomicU8::new(STOP_REASON_NONE),
+            esc_held: AtomicBool::new(false),
+            last_esc_down_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
+    }
 }
 
 impl HookState {
@@ -18,8 +42,20 @@ impl HookState {
         self.emergency_stop.load(Ordering::Acquire)
     }
 
+    pub fn stop_reason(&self) -> &'static str {
+        match self.stop_reason_code.load(Ordering::Acquire) {
+            STOP_REASON_F12 => "f12",
+            STOP_REASON_DOUBLE_ESC => "double_esc",
+            _ => "",
+        }
+    }
+
     pub fn reset_stop(&self) {
         self.emergency_stop.store(false, Ordering::Release);
+        self.stop_reason_code
+            .store(STOP_REASON_NONE, Ordering::Release);
+        self.esc_held.store(false, Ordering::Release);
+        self.last_esc_down_ms.store(0, Ordering::Release);
     }
 
     pub fn has_human_intervened(&self) -> bool {
@@ -29,6 +65,48 @@ impl HookState {
     pub fn reset_human_intervened(&self) {
         self.human_intervened.store(false, Ordering::Release);
     }
+
+    pub fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64 + 1
+    }
+
+    /// Evaluate a physical keyboard edge in `<1 us` without locks.
+    /// Single `Esc` passes through cleanly; two distinct `Esc` presses within `380 ms` (or `F12`) latch emergency stop.
+    pub fn record_physical_key(&self, is_down: bool, vk_code: u32, now_ms: u64) -> bool {
+        if vk_code == VK_F12_U32 {
+            if is_down {
+                self.stop_reason_code
+                    .store(STOP_REASON_F12, Ordering::Release);
+                self.emergency_stop.store(true, Ordering::Release);
+                return true;
+            }
+            return false;
+        }
+        if vk_code == VK_ESCAPE_U32 {
+            if !is_down {
+                self.esc_held.store(false, Ordering::Release);
+                return false;
+            }
+            let prev_ms = self.last_esc_down_ms.load(Ordering::Acquire);
+            // Suppress auto-repeat while Esc is continuously held down.
+            if self.esc_held.swap(true, Ordering::AcqRel) && now_ms.saturating_sub(prev_ms) < 900 {
+                return false;
+            }
+            self.last_esc_down_ms.store(now_ms, Ordering::Release);
+            if prev_ms > 0 && now_ms.saturating_sub(prev_ms) <= DOUBLE_ESC_WINDOW_MS {
+                self.last_esc_down_ms.store(0, Ordering::Release);
+                self.stop_reason_code
+                    .store(STOP_REASON_DOUBLE_ESC, Ordering::Release);
+                self.emergency_stop.store(true, Ordering::Release);
+                return true;
+            }
+            return false;
+        }
+        if is_down {
+            self.human_intervened.store(true, Ordering::Release);
+        }
+        false
+    }
 }
 
 /// Platform-neutral state machine mirroring Runfold's `HumanInterventionGuard`.
@@ -36,7 +114,9 @@ pub struct InterventionState {
     epoch: Instant,
     active: AtomicBool,
     paused: AtomicBool,
-    grace_until_ms: std::sync::atomic::AtomicU64,
+    grace_until_ms: AtomicU64,
+    esc_held: AtomicBool,
+    last_esc_down_ms: AtomicU64,
     move_threshold_px: f64,
     overlay_pids: Mutex<Vec<u32>>,
     move_anchor: Mutex<Option<(i32, i32, u64)>>,
@@ -49,7 +129,9 @@ impl InterventionState {
             epoch: Instant::now(),
             active: AtomicBool::new(true),
             paused: AtomicBool::new(false),
-            grace_until_ms: std::sync::atomic::AtomicU64::new(0),
+            grace_until_ms: AtomicU64::new(0),
+            esc_held: AtomicBool::new(false),
+            last_esc_down_ms: AtomicU64::new(0),
             move_threshold_px: move_threshold_px.max(8) as f64,
             overlay_pids: Mutex::new(Vec::new()),
             move_anchor: Mutex::new(None),
@@ -188,8 +270,39 @@ impl InterventionState {
         vk_code: u32,
         injected_or_tagged: bool,
     ) -> Option<(&'static str, &'static str)> {
-        const VK_F12_U32: u32 = 0x7B;
-        if self.should_ignore_now() || injected_or_tagged || vk_code == VK_F12_U32 {
+        self.evaluate_key_at(is_key_down, vk_code, injected_or_tagged, self.now_ms() + 1)
+    }
+
+    pub fn evaluate_key_at(
+        &self,
+        is_key_down: bool,
+        vk_code: u32,
+        injected_or_tagged: bool,
+        now_ms: u64,
+    ) -> Option<(&'static str, &'static str)> {
+        if injected_or_tagged || vk_code == VK_F12_U32 {
+            return None;
+        }
+        if vk_code == VK_ESCAPE_U32 {
+            if !is_key_down {
+                self.esc_held.store(false, Ordering::Release);
+                return None;
+            }
+            let prev_ms = self.last_esc_down_ms.load(Ordering::Acquire);
+            if self.esc_held.swap(true, Ordering::AcqRel) && now_ms.saturating_sub(prev_ms) < 900 {
+                return None;
+            }
+            self.last_esc_down_ms.store(now_ms, Ordering::Release);
+            if prev_ms > 0 && now_ms.saturating_sub(prev_ms) <= DOUBLE_ESC_WINDOW_MS {
+                self.last_esc_down_ms.store(0, Ordering::Release);
+                return Some(("emergency_stop", "检测到双击 Esc 紧急叫停"));
+            }
+            if self.should_ignore_now() {
+                return None;
+            }
+            return Some(("key_press", "检测到人工键盘操作"));
+        }
+        if self.should_ignore_now() {
             return None;
         }
         if is_key_down {
@@ -205,13 +318,13 @@ mod imp {
     use std::sync::OnceLock;
     use std::thread;
     use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_F12;
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW, GetWindowThreadProcessId,
         PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
         WindowFromPoint, GA_ROOT, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
-        MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     };
 
     static GLOBAL_HOOK_STATE: OnceLock<Arc<HookState>> = OnceLock::new();
@@ -312,13 +425,11 @@ mod imp {
                 || info.dwExtraInfo == AUTOFORGE_SYNTHETIC_TAG;
             if !injected {
                 let msg = wparam.0 as u32;
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                if is_down || is_up {
                     if let Some(st) = GLOBAL_HOOK_STATE.get() {
-                        if info.vkCode == VK_F12.0 as u32 {
-                            st.emergency_stop.store(true, Ordering::Release);
-                        } else {
-                            st.human_intervened.store(true, Ordering::Release);
-                        }
+                        let _ = st.record_physical_key(is_down, info.vkCode, st.now_ms());
                     }
                 }
             }
@@ -392,13 +503,16 @@ mod imp {
                 || info.dwExtraInfo == AUTOFORGE_SYNTHETIC_TAG;
             let msg = wparam.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            if let Some(slot) = INTERVENTION_SLOT.get() {
-                if let Ok(guard) = slot.try_lock() {
-                    if let Some(ref st) = *guard {
-                        if let Some((kind, detail)) =
-                            st.evaluate_key(is_down, info.vkCode, injected)
-                        {
-                            st.push_event(kind, detail);
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if is_down || is_up {
+                if let Some(slot) = INTERVENTION_SLOT.get() {
+                    if let Ok(guard) = slot.try_lock() {
+                        if let Some(ref st) = *guard {
+                            if let Some((kind, detail)) =
+                                st.evaluate_key(is_down, info.vkCode, injected)
+                            {
+                                st.push_event(kind, detail);
+                            }
                         }
                     }
                 }
@@ -563,6 +677,55 @@ mod tests {
             st.evaluate_mouse(false, true, 80, 10, false, |_, _| false)
                 .map(|e| e.0),
             Some("mouse_move")
+        );
+    }
+
+    #[test]
+    fn double_esc_triggers_stop_without_false_positive_on_single_or_held_esc() {
+        let hook = HookState::default();
+        // Single Esc must NOT latch emergency_stop or human_intervened
+        assert!(!hook.record_physical_key(true, VK_ESCAPE_U32, 100));
+        assert!(!hook.is_stop_requested());
+        assert!(!hook.has_human_intervened());
+
+        // Auto-repeat while holding Esc down must NOT trigger double-Esc
+        assert!(!hook.record_physical_key(true, VK_ESCAPE_U32, 140));
+        assert!(!hook.record_physical_key(true, VK_ESCAPE_U32, 180));
+        assert!(!hook.is_stop_requested());
+
+        // Release Esc, wait > 380ms, press again -> still single Esc
+        assert!(!hook.record_physical_key(false, VK_ESCAPE_U32, 200));
+        assert!(!hook.record_physical_key(true, VK_ESCAPE_U32, 650));
+        assert!(!hook.is_stop_requested());
+
+        // Release and press a second time within 380ms -> latches double_esc emergency stop!
+        assert!(!hook.record_physical_key(false, VK_ESCAPE_U32, 700));
+        assert!(hook.record_physical_key(true, VK_ESCAPE_U32, 860));
+        assert!(hook.is_stop_requested());
+        assert_eq!(hook.stop_reason(), "double_esc");
+
+        hook.reset_stop();
+        assert!(!hook.is_stop_requested());
+        assert_eq!(hook.stop_reason(), "");
+
+        // F12 continues to work as single-key emergency stop
+        assert!(hook.record_physical_key(true, VK_F12_U32, 1000));
+        assert!(hook.is_stop_requested());
+        assert_eq!(hook.stop_reason(), "f12");
+
+        // InterventionState also emits emergency_stop on double-Esc even inside grace period
+        let iv = InterventionState::new(40);
+        iv.arm_grace(2.0);
+        assert!(iv
+            .evaluate_key_at(true, VK_ESCAPE_U32, false, 100)
+            .is_none());
+        assert!(iv
+            .evaluate_key_at(false, VK_ESCAPE_U32, false, 130)
+            .is_none());
+        assert_eq!(
+            iv.evaluate_key_at(true, VK_ESCAPE_U32, false, 280)
+                .map(|e| e.0),
+            Some("emergency_stop")
         );
     }
 }

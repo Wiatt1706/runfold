@@ -30,6 +30,8 @@ pub fn is_runfold_overlay_title(title: &str) -> bool {
         || title.contains("Runfold 悬浮")
         || title.contains("Runfold 区域框选")
         || title.contains("Runfold 屏幕拾取")
+        || title.contains("Runfold · Runo")
+        || title.contains("Runfold · 语音胶囊")
 }
 
 pub fn is_runfold_studio_title(title: &str) -> bool {
@@ -284,6 +286,37 @@ pub fn active_non_studio_window() -> Option<WindowInfo> {
     }
     visible.sort_by_key(|w| std::cmp::Reverse(rank_key(w)));
     visible.into_iter().next()
+}
+
+/// Select the best target window for zero-focus parallel execution.
+/// When `prefer_non_foreground` is true and at least one visible non-foreground app window exists
+/// (e.g. browser/mail on the right while the user types in an IDE on the left), returns that background window
+/// so the user's active editor focus and cursor are never disturbed.
+pub fn find_parallel_target_window(
+    title_pattern: &str,
+    process_pattern: &str,
+    prefer_non_foreground: bool,
+) -> Option<WindowInfo> {
+    if !title_pattern.trim().is_empty() || !process_pattern.trim().is_empty() {
+        return find_window(title_pattern, process_pattern, None, false);
+    }
+    let mut visible: Vec<WindowInfo> = list_windows(false)
+        .into_iter()
+        .filter(|w| {
+            !w.minimized
+                && !is_runfold_overlay_title(&w.title)
+                && !is_runfold_studio_title(&w.title)
+        })
+        .collect();
+    if prefer_non_foreground {
+        let mut bg: Vec<WindowInfo> = visible.iter().filter(|w| !w.foreground).cloned().collect();
+        if !bg.is_empty() {
+            bg.sort_by_key(|w| std::cmp::Reverse(rank_key(w)));
+            return bg.into_iter().next();
+        }
+    }
+    visible.sort_by_key(|w| std::cmp::Reverse(rank_key(w)));
+    visible.into_iter().next().or_else(active_non_studio_window)
 }
 
 pub fn find_window(

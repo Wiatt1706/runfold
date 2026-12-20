@@ -426,7 +426,7 @@ export default function DesktopStudioApp() {
       },
       {
         id: 'act_runo', group: t('快捷工具','Tools'),
-        title: t('打开 Runo 悬浮助手','Open Runo assistant'),
+        title: t('打开 Runo 网页版','Open Runo in browser'),
         sub: t('在新标签页中使用语音、对话和流程','Voice, chat and workflows in a new tab'),
         icon: MessageSquare,
         action: () => { window.open('/?runo=1', '_blank', 'noopener,noreferrer') },
@@ -587,9 +587,7 @@ export default function DesktopStudioApp() {
             )}
           </div>
 
-          {/* Center-Right: JetBrains Search Everywhere Trigger + Essential Utilities */}
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-            <button className="text-xs font-semibold px-2" title={t('切换至英文 · 刷新界面','Switch to Chinese · Reload')} onClick={switchLanguage}>{t('EN','中文')}</button>
             <button
               onClick={() => {
                 setCmdOpen(true)
@@ -605,8 +603,8 @@ export default function DesktopStudioApp() {
               <span className="ml-auto hidden md:inline"><kbd className="af-kbd">Ctrl K</kbd></span>
             </button>
 
-            {/* Minimalist Icon-Only Global Utility Rail (Spotlight / Phone / Console / Emergency Stop) */}
-            <div className="flex items-center sm:gap-1.5 sm:ml-1">
+            <div className="flex items-center sm:gap-1 sm:ml-1 sm:border-l sm:border-slate-200 sm:pl-3">
+              <button className="h-8 rounded-lg text-xs font-semibold px-2 text-slate-600 hover:bg-slate-100" title={t('切换至英文 · 刷新界面','Switch to Chinese · Reload')} onClick={switchLanguage}>{t('EN','中文')}</button>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button

@@ -10,7 +10,7 @@ def new_id(prefix: str = "") -> str:
 
 
 class ScreenCondition(BaseModel):
-    kind: Literal["web_visible", "web_text", "window", "screen_text", "screen_image"]
+    kind: Literal["web_visible", "web_text", "web_url", "window", "screen_text", "screen_image"]
     value: str = Field(max_length=1024)
     window: str = Field(default="", max_length=200)
 
@@ -43,6 +43,10 @@ class WorkflowSettings(BaseModel):
     on_conflict: Literal["queue", "skip"] = "queue"
     # Smart Adaptive Pacing (auto-condense redundant human daydreaming while patiently waiting for slow loading!)
     smart_pacing: bool = True
+    # General-purpose Step-to-Step Causal Coupling: verify current step's precondition/target readiness
+    # before running, and safely re-trigger an idempotent UI predecessor if its effect hasn't materialized yet.
+    step_coupling: bool = True
+    step_coupling_retries: int = Field(default=2, ge=0, le=5)
 
     def with_parent_web_limits(self, parent: WorkflowSettings) -> WorkflowSettings:
         limits = (parent.web_action_limit, self.web_action_limit)
@@ -210,9 +214,27 @@ class GlobalConfig(BaseModel):
     ai_model: str = "gpt-4o"
     ai_vision_model: str = "gpt-4o"
     ai_fast_model: str = ""  # Optional low-latency model for fast L2 intent routing & simple checks
-    ai_realtime_provider: Literal["pragmatic", "openai_realtime", "gemini_live"] = "pragmatic"
+    ai_realtime_provider: Literal[
+        "pragmatic",
+        "hybrid_stream",
+        "modular_stream",
+        "openai_realtime",
+        "gemini_live",
+        "local_private",
+    ] = "pragmatic"
     ai_realtime_model: str = ""  # Optional native WebSocket multimodal model (OpenAI Realtime / Gemini Live)
     ai_realtime_fps: int = 2  # Throttled dirty-frame FPS when Realtime Live vision stream is active
+    # Pluggable Multi-Engine Audio Bus (decouples ASR & TTS from main reasoning LLM)
+    audio_asr_provider: Literal["inherit", "browser", "openai_compatible", "local_sherpa"] = "inherit"
+    audio_asr_base_url: str = ""
+    audio_asr_api_key: str = ""
+    audio_asr_model: str = "whisper-1"
+    audio_tts_provider: Literal["browser", "system_sapi", "openai_tts", "muted"] = "browser"
+    audio_tts_base_url: str = ""
+    audio_tts_api_key: str = ""
+    audio_tts_voice: str = "alloy"
+    copilot_speculative: bool = True  # Execute reflex & read/draft clauses mid-sentence
+    copilot_zero_focus: bool = True  # Operate background windows/tabs without stealing physical cursor
     default_cdp_url: str = "http://127.0.0.1:9222"
     default_human_like: bool = True
     default_mouse_speed: float = 1.0

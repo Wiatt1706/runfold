@@ -45,6 +45,11 @@ try {
     }
     try {
         $exe = & (Join-Path $PSScriptRoot "build-runo.ps1")
+        $entry = Join-Path $root "backend/desktop_entry.py"
+        if (Test-Path -LiteralPath $entry) {
+            & (Join-Path $root "backend/.venv/Scripts/python.exe") $entry --show-orb
+            if ($LASTEXITCODE -eq 0) { return }
+        }
         $proc = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while (!$proc.HasExited -and $proc.MainWindowHandle -eq [IntPtr]::Zero -and $timer.Elapsed.TotalSeconds -lt 22) {

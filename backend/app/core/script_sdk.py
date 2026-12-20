@@ -234,14 +234,18 @@ class _PoolFacade:
 
     @contextmanager
     def acquire(self, name: str, *, reliable: bool, view_id: str, step_id: str = "",
-                check_stop: Optional[Callable[[], None]] = None):
+                check_stop: Optional[Callable[[], None]] = None,
+                exclude_ids: Optional[set[str]] = None):
         """Share the dispatch boundary between visual loops and Python generators."""
         if self._closed:
             raise RuntimeError("运行已结束，不能继续领取数据")
         if not isinstance(reliable, bool):
             raise ValueError("reliable_consume 只能为布尔值")
         if not reliable:
-            yield db.pop_pool_item(name, run_id=self._run_id, view_id=view_id)
+            item = db.pop_pool_item(name, run_id=self._run_id, view_id=view_id, exclude_ids=exclude_ids)
+            if item is not None and exclude_ids is not None and item.get("mode") == "cycle":
+                exclude_ids.add(item["id"])
+            yield item
             return
         item = db.claim_pool_item(name, self._run_id, view_id=view_id, step_id=step_id)
         if item is None:
@@ -838,69 +842,295 @@ class ExecutionContext:
         match_mode: str = "exists",
         target: str = "",
         within_current_card: bool = False,
+        wait_ms: int = 0,
     ) -> bool:
-        """Live CDP DOM check (optionally scoped inside the currently active web card!)."""
+        """
+        Live CDP DOM check (optionally scoped inside the active web card, with optional bounded `wait_ms` poll).
+        Supports `match_mode`:
+          - `visible` / `not_visible`: checks real rendered visibility (width/height > 0, not display:none/hidden)
+          - `exists` / `not_exists`: checks DOM attachment count
+          - `text_contains` / `text_not_contains`: checks inner_text (preferring visible matched node)
+        """
         sel = str(selector or "").strip()
         if not sel:
             return False
-        try:
-            page = self.web._ensure_page()
-            card = self.current_card
-            if within_current_card and card and card.get("selector") and card.get("index") is not None:
-                csel = str(card["selector"]).strip()
-                base = page.locator(f"xpath={csel}") if csel.startswith(("//", "(//")) else page.locator(csel)
-                root = base.nth(int(card["index"]))
-                loc = root.locator(f"xpath={sel}") if sel.startswith(("//", "(//")) else root.locator(sel)
-            else:
-                loc = page.locator(f"xpath={sel}") if sel.startswith(("//", "(//")) else page.locator(sel)
-            cnt = loc.count()
-            if match_mode == "not_exists":
-                return cnt == 0
-            if cnt == 0:
-                return False
-            if match_mode in ("text_contains", "text_not_contains"):
-                txt = (loc.first.inner_text(timeout=2000) or "").strip()
-                has = str(target or "") in txt
-                return (not has) if match_mode == "text_not_contains" else has
-            return True
-        except Exception:
-            return match_mode == "not_exists"
+        mm = str(match_mode or "exists").strip().lower()
+        budget_s = max(0.0, min(30.0, int(wait_ms or 0) / 1000.0))
+        deadline = time.monotonic() + budget_s
 
-    def iter_pool(self, pool_name: str, max_items: int = 50, *, view_id: str = "", reliable_consume: bool = False):
-        """Yield parsed items from a Data Pool / Table up to `max_items` (0 = up to 500)."""
-        cap = 500 if int(max_items or 0) <= 0 else max(1, min(500, int(max_items)))
-        for idx in range(cap):
+        def _probe_once() -> bool:
+            try:
+                page = self.web._ensure_page()
+                card = self.current_card if within_current_card else None
+                p_sel = str(card.get("selector", "")).strip() if card else ""
+                p_idx = card.get("index") if card else None
+                p_uid = str(card.get("uid", "")).strip() if card else ""
+
+                if within_current_card and card and (p_uid or (p_sel and p_idx is not None)):
+                    locs = [
+                        self.web._locator_all(
+                            page, sel, parent_selector=p_sel, parent_index=p_idx, parent_uid=p_uid
+                        )
+                    ]
+                else:
+                    main, frames = self.web._scopes_for(page, sel)
+                    locs = [main[0]] + [fr[0] for fr in frames]
+
+                total_cnt = 0
+                first_vis = None
+                first_any = None
+                any_vis = False
+                for loc in locs:
+                    try:
+                        cnt = loc.count()
+                    except Exception:
+                        continue
+                    if cnt <= 0:
+                        continue
+                    total_cnt += cnt
+                    if first_any is None:
+                        first_any = loc.first
+                    if mm in ("visible", "not_visible", "text_contains", "text_not_contains"):
+                        vis, status = self.web._first_visible_with_status(loc)
+                        if vis is not None:
+                            any_vis = True
+                            if first_vis is None:
+                                first_vis = vis
+                        elif status == "unknown":
+                            any_vis = True
+                            if first_vis is None:
+                                first_vis = loc.first
+
+                if mm == "not_exists":
+                    return total_cnt == 0
+                if mm == "exists":
+                    return total_cnt > 0
+                if mm == "visible":
+                    return any_vis
+                if mm == "not_visible":
+                    return not any_vis
+                if total_cnt == 0:
+                    return False
+                if mm in ("text_contains", "text_not_contains"):
+                    node = first_vis if first_vis is not None else first_any
+                    txt = ((node.inner_text(timeout=2000) if node is not None else "") or "").strip()
+                    has = str(target or "") in txt
+                    return (not has) if mm == "text_not_contains" else has
+                return total_cnt > 0
+            except Exception:
+                return mm in ("not_exists", "not_visible")
+
+        while True:
             self._stop_checker()
-            with self.pool.acquire(pool_name, reliable=reliable_consume, view_id=view_id,
-                                   check_stop=self._stop_checker) as item:
-                if item is None:
-                    break
-                val = item["value"]
-                if isinstance(val, str):
-                    s = val.strip()
-                    if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
-                        try:
-                            val = json.loads(s)
-                        except ValueError:
-                            pass
-                self.vars["loop_index"] = idx
-                with self.pool.iteration(pool_name, item):
-                    yield val
+            if _probe_once():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.12)
 
-    def iter_lines(self, items: Any, max_items: int = 50):
-        """Yield non-empty items from a list or newline/comma-separated text up to `max_items`."""
+    def iter_pool(
+        self,
+        pool_name: str,
+        max_items: int = 50,
+        *,
+        view_id: str = "",
+        reliable_consume: bool = False,
+        single_pass: bool = True,
+        item_var: str = "row",
+    ):
+        """Yield parsed items from a Data Pool / Table up to `max_items` (0 = up to 500)."""
+        from app.core.run_context import _LoopFrame
+
         cap = 500 if int(max_items or 0) <= 0 else max(1, min(500, int(max_items)))
+        var_key = str(item_var or "row").strip() or "row"
+        seen_cycle_ids: Optional[set[str]] = set() if single_pass else None
+        frame = _LoopFrame(self, var_key)
+        try:
+            for idx in range(cap):
+                self._stop_checker()
+                with self.pool.acquire(
+                    pool_name,
+                    reliable=reliable_consume,
+                    view_id=view_id,
+                    check_stop=self._stop_checker,
+                    exclude_ids=seen_cycle_ids,
+                ) as item:
+                    if item is None:
+                        break
+                    val = item["value"]
+                    if isinstance(val, str):
+                        s = val.strip()
+                        if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                            try:
+                                val = json.loads(s)
+                            except ValueError:
+                                pass
+                    self.vars["loop_index"] = idx
+                    self.vars[var_key] = val
+                    self.vars[f"{var_key}_id"] = item["id"]
+                    self.vars[f"{var_key}_remaining"] = item["remaining"]
+                    frame.sync()
+                    with self.pool.iteration(pool_name, item):
+                        yield val
+        finally:
+            frame.close()
+
+    def iter_lines(self, items: Any, max_items: int = 50, *, item_var: str = "kw"):
+        """Yield non-empty items from a list or newline/comma-separated text up to `max_items`."""
+        from app.core.run_context import _LoopFrame
+
+        cap = 500 if int(max_items or 0) <= 0 else max(1, min(500, int(max_items)))
+        var_key = str(item_var or "kw").strip() or "kw"
         if isinstance(items, str):
             raw_list = [ln.strip() for ln in items.replace("\r\n", "\n").splitlines() if ln.strip()]
         elif isinstance(items, list):
             raw_list = list(items)
         else:
             raw_list = list(items) if items else []
-        for idx, it in enumerate(raw_list[:cap]):
-            self._stop_checker()
-            self.vars["loop_index"] = idx
-            with self.pool.iteration():
-                yield it
+        frame = _LoopFrame(self, var_key)
+        try:
+            for idx, it in enumerate(raw_list[:cap]):
+                self._stop_checker()
+                self.vars["loop_index"] = idx
+                self.vars[var_key] = it
+                frame.sync()
+                with self.pool.iteration():
+                    yield it
+        finally:
+            frame.close()
+
+    def iter_list(self, source_mode: str = "web_cards", **params: Any):
+        """Generator version of `loop_list` for embedded/pure Python scripts (`for card in ctx.iter_list(...)`)."""
+        from app.core.list_filter import normalize_filter, split_items
+        from app.core.run_context import _LoopFrame, _restore_loop_scope_after_children
+
+        item_var = str(params.get("item_var") or "card_text").strip() or "card_text"
+        click_before = params.get("click_before_children", True) is not False
+        click_inner = str(params.get("click_inner") or "").strip()
+        after_wait_ms = max(0, int(params.get("after_click_wait_ms", 600) or 0))
+        dedupe = params.get("dedupe", True) is not False
+        auto_scroll = params.get("auto_scroll", True) is not False
+        scroll_delta_y = int(params.get("scroll_delta_y", 650) or 650)
+        scroll_wait_ms = max(200, int(params.get("scroll_wait_ms", 900) or 900))
+        raw_max = int(params.get("max_items", 30) if params.get("max_items") not in (None, "") else 30)
+        cap = 500 if raw_max <= 0 else max(1, min(500, raw_max))
+        return_mode = str(params.get("return_mode") or "none").strip()
+        filter_spec = normalize_filter(params.get("filter"))
+
+        if source_mode != "web_cards":
+            raise ValueError(f"ctx.iter_list 生成器当前仅支持 source_mode='web_cards'，可视化步骤支持 {source_mode}")
+        selector = str(params.get("selector") or "").strip()
+        if not selector:
+            raise ValueError("ctx.iter_list 缺少 selector 参数")
+
+        frame = _LoopFrame(self, item_var)
+        list_page = self.web._ensure_page()
+        seen_fps: set[str] = set()
+        nodupe_keys: set[str] = set()
+        epoch = 0
+        empty_scrolls = 0
+        processed = 0
+        try:
+            while processed < cap:
+                self._stop_checker()
+                if list_page and not list_page.is_closed():
+                    self.web._page = list_page
+                self.web.park_mouse_neutral()
+                items = self.web.query_list_items(selector)
+                if not items:
+                    break
+                passed_items, _ = split_items(items, filter_spec)
+                target = None
+                if dedupe:
+                    for it in passed_items:
+                        if it["fingerprint"] not in seen_fps:
+                            target = it
+                            break
+                else:
+                    for it in passed_items:
+                        k = f"{epoch}:{it['index']}:{it['fingerprint']}"
+                        if k not in nodupe_keys:
+                            nodupe_keys.add(k)
+                            target = it
+                            break
+                if target is None:
+                    if auto_scroll and empty_scrolls < 2:
+                        empty_scrolls += 1
+                        epoch += 1
+                        if self._reserve_web_action:
+                            self._reserve_web_action()
+                        moved = self.web.scroll_list_aligned(selector=selector, delta_y=scroll_delta_y)
+                        self.sleep(scroll_wait_ms / 1000.0)
+                        if not moved and empty_scrolls >= 2:
+                            break
+                        continue
+                    break
+
+                empty_scrolls = 0
+                seen_fps.add(target["fingerprint"])
+                self.vars["loop_index"] = processed
+                self.vars["card_index"] = processed + 1
+                self.vars[item_var] = target["text"]
+                self.vars["item_index"] = processed + 1
+                self.vars["item_href"] = target.get("href", "")
+                self.vars["item_id"] = target.get("did", "")
+                self.vars["item_attrs"] = target.get("attrs", {})
+                frame.sync()
+
+                known_pages = set(self.web._context.pages) if getattr(self.web, "_context", None) else set()
+                list_url_before = ""
+                try:
+                    list_url_before = list_page.url if list_page else ""
+                except Exception:
+                    pass
+
+                card_rect = {
+                    "left": int(target.get("left", 0) or 0),
+                    "top": int(target.get("top", 0) or 0),
+                    "width": int(target.get("width", 0) or 0),
+                    "height": int(target.get("height", 0) or 0),
+                }
+                self._card_stack.append({
+                    "x": card_rect["left"] + card_rect["width"] // 2,
+                    "y": card_rect["top"] + card_rect["height"] // 2,
+                    "region": card_rect if card_rect["width"] > 0 else None,
+                    "selector": selector,
+                    "index": target.get("dom_index", target["index"]),
+                    "uid": target.get("uid", ""),
+                    "text": target["text"],
+                    "href": target.get("href", ""),
+                    "id": target.get("did", ""),
+                    "attrs": target.get("attrs", {}),
+                })
+                pre_win = self._last_window_title
+                try:
+                    if click_before:
+                        if self._reserve_web_action:
+                            self._reserve_web_action()
+                        self.web.click_nth(
+                            selector, target.get("dom_index", target["index"]),
+                            uid=target.get("uid", ""), inner=click_inner,
+                        )
+                        if after_wait_ms > 0:
+                            self.sleep(after_wait_ms / 1000.0)
+                    else:
+                        self.web.center_nth(selector, target.get("dom_index", target["index"]), uid=target.get("uid", ""))
+                    with self.pool.iteration():
+                        yield target["text"]
+                    processed += 1
+                finally:
+                    if self._card_stack:
+                        self._card_stack.pop()
+                    if return_mode in ("close_new_tab", "browser_back", "auto"):
+                        self.web.return_to_list_page(
+                            list_page,
+                            return_mode=return_mode,
+                            known_pages=known_pages,
+                            list_url_before=list_url_before,
+                        )
+                    _restore_loop_scope_after_children(self, list_page, pre_win)
+        finally:
+            frame.close()
 
     def call_workflow(self, workflow_id: str, variables: Optional[dict[str, Any]] = None, save_to: str = "") -> dict[str, Any]:
         """调用子流程。声明了输入契约的子流程只接收自己声明的参数，返回值只含声明的输出。

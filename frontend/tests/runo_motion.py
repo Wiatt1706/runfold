@@ -19,7 +19,8 @@ PROBE = """
 <script type="module">
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 const dock = () => document.querySelector('.rn-dock')
-const stats = {dpi: devicePixelRatio, gaps: [], longTasks: 0}
+const stats = {dpi: devicePixelRatio, gaps: [], longTasks: 0,
+  speechRecognition: !!(window.SpeechRecognition || window.webkitSpeechRecognition)}
 const deadline = performance.now() + 32000
 const frame = async () => {
   if (performance.now() > deadline) throw Error('Timed out while waiting for ' + stats.waiting)
@@ -29,6 +30,7 @@ const frame = async () => {
   })
 }
 const settled = level => dock()?.dataset.level === level && !dock().hasAttribute('data-moving')
+  && (level !== 'orb' || dock().clientWidth === 60)
 async function transition(selector, level) {
   stats.waiting = level
   const before = dock().getBoundingClientRect()
@@ -44,8 +46,9 @@ async function transition(selector, level) {
   await wait(135)
 }
 try {
-  stats.waiting = 'input'
-  while (!settled('input')) await frame()
+  stats.waiting = 'orb'
+  while (!settled('orb')) await frame()
+  await transition('.rn-orb', 'input')
   const observer = new PerformanceObserver(entries => stats.longTasks += entries.getEntries().length)
   observer.observe({type:'longtask'})
   stats.systemReduced = matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -58,7 +61,11 @@ try {
   stats.waiting = 'orb'
   while (!settled('orb')) await frame()
   let changes = 0
-  const idle = new MutationObserver(records => changes += records.length)
+  const idle = new MutationObserver(records => {
+    changes += records.length
+    stats.firstChange ??= [dock().dataset.level, dock().style.cssText, dock().dataset.moving]
+    stats.lastChange = [dock().dataset.level, dock().style.cssText, dock().dataset.moving]
+  })
   idle.observe(dock(), {attributes: true, attributeFilter: ['style', 'data-moving']})
   await wait(1200)
   idle.disconnect()
@@ -78,6 +85,32 @@ await window.__TAURI__.core.invoke('quit')
 """
 
 
+def check_shadow(pid):
+    """Inspect only the disposable shell's own windows, without moving the mouse."""
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    user = ct.windll.user32
+    windows = []
+
+    @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def collect(hwnd, _):
+        owner = wt.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ct.byref(owner))
+        if owner.value == pid and user.IsWindowVisible(hwnd):
+            title = ct.create_unicode_buffer(64)
+            user.GetWindowTextW(hwnd, title, len(title))
+            windows.append((title.value, user.GetWindowLongW(hwnd, -20)))
+        return True
+
+    user.EnumWindows(collect, 0)
+    # EnumWindows returns front to back. The shadow must sit below Runo
+    # and have LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE.
+    flags = 0x80000 | 0x20 | 0x80 | 0x8000000
+    dock = next((i for i, (name, _) in enumerate(windows) if name == "Runo"), None)
+    return dock is not None and any(style & flags == flags for _, style in windows[dock + 1:])
+
+
 def profile(exe):
     html = (DIST / "index.html").read_text(encoding="utf-8")
     # Only the test's disposable origin requests full motion.
@@ -92,6 +125,7 @@ def profile(exe):
     @app.post("/result")
     async def metrics(data: dict):
         result.update(data)
+        result["shadowBehindDock"] = check_shadow(process.pid)
         return {}
 
     app.mount("/", StaticFiles(directory=DIST))
@@ -106,14 +140,20 @@ def profile(exe):
                     break
                 time.sleep(.02)
             assert server.started
-            subprocess.run([exe], check=True, timeout=45,
-                           env={**os.environ, "AUTOFORGE_PORT": str(sock.getsockname()[1])})
+            env = {**os.environ, "AUTOFORGE_PORT": str(sock.getsockname()[1])}
+            with subprocess.Popen([exe], env=env) as process:
+                try:
+                    assert process.wait(timeout=45) == 0, result
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
         finally:
             server.should_exit = True
             thread.join(3)
     assert result and not result.get("error"), result
     gaps = sorted(result.pop("gaps"))
     assert result["idleChanges"] == 0, result
+    assert result["shadowBehindDock"], result
     assert not result["reduced"] and gaps
     result.update(samples=len(gaps), p50_ms=round(gaps[len(gaps)//2], 1),
                   p95_ms=round(gaps[int(.95*len(gaps))], 1), max_ms=round(gaps[-1], 1))

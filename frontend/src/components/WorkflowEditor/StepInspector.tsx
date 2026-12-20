@@ -1,4 +1,4 @@
-import { StepCheck } from './ScreenChecks'
+import { StepCheck, StepPrecondition } from './ScreenChecks'
 import { t as tr } from '../../locale'
 import React, { useEffect, useState } from 'react'
 import Editor from '@monaco-editor/react'
@@ -398,6 +398,7 @@ export function StepInspector(props: InspectorProps) {
             {!showAdvanced && (
               <span className="text-[10.5px] text-[#94a3b8] truncate">
                 {[
+                  p.precondition && '前置门禁',
                   p.completion_check && '完成检查',
                   step.delay_before_ms > 0 && `停顿 ${step.delay_before_ms}ms`,
                   step.retry_count > 0 && `重试 ${step.retry_count}次`,
@@ -410,12 +411,20 @@ export function StepInspector(props: InspectorProps) {
           {showAdvanced && (
             <div className="space-y-3 p-3 rounded-xl bg-[#fafafa] border border-[#eceef2]">
               {step.type !== 'human_approval' && (
-                <StepCheck
-                  rule={p.completion_check}
-                  web={step.type.startsWith('web_')}
-                  cdp={workflow.settings.cdp_url}
-                  change={(rule) => updateParam('completion_check', rule)}
-                />
+                <>
+                  <StepPrecondition
+                    rule={p.precondition}
+                    web={step.type.startsWith('web_') || step.type === 'loop_list'}
+                    cdp={workflow.settings.cdp_url}
+                    change={(rule) => updateParam('precondition', rule)}
+                  />
+                  <StepCheck
+                    rule={p.completion_check}
+                    web={step.type.startsWith('web_')}
+                    cdp={workflow.settings.cdp_url}
+                    change={(rule) => updateParam('completion_check', rule)}
+                  />
+                </>
               )}
               <div className="grid grid-cols-2 gap-2">
                 <div><label className="af-label">执行前停顿(ms)</label><input type="number" className="af-input font-mono text-xs" value={step.delay_before_ms} onChange={(e) => onChange({ ...step, delay_before_ms: Number(e.target.value) })} /></div>

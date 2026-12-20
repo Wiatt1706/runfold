@@ -3,7 +3,7 @@ import { MessageSquare, Workflow } from 'lucide-react'
 import { AssistantText } from '../ui/AssistantText'
 import { LiveReply } from '../ui/LiveReply'
 import { DraftReview } from './DraftReview'
-import type { Turn, useChats } from './useChats'
+import type { Chat, Turn, useChats } from './useChats'
 
 type Chats = ReturnType<typeof useChats>
 
@@ -37,45 +37,30 @@ const Exchange = memo(function Exchange({ turn, flows, preview }: {
   </>
 })
 
-export function Conversation({ chats, flows, measure, preview, pool, inspectWorkflow }: {
-  chats: Chats; flows: (query: string) => void; measure: (height: number) => void; preview?: ReactNode
+export function Conversation({ chats, flows, preview, pool, inspectWorkflow, runOnce }: {
+  chats: Chats; flows: (query: string) => void; preview?: ReactNode
+  runOnce?: (goal: string, model: Chat['model']) => Promise<void>
   pool: (id: string) => void; inspectWorkflow: (id: string) => void
 }) {
   const { turns } = chats.chat
   const [limit, setLimit] = useState(30)
   const host = useRef<HTMLDivElement>(null)
-  // The transcript has intrinsic height. Ignore intermediate widths during a
-  // morph so one line wrapping never restarts an in-progress animation.
-  useLayoutEffect(() => {
-    const thread = host.current!
-    const dock = thread.closest('.rn-dock')!
-    let timer: number
-    const observer = new ResizeObserver(([entry]) => {
-      const expected = Math.min(452, innerWidth - 28) - (innerWidth <= 510 ? 28 : 40)
-      if (Math.abs(entry.contentRect.width - expected) > 8 || dock.hasAttribute('data-moving')) return
-      clearTimeout(timer)
-      timer = window.setTimeout(() => measure(Math.ceil(entry.contentRect.height)), 90)
-    })
-    observer.observe(thread)
-    return () => { clearTimeout(timer); observer.disconnect() }
-  }, [measure])
   useLayoutEffect(() => {
     const panel = host.current!.parentElement!
     panel.scrollTop = panel.scrollHeight
     // A restored thread may mount while the input is still growing into a
     // panel. Re-anchor once when the dock has settled at its final size.
     const dock = panel.closest('.rn-dock')!
-    if (!dock.hasAttribute('data-moving')) measure(Math.ceil(host.current!.getBoundingClientRect().height))
+    if (!dock.hasAttribute('data-moving')) return
     const observer = new MutationObserver(() => {
       if (!dock.hasAttribute('data-moving')) {
         panel.scrollTop = panel.scrollHeight
-        measure(Math.ceil(host.current!.getBoundingClientRect().height))
         observer.disconnect()
       }
     })
     observer.observe(dock, { attributes: true, attributeFilter: ['data-moving'] })
     return () => observer.disconnect()
-  }, [turns, chats.question, chats.review, measure])
+  }, [turns, chats.question, chats.review])
   return <div className="rn-transcript" ref={host}>
     {turns.length > limit && <button onClick={() => setLimit(n => n + 30)}>显示更早消息</button>}
     {!turns.length && !chats.question && !chats.error && <div className="rn-empty rn-welcome">
@@ -86,7 +71,7 @@ export function Conversation({ chats, flows, measure, preview, pool, inspectWork
     {turns.slice(-limit).map((turn, i) =>
       <Exchange key={Math.max(0, turns.length - limit) + i} turn={turn} flows={flows}
         preview={turn === turns[turns.length - 1] ? preview : undefined}/>)}
-    {chats.review && <DraftReview chats={chats} pool={pool} inspectWorkflow={inspectWorkflow}/>}
+    {chats.review && <DraftReview runOnce={runOnce} chats={chats} pool={pool} inspectWorkflow={inspectWorkflow}/>}
     {chats.question && <><div className="rn-bubble">{chats.question}</div><LiveReply progress={chats.progress}/></>}
     {chats.error && <p role="alert">{chats.error}</p>}
   </div>

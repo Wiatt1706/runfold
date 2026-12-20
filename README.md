@@ -38,7 +38,7 @@ Runfold 将**统一对话与连续语音入口**、**L0–L2 四车道智能路�
 ### 方式 2：源码运行与开源自部署（兼容 Python 3.10 ~ 3.14+）
 > **Open-Core 说明**：公开源码仓库**不包含**官方商业云中继密钥。直接从源码编译/启动时，所有本地自动化、AI 对话编排、多维数据池与**局域网手机远控**均可免费完整使用；如需跨网云中继，可按 [`cloud-relay/`](./cloud-relay/) 文档部署你自己的私有中继并在设置中填入地址与密钥。官方免费体验与 Pro/Ultra 极速专线仅随官网 / GitHub Releases 正式签名安装包提供。
 
-双击根目录 [`启动_Runfold.bat`](./启动_Runfold.bat) 打开 [Runo 悬浮助手](docs/RUNO.md)。已有服务时复用当前队列。点击左侧图标展开对话、流程、数据和定时任务，点标题中的 Runo 可打开网页工作台。安装版也可以通过托盘菜单选择入口。
+双击根目录 [`启动_Runfold.bat`](./启动_Runfold.bat) 或安装版快捷方式，在默认浏览器中打开网页工作台。已有服务时复用当前队列。需要 [Runo 悬浮助手](docs/RUNO.md) 时，右键托盘图标选择「打开 Runo 悬浮助手」。
 
 源码运行需要 Python 3.10+（推荐 3.12）和 Node.js 18+（含 npm 和 npx，或另装 pnpm）。首次在 Windows 编译原生助手还需要 Rust、对应的链接工具和 WebView2。无法构建或启动原生壳时，会在浏览器中打开助手。脚本会初始化项目虚拟环境，检查前后端依赖，缺包时联网补装。未安装 pnpm 时通过 npx 调用指定版本的 pnpm。
 
@@ -46,9 +46,9 @@ Runfold 将**统一对话与连续语音入口**、**L0–L2 四车道智能路�
 
 | 操作 | 命令 |
 | --- | --- |
-| 打开 Runo，复用已有服务 | `.\启动_Runfold.bat` |
-| 直接打开网页工作台 | `.\启动_Runfold.bat studio` |
-| 启动或重启开发环境并清缓存，打开工作台 | `.\启动_Runfold.bat start` |
+| 打开网页工作台，复用已有服务 | `.\启动_Runfold.bat` 或 `.\启动_Runfold.bat studio` |
+| 手动打开 Runo 悬浮助手 | `.\启动_Runfold.bat desktop` |
+| 启动或重启开发环境并清缓存，打开网页工作台 | `.\启动_Runfold.bat start` |
 | 只检查和补装依赖，不启动服务 | `.\启动_Runfold.bat setup` |
 | 单独检查和补装前端或后端依赖 | `.\启动_Runfold.bat setup -FrontendOnly` 或 `.\启动_Runfold.bat setup -BackendOnly` |
 | 重启开发环境 | `.\启动_Runfold.bat restart` |
@@ -59,6 +59,7 @@ Runfold 将**统一对话与连续语音入口**、**L0–L2 四车道智能路�
 自定义端口时，重启和停止也要传入同一组端口。启动器只管理本项目登记的开发进程，遇到其他程序占用端口会退出。首次从旧脚本迁移或切换到静态、托盘模式前，请先停止占用相同端口的服务。日志和进程记录位于 `.runfold/`，运行中请保留该目录。
 
 - **操控向日葵 / 管理员软件**：右键 [`启动_Runfold.bat`](./启动_Runfold.bat) →「以管理员身份运行」（或命令行运行 `启动_Runfold.bat admin`）
+- 启动后端后，Windows 通知区域会出现 Runfold 图标，可能收在任务栏右侧的「显示隐藏的图标」中。双击打开网页工作台，右键可打开 Runo、调试工具箱或退出后台服务。开发模式下，退出后台服务会同时停止后端文件监听，前端 Vite 仍可用 `启动_Runfold.bat stop` 停止。
 - **静默托盘运行**：命令行运行 `启动_Runfold.bat tray -NoBrowser`
 
 > **全局紧急停止热键**：任意任务运行中，按键盘 **`F12`**（或 **`Ctrl+Shift+F12`**）即可毫秒级强停所有操作。
@@ -71,7 +72,7 @@ Windows 上可用 `./scripts/runo.ps1 -Local` 启动 [Runo 单窗口助手](docs
 
 | 运行方式 | 工作台 | 极速胶囊 / 监控 HUD | 移动工作台 |
 | --- | --- | --- | --- |
-| 双击启动脚本 | http://127.0.0.1:18766/ | 默认 `/?runo=1` | 同端口的 `/mobile` |
+| 双击启动脚本 | http://127.0.0.1:18766/ | `/?spotlight=1` · `/?hud=1` | 同端口的 `/mobile` |
 | `启动_Runfold.bat start` | http://127.0.0.1:5173/ | `/?spotlight=1` · `/?hud=1` | 本机预览 `/mobile` |
 | Windows 安装版 | http://127.0.0.1:18765/ | `Alt+Space` 呼出胶囊 | 同端口的 `/mobile` |
 | `启动_Runfold.bat static` | http://127.0.0.1:18766/ | `/?spotlight=1` · `/?hud=1` | 同端口的 `/mobile` |

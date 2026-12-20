@@ -8,8 +8,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import approvals, blueprints, mcp, pools, presets, runs, schedules, tools, updates, vault, voice, webhooks, workflows
-from app.api import remote
+from app.api import (
+    approvals,
+    blueprints,
+    copilot,
+    mcp,
+    pools,
+    presets,
+    remote,
+    runs,
+    schedules,
+    tools,
+    updates,
+    vault,
+    voice,
+    webhooks,
+    workflows,
+)
 from app.config import (
     APP_VERSION,
     APPROVALS_DIR,
@@ -76,6 +91,7 @@ def _on_recorder_finish(finish_payload: dict) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    close_tray = None
     broadcaster.set_loop(asyncio.get_running_loop())
     with runner.runtime_session(DB_PATH):
         try:
@@ -96,8 +112,16 @@ async def lifespan(_app: FastAPI):
                     tunnel_manager.restore_on_boot(port=SERVER_PORT)
                 except Exception:
                     pass
+            if os.name == "nt" and not IS_FROZEN and os.getenv("RUNFOLD_SERVICE_TRAY") == str(SERVER_PORT):
+                import _thread
+                from desktop_entry import start_service_tray
+
+                # Uvicorn handles SIGINT on its main thread.
+                close_tray = start_service_tray(_thread.interrupt_main)
             yield
         finally:
+            if close_tray:
+                close_tray()
             runner.begin_shutdown()
             schedule_manager.shutdown()
             try:
@@ -196,6 +220,7 @@ app.include_router(pools.router)
 app.include_router(presets.router)
 app.include_router(mcp.router)
 app.include_router(voice.router)
+app.include_router(copilot.router)
 
 app.mount("/media/templates", StaticFiles(directory=str(TEMPLATES_DIR)), name="templates")
 app.mount("/media/screenshots", StaticFiles(directory=str(SCREENSHOTS_DIR)), name="screenshots")

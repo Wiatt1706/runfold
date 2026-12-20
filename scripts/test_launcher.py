@@ -38,11 +38,11 @@ def main():
             "'{0},{1},{2}' -f $Port,$Studio.IsPresent,$NoBrowser.IsPresent | "
             "Add-Content -Encoding Ascii launch.log\n"
         )
-        for args in ([], ["studio", "-Port", "19023"], ["desktop", "-NoBrowser"]):
+        for args in ([], ["studio", "-Port", "19023"], ["desktop"], ["desktop", "-NoBrowser"]):
             subprocess.run(["cmd.exe", "/d", "/c", launcher, *args], cwd=base,
                            stdin=subprocess.DEVNULL, check=True, timeout=15)
         assert (base/"launch.log").read_text().splitlines() == [
-            "18766,False,False", "19023,True,False", "18766,False,True",
+            "18766,True,False", "19023,True,False", "18766,False,False", "18766,False,True",
         ]
         shutil.copy(source/"runo.ps1", tools)
         for name in ("watchfiles","av","aioice","fixture"):

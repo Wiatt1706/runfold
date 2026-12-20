@@ -276,6 +276,16 @@ def check():
                 page.screenshot(path=str(Path(os.environ["RUNFOLD_TEST_PREVIEW"])/(name+".png")))
         composer=page.get_by_role("textbox", name="描述流程")
         send=page.get_by_role("button",name="发送",exact=True)
+        page.get_by_text("还没有流程", exact=True).wait_for()
+        for width in (320, 390, 768, 1280):
+            page.set_viewport_size({"width":width,"height":800})
+            assert page.locator(".home-surface, .composer, .voice-tools, .home-actions button").evaluate_all(
+                "els => els.every(el => el.scrollWidth <= el.clientWidth + 1)"
+            ), width
+            page.get_by_role("button", name="模型设置", exact=True).click(trial=True)
+            if width == 390:
+                preview("studio-home-narrow")
+        preview("studio-home")
         assert send.is_disabled()
         composer.fill("每天上午九点，把昨天的订单汇总成表格")
         assert send.is_enabled() and send.locator(".rf-fold-glyph").is_visible()
@@ -423,9 +433,11 @@ def check():
         key = dict(common, id="next", type="key_press", name="确认", params=dict(key="enter"))
         loop = dict(common, id="cards", type="loop_list", name="订单列表", children=[wait, key],
                     params=dict(source_mode="uia_items", after_click_mode="smart"))
-        workflows.append(dict(id="demo", name="加载测试", steps=[loop], settings=dict(default_delay_ms=120),
+        workflows.append(dict(id="demo", name="加载测试", steps=[loop], last_run_status="failed", settings=dict(default_delay_ms=120),
                               variables={}, category="测试", tags=[], description="", mode="steps", script_code=""))
         page.reload()
+        page.locator(".recent article").get_by_text("失败", exact=True).wait_for()
+        page.get_by_role("button", name="运行 加载测试", exact=True).click(trial=True)
         click("流程工坊")
         bar = page.get_by_role("region", name="流程工具栏")
         bar.get_by_role("button", name="录制", exact=True).wait_for()

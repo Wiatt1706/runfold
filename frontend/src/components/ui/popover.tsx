@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { PopupBoundary } from './PopupBoundary'
 import * as PopoverPrimitive from '@radix-ui/react-popover'
 import { cn } from '../../lib/utils'
 
@@ -12,6 +13,7 @@ export const PopoverContent = React.forwardRef<
   <PopoverPrimitive.Portal>
     <PopoverPrimitive.Content
       ref={ref}
+      collisionBoundary={React.useContext(PopupBoundary)?.current ?? undefined}
       align={align}
       sideOffset={sideOffset}
       collisionPadding={collisionPadding}

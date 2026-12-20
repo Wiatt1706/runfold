@@ -19,6 +19,7 @@ struct Update {
     active: bool,
     reduced: bool,
     origin: Point,
+    target: Option<Point>,
     scale: f64,
 }
 
@@ -34,6 +35,7 @@ pub fn pointer(
     active: bool,
     origin: [i32; 2],
     reduced: bool,
+    target: Option<[i32; 2]>,
 ) -> Result<(), String> {
     let mut sender = controller.sender.lock().map_err(|e| e.to_string())?;
     if !active && sender.is_none() {
@@ -52,6 +54,7 @@ pub fn pointer(
         active,
         reduced,
         origin: [screen.x as f64, screen.y as f64],
+        target: target.map(|[tx, ty]| [tx as f64, ty as f64]),
         scale: window
             .scale_factor()
             .map_err(|e| e.to_string())?
@@ -110,17 +113,21 @@ fn follow(mut state: Update, rx: &mpsc::Receiver<Update>) {
             (start.elapsed().as_secs_f64() / duration).min(1.)
         };
         let target = if state.active {
-            let mut cursor = POINT::default();
-            // SAFETY: writes only to our local POINT. A locked desktop may
-            // deny access, in which case the badge must disappear.
-            if unsafe { GetCursorPos(&mut cursor) } == 0 {
-                return;
+            if let Some(ghost_target) = state.target {
+                ghost_target
+            } else {
+                let mut cursor = POINT::default();
+                // SAFETY: writes only to our local POINT. A locked desktop may
+                // deny access, in which case the badge must disappear.
+                if unsafe { GetCursorPos(&mut cursor) } == 0 {
+                    return;
+                }
+                // Offset the brand mark so the user's hotspot stays visible.
+                [
+                    cursor.x as f64 + 23. * state.scale,
+                    cursor.y as f64 + 18. * state.scale,
+                ]
             }
-            // Offset the brand mark so the user's hotspot stays visible.
-            [
-                cursor.x as f64 + 23. * state.scale,
-                cursor.y as f64 + 18. * state.scale,
-            ]
         } else if t == 1. {
             return;
         } else {
@@ -135,7 +142,7 @@ fn follow(mut state: Update, rx: &mpsc::Receiver<Update>) {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Ok(next) => {
                 refreshed = Instant::now();
-                if next.active != state.active {
+                if next.active != state.active || next.target != state.target {
                     start = refreshed;
                     from = position;
                 }
@@ -191,62 +198,10 @@ impl Badge {
             };
             // Best effort: keep this decoration out of OCR/image matching.
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            if !badge.upload(&pixels) {
+            if !crate::layered::upload(hwnd, size, &pixels) {
                 return None;
             }
             Some(badge)
-        }
-    }
-
-    fn upload(&self, pixels: &[u8]) -> bool {
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = self.size.cx;
-        info.bmiHeader.biHeight = -self.size.cy;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        // SAFETY: the DIB is top-down BGRA, exactly four bytes per pixel.
-        // UpdateLayeredWindow copies it. Restore the DC before deleting it.
-        unsafe {
-            let dc = CreateCompatibleDC(null_mut());
-            if dc.is_null() {
-                return false;
-            }
-            let mut bits = null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bitmap.is_null() {
-                DeleteDC(dc);
-                return false;
-            }
-            let old = SelectObject(dc, bitmap);
-            let ok = !old.is_null()
-                && !bits.is_null()
-                && pixels.len() == (self.size.cx * self.size.cy * 4) as usize
-                && {
-                    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
-                    UpdateLayeredWindow(
-                        self.hwnd,
-                        null_mut(),
-                        null(),
-                        &self.size,
-                        dc,
-                        &POINT::default(),
-                        0,
-                        &blend,
-                        ULW_ALPHA,
-                    ) != 0
-                };
-            SelectObject(dc, old);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
-            ok
         }
     }
 

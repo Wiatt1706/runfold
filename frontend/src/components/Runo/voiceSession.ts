@@ -20,7 +20,9 @@ const silence = '暂时没有听到声音，语音对话已结束。'
 export function createVoiceSession(
   submit: VoiceSubmit,
   publish: (state: VoiceSnapshot) => void,
-  report: (reason: string) => void,
+  report: (reason: string, fallback?: boolean) => void,
+  finishCommand?: (showChat: boolean) => void,
+  onInterim?: (interim: string) => void,
 ) {
   let active = false
   let recognition: Recognition | undefined
@@ -30,6 +32,7 @@ export function createVoiceSession(
   let quietEnds = 0
   let deadline = 0
   let review = false
+  let command = false
 
   function phase(phase: Phase, interim = '') {
     publish({ phase, interim })
@@ -61,11 +64,16 @@ export function createVoiceSession(
     pending = undefined
     phase('idle')
   }
-  function fail(reason: string) {
+  function fail(reason: string, fallback = false) {
     stop()
-    report(reason)
+    report(reason, fallback)
+  }
+  function finish(showChat: boolean) {
+    stop()
+    if (command) finishCommand?.(showChat)
   }
   function nextTurn() {
+    if (command) return finish(review)
     if (review) return stop()
     phase('starting')
     // Allow the speaker to drain before reopening the microphone.
@@ -78,6 +86,7 @@ export function createVoiceSession(
   }
   function speak(reply: string) {
     const text = stripMarkdownForSpeech(reply)
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance !== 'function') return finish(true)
     if (!text) return nextTurn()
     try {
       const utterance = speech = new SpeechSynthesisUtterance(text)
@@ -103,8 +112,9 @@ export function createVoiceSession(
       const answer = await submit(text, request.signal)
       if (pending !== request) return
       pending = undefined
-      if (!answer) return stop()
+      if (!answer) return finish(true)
       review = answer.review
+      if (command && review) return finish(true)
       speak(answer.reply)
     } catch {
       if (pending === request) fail('发送失败，语音对话已结束。')
@@ -125,7 +135,7 @@ export function createVoiceSession(
       rec.onstart = () => {
         if (recognition !== rec) return
         phase('listening')
-        schedule(remaining(), () => fail('本轮收音超时，语音对话已结束。'))
+        schedule(remaining(), () => command ? finish(false) : fail('本轮收音超时，语音对话已结束。'))
       }
       rec.onresult = ({ results, resultIndex = 0 }) => {
         if (recognition !== rec || !results) return
@@ -138,29 +148,45 @@ export function createVoiceSession(
         if (final.trim()) {
           quietEnds = 0
           void ask(final.trim())
-        } else phase('listening', interim.trim().slice(0, 2000))
+        } else {
+          const trimmedInterim = interim.trim().slice(0, 2000)
+          phase('listening', trimmedInterim)
+          if (trimmedInterim) onInterim?.(trimmedInterim)
+        }
       }
       rec.onend = () => {
         if (recognition !== rec) return
         closeMic()
+        if (command) return finish(false)
         if (++quietEnds >= 3) return fail(silence)
         nextTurn()
       }
       rec.onerror = ({ error }) => {
         if (recognition !== rec) return
         if (error === 'no-speech') rec.onend?.()
-        else fail(failures[error || ''] || '语音识别中断，请重新开始。')
+        else fail(failures[error || ''] || '语音识别中断，请重新开始。',
+          error === 'network' || error === 'service-not-allowed' || error === 'audio-capture')
       }
       schedule(Math.min(15000, remaining()), () => fail('麦克风启动超时，请检查权限和设备。'))
       rec.start()
-    } catch { fail('无法启动语音识别，请使用单次语音输入。') }
+    } catch { fail('无法启动语音识别，请使用单次语音输入。', true) }
   }
-  function start() {
+  // A compact command gets one turn. An empty wake phrase needs a follow-up
+  // capture, while a complete phrase has already released the standby mic.
+  function start(initial?: string) {
     if (active) return
     active = true
     review = false
     quietEnds = 0
-    if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+    command = initial !== undefined
+    if (command) {
+      if (window.speechSynthesis?.speaking || window.speechSynthesis?.pending) window.speechSynthesis.cancel()
+      if (initial) void ask(initial)
+      else {
+        phase('starting')
+        schedule(150, listen)
+      }
+    } else if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
       window.speechSynthesis.cancel()
       nextTurn()
     } else {

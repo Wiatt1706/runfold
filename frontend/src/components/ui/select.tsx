@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { PopupBoundary } from './PopupBoundary'
 import * as SelectPrimitive from '@radix-ui/react-select'
 import { Check, ChevronDown, ChevronUp } from 'lucide-react'
 import { cn } from '../../lib/utils'
@@ -62,6 +63,7 @@ const SelectContent = React.forwardRef<
   <SelectPrimitive.Portal>
     <SelectPrimitive.Content
       ref={ref}
+      collisionBoundary={React.useContext(PopupBoundary)?.current ?? undefined}
       className={cn(
         'relative z-[80] max-h-72 min-w-[8rem] overflow-hidden rounded-xl bg-white text-[#18181b] shadow-[0_12px_36px_-6px_rgba(15,23,42,0.16),0_0_0_1px_rgba(15,23,42,0.06)] animate-in fade-in-0 zoom-in-95',
         position === 'popper' && 'translate-y-1',

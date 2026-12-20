@@ -9,7 +9,7 @@ type Model = 'default' | 'fast'
 export interface Turn { user: string; assistant: string; runName?: string }
 export interface Chat { id: string; draft: string; model: Model; turns: Turn[] }
 interface History { current: string; chats: Chat[] }
-type Review = { draft: WorkspaceDraft; error?: string } | { saved: Awaited<ReturnType<typeof api.saveWorkspaceDraft>> }
+type Review = { draft: WorkspaceDraft; error?: string; desktopModel?: Model } | { saved: Awaited<ReturnType<typeof api.saveWorkspaceDraft>> }
 const empty = (): Chat => ({
   id: crypto.getRandomValues(new Uint32Array(4)).join('-'), draft: '', model: 'default', turns: [],
 })
@@ -135,7 +135,11 @@ export function useChats() {
           table_draft: table_draft ?? null,
           workflow: workflow ? { name: workflow.name, description: workflow.description, steps: workflow.steps } : null,
         }
-        setReviews(previous => ({ ...previous, [chat.id]: { draft } }))
+        const step = workflow?.steps[0]
+        const desktopModel = result.source === 'local' && !table_draft && workflow?.steps.length === 1 &&
+          step?.type === 'ai_agent' && step.params.scope === 'desktop' && step.params.goal === workflow.description
+          ? chat.model : undefined
+        setReviews(previous => ({ ...previous, [chat.id]: { draft, desktopModel } }))
       } else if (runName !== undefined) {
         dismiss(chat.id)
         setOffer(turn)
@@ -156,7 +160,6 @@ export function useChats() {
     runName: offer && chat.turns[chat.turns.length - 1] === offer ? offer.runName : undefined,
     clearOffer: () => setOffer(undefined),
     draft: (draft: string) => update(c => ({ ...c, draft })),
-    append: (text: string) => update(c => ({ ...c, draft: (c.draft + text).slice(0, 2000) })),
     model: (model: Model) => update(c => ({ ...c, model })),
     busy: !!pending || !!saving, pendingId: pending?.id, question: pending?.id === chat.id ? pending.user : undefined,
     progress: stream.progress, cancel: () => request.current?.abort(),

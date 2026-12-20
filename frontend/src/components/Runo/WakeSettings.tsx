@@ -1,9 +1,14 @@
 import { useState } from 'react'
-import { AudioLines, Fingerprint } from 'lucide-react'
+import { AudioLines, Volume2 } from 'lucide-react'
 import { type useWakeVoice, validWakeName } from './useWakeVoice'
 import './wake.css'
 
-export function WakeSettings({ wake }: { wake: ReturnType<typeof useWakeVoice> }) {
+export function WakeSettings({ wake, read, toggleRead, standby }: {
+  wake: ReturnType<typeof useWakeVoice>
+  read: boolean
+  toggleRead?: () => void
+  standby: () => void
+}) {
   const [draft, setDraft] = useState(wake.name)
   const name = draft.trim()
   const valid = validWakeName(name)
@@ -35,7 +40,11 @@ export function WakeSettings({ wake }: { wake: ReturnType<typeof useWakeVoice> }
     {!valid && <small role="alert">请填写 2 至 10 个汉字、字母或数字。当前名称仍为「{wake.name}」。</small>}
     {wake.unsaved && <small role="alert">本机存储不可用，名称仅在本次生效。</small>}
     {wake.error && <small role="alert">{wake.error}</small>}
-    <small id="rn-wake-policy">开启后，收球待命时持续使用麦克风。浏览器可能将音频发送给在线识别服务。唤醒后的指令只写入草稿。</small>
-    <small className="rn-wake-owner"><Fingerprint/>主人声纹识别尚未启用，未采集声纹。</small>
+    <small id="rn-wake-policy">开启后，收球待命时持续使用麦克风。浏览器可能将音频发送给在线识别服务。唤醒后的指令自动发送，操作桌面前需确认。请在可信环境下使用。</small>
+    {wake.enabled && <button className="rn-primary" onClick={standby} disabled={!valid}>收球待命</button>}
+    {toggleRead && <label className="rn-row">
+      <Volume2/><div><strong>朗读文字对话</strong><small>语音指令会自动播报回复</small></div>
+      <input type="checkbox" role="switch" aria-label="朗读文字对话" checked={read} onChange={toggleRead}/>
+    </label>}
   </section>
 }

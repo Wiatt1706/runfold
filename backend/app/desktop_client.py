@@ -38,6 +38,10 @@ class DesktopClient:
         self._closed = threading.Event()
         self._process: subprocess.Popen | None = None
 
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
     def accepts(self, health: dict) -> bool:
         return (
             isinstance(health, dict)
@@ -46,7 +50,7 @@ class DesktopClient:
             and bool(health.get("runo_local")) == (os.getenv("RUNFOLD_RUNO_LOCAL") == "1")
         )
 
-    def open(self, health: dict, *, studio: bool = False) -> None:
+    def open(self, health: dict, *, studio: bool = True) -> None:
         if self._closed.is_set() or not self.accepts(health):
             return
         if studio or health.get("runo_protocol") != 1:

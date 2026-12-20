@@ -59,8 +59,8 @@ Name: "autostart"; Description: "开机托盘静默自启（推荐：保障重�
 Source: "..\dist\AutoForgeStudio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 Runfold 桌面数字员工平台"
-Name: "{group}\{#MyAppName} - 网页工作台"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--studio"; Comment: "使用浏览器打开 Runfold 工作台"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "使用浏览器打开 Runfold 工作台"
+Name: "{group}\{#MyAppName} - Runo 悬浮助手"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--desktop"; Comment: "打开 Runo 桌面悬浮助手"
 Name: "{group}\{#MyAppName} - 管理员模式"; Filename: "{app}\{#MyAppExeName}"; Comment: "右键以管理员身份运行，支持高权限桌面与远程窗口操控"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon

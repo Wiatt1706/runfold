@@ -1,8 +1,9 @@
 export interface ScreenCondition {
-  kind: 'web_visible' | 'web_text' | 'window' | 'screen_text' | 'screen_image'
+  kind: 'web_visible' | 'web_text' | 'web_url' | 'window' | 'screen_text' | 'screen_image'
   value: string
   window?: string
   timeout_sec?: number
+  on_fail?: 'retry_prev' | 'assist' | 'fail'
 }
 
 export interface WorkflowSettings {
@@ -29,6 +30,8 @@ export interface WorkflowSettings {
   priority?: number
   on_conflict?: 'queue' | 'skip'
   smart_pacing?: boolean
+  step_coupling?: boolean
+  step_coupling_retries?: number
 }
 
 export type EditorCommand =
@@ -465,6 +468,86 @@ export interface AssistantMemory {
   updated_at?: string
 }
 
+export type AudioEngineId =
+  | 'pragmatic'
+  | 'hybrid_stream'
+  | 'modular_stream'
+  | 'openai_realtime'
+  | 'gemini_live'
+  | 'local_private'
+
+export interface SafetyGateTicket {
+  ticket_id: string
+  category: 'none' | 'send' | 'delete' | 'payment' | 'credential' | 'system_danger'
+  summary: string
+  action: string
+  target_label: string
+  target_point: [number, number] | null
+  window_title: string
+  created_at: number
+  approved: boolean | null
+  resolved_by: string
+}
+
+export interface GhostCursorState {
+  active: boolean
+  x: number
+  y: number
+  label: string
+  window_title: string
+  updated_at: number
+}
+
+export interface CopilotTask {
+  task_id: string
+  clause: string
+  lane: 'reflex' | 'background_agent'
+  status: 'running' | 'waiting_confirm' | 'completed' | 'stopped' | 'failed'
+  window_title: string
+  window_hwnd: number
+  ghost_point: [number, number] | null
+  summary: string
+  steps_used: number
+  started_at: number
+  finished_at: number | null
+  elapsed_ms: number
+}
+
+export interface AudioEngineProfileInfo {
+  id: AudioEngineId | string
+  name: string
+  tagline: string
+  supports_interim_clauses: boolean
+  supports_full_duplex_ws: boolean
+  vendor_lock: boolean
+  local_only: boolean
+}
+
+export interface AudioEngineCatalog {
+  active_engine: AudioEngineId | string
+  asr_provider: 'inherit' | 'browser' | 'openai_compatible' | 'local_sherpa'
+  asr_model: string
+  asr_custom_endpoint: boolean
+  tts_provider: 'browser' | 'system_sapi' | 'openai_tts' | 'muted'
+  tts_voice: string
+  speculative_clauses: boolean
+  zero_focus: boolean
+  native_vad_available: boolean
+  input_devices: number
+  engines: AudioEngineProfileInfo[]
+}
+
+export interface CopilotStatus {
+  pinned_window: string
+  ghost_cursor: GhostCursorState
+  pending_safety_gates: SafetyGateTicket[]
+  active_count: number
+  tasks: CopilotTask[]
+  recent_facts: string[]
+  audio?: AudioEngineCatalog
+  double_esc_kill_switch?: boolean
+}
+
 export interface GlobalConfig {
   emergency_stop_hotkey: string
   ai_base_url: string
@@ -472,9 +555,19 @@ export interface GlobalConfig {
   ai_model: string
   ai_vision_model: string
   ai_fast_model?: string
-  ai_realtime_provider?: 'pragmatic' | 'openai_realtime' | 'gemini_live'
+  ai_realtime_provider?: AudioEngineId
   ai_realtime_model?: string
   ai_realtime_fps?: number
+  audio_asr_provider?: 'inherit' | 'browser' | 'openai_compatible' | 'local_sherpa'
+  audio_asr_base_url?: string
+  audio_asr_api_key?: string
+  audio_asr_model?: string
+  audio_tts_provider?: 'browser' | 'system_sapi' | 'openai_tts' | 'muted'
+  audio_tts_base_url?: string
+  audio_tts_api_key?: string
+  audio_tts_voice?: string
+  copilot_speculative?: boolean
+  copilot_zero_focus?: boolean
   default_cdp_url: string
   default_human_like: boolean
   default_mouse_speed: number

@@ -16,6 +16,8 @@ const Client = clientRoute.mobile
         ? lazy(() => import('./components/Runo/RunoApp'))
         : lazy(() => import('./DesktopStudio'))
 
+if (clientRoute.spotlight) document.title = t('Runfold · 语音胶囊', 'Runfold · Spotlight')
+
 // Resolve pairing before the first API request, even under StrictMode.
 if (clientRoute.mobile) {
   document.title = 'Runfold'

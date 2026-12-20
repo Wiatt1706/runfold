@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Check, CheckCircle2, Database, Pencil, Workflow, X } from 'lucide-react'
-import type { useChats } from './useChats'
+import type { Chat, useChats } from './useChats'
 import './review.css'
 
 const fields = {
@@ -36,11 +36,13 @@ function ReviewTitle({ title, table, disabled, change }: {
   </form>
 }
 
-export function DraftReview({ chats, pool, inspectWorkflow }: {
+export function DraftReview({ chats, pool, inspectWorkflow, runOnce }: {
+  runOnce?: (goal: string, model: Chat['model']) => Promise<void>
   chats: ReturnType<typeof useChats>
   pool: (id: string) => void
   inspectWorkflow: (id: string) => void
 }) {
+  const [failure, setFailure] = useState('')
   const review = chats.review
   if (!review) return null
   if ('saved' in review) {
@@ -56,6 +58,13 @@ export function DraftReview({ chats, pool, inspectWorkflow }: {
     </section>
   }
   const { workflow, table_draft: table } = review.draft
+  const model = review.desktopModel
+  const goal = workflow?.description
+  const once = runOnce && model && goal ? async () => {
+    setFailure('')
+    try { await runOnce(goal, model) }
+    catch (e) { setFailure(e instanceof Error ? e.message : '未收到运行结果，请先检查运行记录。') }
+  } : undefined
   const label = table ? workflow ? '保存流程与数据池' : '创建数据池' : '另存为新流程'
   return <section className="rn-review" aria-label="待确认草稿">
     {table && <div>
@@ -79,14 +88,16 @@ export function DraftReview({ chats, pool, inspectWorkflow }: {
       </details>
       {workflow.steps.some(s => s.type === 'ai_agent' && s.params.scope !== 'web') &&
         <p>运行时，模型可以查看桌面截图、点击和输入文字。请先隐藏敏感内容。可按 F12 急停。</p>}
-      <small>保存后需单独确认运行。</small>
+      <small>{once ? '仅执行一次不会保存流程，运行记录会保留。' : '保存后需单独确认运行。'}</small>
     </div>}
+    {failure && <p role="alert">{failure}</p>}
     {review.error && <p role="alert">{review.error}</p>}
     <div className="rn-actions">
       <button onClick={chats.dismiss} disabled={chats.busy}>忽略</button>
-      <button className="rn-primary" disabled={chats.busy} onClick={chats.commit}>
+      <button className={once ? undefined : "rn-primary"} disabled={chats.busy} onClick={chats.commit}>
         {chats.saving === chats.chat.id ? '正在保存…' : label}
       </button>
+      {once && <button className="rn-primary" disabled={chats.busy} onClick={once}>确认执行一次</button>}
     </div>
   </section>
 }

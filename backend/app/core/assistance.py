@@ -12,12 +12,21 @@ def matches(ctx: Any, rule: ScreenCondition, *, blocking: bool = False) -> bool:
     if not value:
         raise ValueError("请填写异常或完成条件")
     if rule.kind.startswith("web_"):
+        sync_fn = getattr(ctx.web, "sync_latest_page", None)
+        if callable(sync_fn):
+            try:
+                sync_fn()
+            except Exception:
+                pass
         page = ctx.web._page
         if page is None:
             # A desktop step may precede the first browser connection.
             return False
         if page.is_closed():
             raise ValueError("原网页已关闭，无法确认目标")
+        if rule.kind == "web_url":
+            cur_url = str(getattr(page, "url", "") or "")
+            return value.casefold() in cur_url.casefold()
         if rule.kind == "web_text":
             loc = page.get_by_text(value, exact=False)
         else:

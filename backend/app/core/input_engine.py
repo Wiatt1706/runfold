@@ -1293,7 +1293,11 @@ class HumanInterventionGuard:
                             if not ev:
                                 break
                             kind, detail = ev
-                            self._on_intervene(kind, detail)
+                            if kind == "emergency_stop":
+                                from app.core.hotkey_manager import hotkey_manager
+                                hotkey_manager._on_emergency_stop(reason="double_esc")
+                            else:
+                                self._on_intervene(kind, detail)
                     except Exception:
                         break
 
@@ -1324,10 +1328,14 @@ class HumanInterventionGuard:
             WM_RBUTTONDOWN = 0x0204
             WM_MBUTTONDOWN = 0x0207
             WM_KEYDOWN = 0x0100
+            WM_KEYUP = 0x0101
             WM_SYSKEYDOWN = 0x0104
+            WM_SYSKEYUP = 0x0105
             LLMHF_INJECTED = 0x00000001
             LLKHF_INJECTED = 0x00000010
             VK_F12 = 0x7B
+            VK_ESCAPE = 0x1B
+            esc_state = {"held": False, "last_down": 0.0}
 
             def _mouse_filter(msg: int, data) -> bool:
                 if not self._active or self._is_paused_fn():
@@ -1359,14 +1367,30 @@ class HumanInterventionGuard:
                 return True
 
             def _key_filter(msg: int, data) -> bool:
-                if not self._active or self._is_paused_fn():
-                    return True
-                if time.monotonic() < self._grace_until:
-                    return True
                 flags = int(getattr(data, "flags", 0))
                 extra = int(getattr(data, "dwExtraInfo", 0) or 0)
                 vk = int(getattr(data, "vkCode", 0))
                 if (flags & LLKHF_INJECTED) or extra == AUTOFORGE_SYNTHETIC_TAG:
+                    return True
+                if vk == VK_ESCAPE:
+                    if msg in (WM_KEYUP, WM_SYSKEYUP):
+                        esc_state["held"] = False
+                        return True
+                    if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        now = time.monotonic()
+                        if esc_state["held"] and (now - esc_state["last_down"]) < 0.9:
+                            return True
+                        esc_state["held"] = True
+                        prev = esc_state["last_down"]
+                        esc_state["last_down"] = now
+                        if prev > 0.0 and (now - prev) <= 0.38:
+                            esc_state["last_down"] = 0.0
+                            from app.core.hotkey_manager import hotkey_manager
+                            hotkey_manager._on_emergency_stop(reason="double_esc")
+                            return True
+                if not self._active or self._is_paused_fn():
+                    return True
+                if time.monotonic() < self._grace_until:
                     return True
                 if vk == VK_F12:
                     return True

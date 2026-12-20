@@ -21,7 +21,9 @@ pub struct UiaElement {
     pub cx: i32,
     pub cy: i32,
     pub editable: bool,
+    pub is_password: bool,
     pub supports_silent: bool,
+    pub supports_scroll: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +34,7 @@ pub struct UiaActionResult {
     pub cx: i32,
     pub cy: i32,
     pub silent: bool,
+    pub is_password: bool,
 }
 
 pub fn control_type_name(id: i32) -> &'static str {
@@ -104,26 +107,33 @@ mod imp {
     use crate::{ComScope, NativeError, Result};
     use std::collections::{HashSet, VecDeque};
     use windows::core::BSTR;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-        IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-        IUIAutomationValuePattern, TreeScope_Element, UIA_AutomationIdPropertyId,
-        UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-        UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId,
-        UIA_IsOffscreenPropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
-        UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
-        UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+        IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+        TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+        UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
+        UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId,
+        UIA_IsLegacyIAccessiblePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId, UIA_IsScrollPatternAvailablePropertyId,
+        UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
+        UIA_IsValuePatternAvailablePropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+        UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VK_RETURN,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
+        VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        ChildWindowFromPointEx, GetSystemMetrics, GetWindowRect, IsWindow, PostMessageW,
+        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     fn create_automation_and_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest)> {
@@ -144,10 +154,13 @@ mod imp {
                 UIA_BoundingRectanglePropertyId,
                 UIA_IsEnabledPropertyId,
                 UIA_IsOffscreenPropertyId,
+                UIA_IsPasswordPropertyId,
                 UIA_IsInvokePatternAvailablePropertyId,
                 UIA_IsTogglePatternAvailablePropertyId,
                 UIA_IsSelectionItemPatternAvailablePropertyId,
                 UIA_IsValuePatternAvailablePropertyId,
+                UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+                UIA_IsScrollPatternAvailablePropertyId,
             ] {
                 let _ = req.AddProperty(prop);
             }
@@ -222,6 +235,9 @@ mod imp {
                         let cy = rect.top + h / 2;
                         let dedup = (cx / 4, cy / 4, ctype.clone());
                         if seen.insert(dedup) {
+                            let is_password = cached_bool_prop(&curr, UIA_IsPasswordPropertyId);
+                            let supports_scroll =
+                                cached_bool_prop(&curr, UIA_IsScrollPatternAvailablePropertyId);
                             let silent_ok =
                                 cached_bool_prop(&curr, UIA_IsInvokePatternAvailablePropertyId)
                                     || cached_bool_prop(
@@ -235,6 +251,10 @@ mod imp {
                                     || cached_bool_prop(
                                         &curr,
                                         UIA_IsValuePatternAvailablePropertyId,
+                                    )
+                                    || cached_bool_prop(
+                                        &curr,
+                                        UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
                                     );
                             let id = out.len() + 1;
                             let info = UiaElement {
@@ -249,7 +269,9 @@ mod imp {
                                     ctype.as_str(),
                                     "EditControl" | "DocumentControl" | "ComboBoxControl"
                                 ),
+                                is_password,
                                 supports_silent: silent_ok,
+                                supports_scroll,
                             };
                             out.push((curr.clone(), info));
                         }
@@ -348,7 +370,7 @@ mod imp {
     }
 
     fn try_silent_pattern_click(el: &IUIAutomationElement) -> bool {
-        // SAFETY: Querying standard UIA invocation/toggle/selection patterns on a live cached element.
+        // SAFETY: Querying standard UIA invocation/toggle/selection/legacy patterns on a live cached element.
         unsafe {
             if let Ok(inv) =
                 el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -371,8 +393,162 @@ mod imp {
                     return true;
                 }
             }
+            if let Ok(leg) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            ) {
+                if leg.DoDefaultAction().is_ok() {
+                    return true;
+                }
+            }
         }
         false
+    }
+
+    fn pack_client_lparam(x: i32, y: i32) -> LPARAM {
+        let lx = (x as i16 as u16) as usize;
+        let ly = (y as i16 as u16) as usize;
+        LPARAM(((ly << 16) | lx) as isize)
+    }
+
+    /// Resolve deepest visible child HWND under `(screen_x, screen_y)` inside `root_hwnd` and return `(child_hwnd, client_pt)`.
+    fn resolve_child_target(
+        root_hwnd: HWND,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> Result<(HWND, POINT)> {
+        // SAFETY: Traversing valid child HWNDs inside `root_hwnd` using `ScreenToClient` + `ChildWindowFromPointEx`.
+        unsafe {
+            if !IsWindow(root_hwnd).as_bool() {
+                return Err(NativeError::NotFound(
+                    "Target HWND is no longer valid".into(),
+                ));
+            }
+            let mut curr = root_hwnd;
+            for _ in 0..12 {
+                let mut pt = POINT {
+                    x: screen_x,
+                    y: screen_y,
+                };
+                if !ScreenToClient(curr, &mut pt).as_bool() {
+                    break;
+                }
+                let child = ChildWindowFromPointEx(curr, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+                if child.is_invalid() || child == curr {
+                    return Ok((curr, pt));
+                }
+                curr = child;
+            }
+            let mut pt = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            let _ = ScreenToClient(curr, &mut pt);
+            Ok((curr, pt))
+        }
+    }
+
+    /// Zero-focus background click via Win32 `PostMessageW` to the deepest child HWND at `(screen_x, screen_y)`.
+    /// Never moves the physical system cursor and never calls `SetForegroundWindow`.
+    pub fn background_click_point(
+        hwnd_val: isize,
+        screen_x: i32,
+        screen_y: i32,
+        right_button: bool,
+    ) -> Result<bool> {
+        let (target_hwnd, client_pt) =
+            resolve_child_target(HWND(hwnd_val as *mut _), screen_x, screen_y)?;
+        let lparam = pack_client_lparam(client_pt.x, client_pt.y);
+        let (down_msg, up_msg, mk_flag) = if right_button {
+            (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002usize)
+        } else {
+            (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize)
+        };
+        // SAFETY: `PostMessageW` queues mouse button down/up asynchronously without blocking or stealing focus.
+        unsafe {
+            PostMessageW(target_hwnd, down_msg, WPARAM(mk_flag), lparam)
+                .map_err(|e| NativeError::Win32(format!("PostMessage button down failed: {e}")))?;
+            PostMessageW(target_hwnd, up_msg, WPARAM(0), lparam)
+                .map_err(|e| NativeError::Win32(format!("PostMessage button up failed: {e}")))?;
+        }
+        Ok(true)
+    }
+
+    /// Zero-focus background mouse-wheel scroll (`delta_clicks < 0` scrolls down, `> 0` scrolls up).
+    pub fn background_scroll_window(
+        hwnd_val: isize,
+        delta_clicks: i32,
+        screen_x: Option<i32>,
+        screen_y: Option<i32>,
+    ) -> Result<bool> {
+        let root = HWND(hwnd_val as *mut _);
+        // SAFETY: Reading window bounds and posting `WM_MOUSEWHEEL` to target child window without moving cursor.
+        unsafe {
+            if !IsWindow(root).as_bool() {
+                return Err(NativeError::NotFound(
+                    "Target HWND is no longer valid".into(),
+                ));
+            }
+            let mut rect = Default::default();
+            let _ = GetWindowRect(root, &mut rect);
+            let sx = screen_x.unwrap_or(rect.left + (rect.right - rect.left) / 2);
+            let sy = screen_y.unwrap_or(rect.top + (rect.bottom - rect.top) / 2);
+            let (target_hwnd, _) = resolve_child_target(root, sx, sy)?;
+            let wheel_delta: i16 = (delta_clicks.clamp(-20, 20) * 120) as i16;
+            let wparam = WPARAM((wheel_delta as u16 as usize) << 16);
+            let lparam = pack_client_lparam(sx, sy);
+            PostMessageW(target_hwnd, WM_MOUSEWHEEL, wparam, lparam).map_err(|e| {
+                NativeError::Win32(format!("PostMessage WM_MOUSEWHEEL failed: {e}"))
+            })?;
+        }
+        Ok(true)
+    }
+
+    /// Zero-focus background navigation key dispatch (`PageDown`, `PageUp`, `Home`, `End`, arrows, `Escape`, `Tab`, `Enter`).
+    pub fn background_send_key(hwnd_val: isize, key_name: &str) -> Result<bool> {
+        let vk = match key_name.trim().to_ascii_lowercase().as_str() {
+            "pagedown" | "pgdn" | "next" => VK_NEXT.0 as usize,
+            "pageup" | "pgup" | "prior" => VK_PRIOR.0 as usize,
+            "home" => VK_HOME.0 as usize,
+            "end" => VK_END.0 as usize,
+            "up" | "arrowup" => VK_UP.0 as usize,
+            "down" | "arrowdown" => VK_DOWN.0 as usize,
+            "left" | "arrowleft" => VK_LEFT.0 as usize,
+            "right" | "arrowright" => VK_RIGHT.0 as usize,
+            "esc" | "escape" => VK_ESCAPE.0 as usize,
+            "tab" => VK_TAB.0 as usize,
+            "space" => VK_SPACE.0 as usize,
+            "enter" | "return" => VK_RETURN.0 as usize,
+            _ => {
+                return Err(NativeError::SilentUnsupported(format!(
+                    "Unsupported background key: '{key_name}'"
+                )))
+            }
+        };
+        let root = HWND(hwnd_val as *mut _);
+        // SAFETY: Posting key down/up directly to valid target HWND without changing foreground focus.
+        unsafe {
+            if !IsWindow(root).as_bool() {
+                return Err(NativeError::NotFound(
+                    "Target HWND is no longer valid".into(),
+                ));
+            }
+            let mut rect = Default::default();
+            let _ = GetWindowRect(root, &mut rect);
+            let cx = rect.left + (rect.right - rect.left) / 2;
+            let cy = rect.top + (rect.bottom - rect.top) / 2;
+            let (target_hwnd, _) =
+                resolve_child_target(root, cx, cy).unwrap_or((root, POINT::default()));
+            PostMessageW(target_hwnd, WM_KEYDOWN, WPARAM(vk), LPARAM(1))
+                .map_err(|e| NativeError::Win32(format!("PostMessage WM_KEYDOWN failed: {e}")))?;
+            PostMessageW(
+                target_hwnd,
+                WM_KEYUP,
+                WPARAM(vk),
+                LPARAM(0xC000_0001u32 as isize),
+            )
+            .map_err(|e| NativeError::Win32(format!("PostMessage WM_KEYUP failed: {e}")))?;
+        }
+        Ok(true)
     }
 
     pub fn click_control(
@@ -412,9 +588,21 @@ mod imp {
                 cx: info.cx,
                 cy: info.cy,
                 silent: true,
+                is_password: info.is_password,
             });
         }
         if silent {
+            if background_click_point(win.hwnd, info.cx, info.cy, false).unwrap_or(false) {
+                return Ok(UiaActionResult {
+                    name: info.name,
+                    control_type: info.control_type,
+                    automation_id: info.automation_id,
+                    cx: info.cx,
+                    cy: info.cy,
+                    silent: true,
+                    is_password: info.is_password,
+                });
+            }
             return Err(NativeError::SilentUnsupported(
                 "Target control does not support Invoke/Toggle/SelectionItem Pattern".into(),
             ));
@@ -427,6 +615,7 @@ mod imp {
             cx: info.cx,
             cy: info.cy,
             silent: false,
+            is_password: info.is_password,
         })
     }
 
@@ -521,6 +710,7 @@ mod imp {
             cx: info.cx,
             cy: info.cy,
             silent,
+            is_password: info.is_password,
         })
     }
 }
@@ -555,9 +745,34 @@ mod imp {
     ) -> Result<UiaActionResult> {
         Err(NativeError::Win32("Not running on Windows".into()))
     }
+
+    pub fn background_click_point(
+        _hwnd_val: isize,
+        _screen_x: i32,
+        _screen_y: i32,
+        _right_button: bool,
+    ) -> Result<bool> {
+        Err(NativeError::Win32("Not running on Windows".into()))
+    }
+
+    pub fn background_scroll_window(
+        _hwnd_val: isize,
+        _delta_clicks: i32,
+        _screen_x: Option<i32>,
+        _screen_y: Option<i32>,
+    ) -> Result<bool> {
+        Err(NativeError::Win32("Not running on Windows".into()))
+    }
+
+    pub fn background_send_key(_hwnd_val: isize, _key_name: &str) -> Result<bool> {
+        Err(NativeError::Win32("Not running on Windows".into()))
+    }
 }
 
-pub use imp::{click_control, set_control_text, snapshot_actionable_controls};
+pub use imp::{
+    background_click_point, background_scroll_window, background_send_key, click_control,
+    set_control_text, snapshot_actionable_controls,
+};
 
 #[cfg(test)]
 mod tests {

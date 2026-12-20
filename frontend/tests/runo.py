@@ -155,7 +155,7 @@ def exercise(url, shots):
           window.spoken = []
           window.speechSynthesis.speak = speech => spoken.push(speech.text)
           window.SpeechRecognition = class {
-            start() {}
+            start() { this.onstart?.() }
             stop() {
               this.onresult({results: [[{transcript: '语音草稿'}]]})
               this.onend()
@@ -199,27 +199,32 @@ def exercise(url, shots):
                     for pos, size in [("x", "width"), ("y", "height")]:
                         assert frame[pos] - 1 <= box[pos] <= frame[pos]+frame[size]-box[size]+1, (frame, box)
 
-        settle("input")
+        def expand_from_standby():
+            settle("orb")
+            expect(orb).to_have_accessible_name("展开输入框")
+            orb.click()
+            settle("input")
+
+        expand_from_standby()
         assert not [r for r in requests if "/api/" in r or "StepInspector-" in r or "Editor-" in r], requests
         assert dock.bounding_box()["width"] == 484
         shot("input")
         field.click()
         settle()
         inside()
-        assert dock.bounding_box()["width"] == 452 and dock.bounding_box()["height"] == 402
+        initial = dock.bounding_box()
+        assert initial["width"] == 484 and initial["height"] == 680
         expect(page.locator(".rn-tabs button")).to_have_text(["对话", "流程", "数据", "定时任务"])
         page.wait_for_timeout(700)
         shot("empty")
-        click("朗读回复")
-        click("语音输入")
-        expect(page.locator(".rn-wave")).to_be_visible()
-        orb.click()
-        expect(field).to_have_value("语音草稿")
+        expect(page.get_by_role("button", name="语音指令")).to_have_count(1)
+        field.fill("语音草稿")
         click("切换模型")
         expect(page.locator(".rn-picker")).to_contain_text("默认模型")
         click("在工作台配置模型")
         click("设置")
         settle()
+        page.get_by_role("switch", name="朗读文字对话").check()
         shot("settings")
         motion = page.get_by_role("combobox", name="窗口动效")
         expect(motion).to_have_value("system")
@@ -242,7 +247,9 @@ def exercise(url, shots):
         expect(panel).to_contain_text("直接生成")
         page.wait_for_function("spoken.length === 1")
         assert "直接生成" in page.evaluate("spoken[0]")
-        click("朗读回复")
+        click("设置")
+        page.get_by_role("switch", name="朗读文字对话").uncheck()
+        click("返回对话")
         field.fill("如何录制流程")
         field.press("Enter")
         expect(panel).to_contain_text("开始录制")
@@ -252,7 +259,7 @@ def exercise(url, shots):
         field.fill("保留我的草稿")
         settle()
         page.wait_for_timeout(550)
-        assert 402 < dock.bounding_box()["height"] <= 746
+        assert dock.bounding_box() == initial
         shot("chat")
         click("常用工具")
         page.wait_for_timeout(300)
@@ -261,11 +268,12 @@ def exercise(url, shots):
         click("新建对话")
         field.fill("临时草稿")
         page.reload()
-        settle("input")
+        expand_from_standby()
         expect(field).to_have_value("临时草稿")
         field.click()
         settle()
         click("历史对话")
+        assert dock.bounding_box() == initial
         click("打开")
         expect(field).to_have_value("保留我的草稿")
         expect(panel).to_contain_text("开始录制")
@@ -275,16 +283,28 @@ def exercise(url, shots):
         click("编辑")
         settle()
         expect(page.locator(".rn-node")).to_contain_text("等待")
-        assert dock.bounding_box()["width"] == 952
+        editor = dock.bounding_box()
+        assert editor["width"] == 1180 and editor["height"] == initial["height"]
         inside()
         shot("editor")
+        click("添加步骤")
+        picker = page.get_by_role("dialog")
+        expect(picker).to_be_visible()
+        picker.locator("input").fill("wait")
+        expect(picker).to_contain_text("等待")
+        shot("picker")
+        page.keyboard.press("Escape")
+        expect(picker).not_to_be_visible()
+        expect(page.locator(".rn-studio")).to_be_visible()
         assert len(page.context.pages) == 1
         assert logo.evaluate("el => el === document.querySelector('.rn-orb')")
         assert prompt.evaluate("el => el === document.querySelector('.rn-controls textarea')")
         page.locator(".rn-node").click()
         page.get_by_label("步骤名称").fill("短暂等待")
         settle()
-        assert dock.bounding_box()["width"] == 1180
+        assert dock.bounding_box() == editor
+        expect(page.locator(".rn-node")).to_be_visible()
+        shot("inspector")
         page.once("dialog", lambda dialog: dialog.dismiss())
         click("返回流程")
         expect(page.locator(".rn-studio")).to_be_visible()
@@ -433,9 +453,9 @@ def exercise(url, shots):
         assert not page.evaluate("commands.some(([cmd]) => cmd === 'pointer')"), "no pointer for waits or approvals"
         orb.click(button="right")
         settle("input")
-        expect(dock).to_have_attribute("data-voice", "listening")
+        expect(dock).to_have_attribute("data-live", "listening")
         page.keyboard.press("Escape")
-        expect(dock).to_have_attribute("data-voice", "idle")
+        expect(dock).to_have_attribute("data-live", "idle")
         page.keyboard.press("Escape")
         settle("orb")
         # Interrupt the first expansion mid-frame, preserving the same control.
@@ -454,8 +474,31 @@ def exercise(url, shots):
             expect(page.locator(".rn-node")).to_be_visible()
             inside()
             shot(f"editor-{width}")
+            click("添加步骤")
+            expect(picker).to_be_visible()
+            picker.locator("input").focus()
+            box, bounds = picker.bounding_box(), dock.bounding_box()
+            for pos, size in [("x", "width"), ("y", "height")]:
+                assert bounds[pos] <= box[pos] <= bounds[pos] + bounds[size] - box[size], (bounds, box)
+            page.keyboard.press("Escape")
+            expect(picker).not_to_be_visible()
             click("返回流程")
             assert not dock.get_attribute("data-moving")
+        page.set_viewport_size({"width": 1280, "height": 860})
+        settle()
+        before = dock.bounding_box()
+        corner = page.locator('[data-resize="se"]').bounding_box()
+        x, y = corner["x"] + 8, corner["y"] + 8
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x - 56, y - 70, steps=7)
+        page.mouse.up()
+        page.wait_for_function("w => document.querySelector('.rn-dock').clientWidth === w", arg=before["width"] - 56)
+        resized = dock.bounding_box()
+        assert resized == {**before, "width": before["width"] - 56, "height": before["height"] - 70}
+        click("数据")
+        assert dock.bounding_box() == resized
+        click("返回对话")
         # Restore a long transcript without mounting the whole history.
         page.add_init_script("""(() => {
           const key = 'runfold.runo.chats.v1'
@@ -466,9 +509,13 @@ def exercise(url, shots):
           localStorage.setItem(key, JSON.stringify(history))
         })()""")
         page.reload()
-        settle("input")
+        expand_from_standby()
         field.click()
         expect(panel.locator(".rn-bubble")).to_have_count(30)
+        assert dock.bounding_box() == resized
+        click("对话菜单")
+        click("恢复默认尺寸")
+        assert dock.bounding_box()["width"] == 484 and dock.bounding_box()["height"] == 680
         expect(panel.get_by_text("回复149", exact=True)).to_be_in_viewport()
         click("显示更早消息")
         expect(panel.locator(".rn-bubble")).to_have_count(60)
@@ -485,6 +532,11 @@ def exercise(url, shots):
         field.blur()
         page.clock.fast_forward(12100)
         settle("orb")
+        expand_from_standby()
+        click("展开当前对话")
+        click("对话菜单")
+        click("隐藏到托盘")
+        assert page.evaluate("commands.at(-1)[0] === 'quit'")
         assert not errors, errors
         exercise_motion(browser, url, shots)
         exercise_wake(page)

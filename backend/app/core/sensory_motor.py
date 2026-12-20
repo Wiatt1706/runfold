@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -123,27 +124,67 @@ class SensoryMotorProvider(Protocol):
         max_elements: int = 50,
         max_width: int = 1440,
         quality: int = 80,
+        prefer_background: bool = False,
     ) -> dict[str, Any]: ...
 
     def click_control(self, *, silent: bool = False, **kwargs: Any) -> dict[str, Any]: ...
 
     def set_control_text(self, text: str, *, silent: bool = False, **kwargs: Any) -> dict[str, Any]: ...
 
+    def background_click(self, hwnd: int, screen_x: int, screen_y: int, right_button: bool = False) -> bool: ...
 
-def _active_non_studio_window() -> Optional[dict[str, Any]]:
+    def background_scroll(
+        self,
+        hwnd: int,
+        delta_clicks: int = -3,
+        screen_x: Optional[int] = None,
+        screen_y: Optional[int] = None,
+    ) -> bool: ...
+
+    def background_key(self, hwnd: int, key: str = "PageDown") -> bool: ...
+
+    def find_parallel_window(
+        self,
+        title_pattern: str = "",
+        process_pattern: str = "",
+        prefer_background: bool = True,
+    ) -> Optional[dict[str, Any]]: ...
+
+
+def _is_own_ui_title(title: str) -> bool:
+    return any(
+        marker in title
+        for marker in (
+            "Runfold · 工作台",
+            "Runfold 录制",
+            "Runfold 运行",
+            "Runfold 悬浮",
+            "Runfold · Runo",
+            "Runfold · 语音胶囊",
+        )
+    )
+
+
+def _active_non_studio_window(*, prefer_background: bool = False) -> Optional[dict[str, Any]]:
     try:
         wins = list_windows(include_empty_title=False)
     except Exception:
         return None
-    visible = [
-        w for w in wins
-        if "Runfold · 工作台" not in (w.get("title") or "")
-        and "Runfold 录制" not in (w.get("title") or "")
-        and "Runfold 运行" not in (w.get("title") or "")
-        and "Runfold 悬浮" not in (w.get("title") or "")
-    ]
+    visible = [w for w in wins if not _is_own_ui_title(w.get("title") or "")]
     if not visible:
         return None
+    if prefer_background:
+        bg = [w for w in visible if not w.get("foreground") and not w.get("minimized")]
+        if bg:
+            bg.sort(key=lambda w: (w.get("rect") or {}).get("width", 0) * (w.get("rect") or {}).get("height", 0), reverse=True)
+            top_bg = bg[0]
+            return {
+                "hwnd": top_bg["hwnd"],
+                "title": (top_bg.get("title") or "")[:120],
+                "process": top_bg.get("process") or "",
+                "rect": top_bg.get("rect") or {},
+                "foreground": False,
+            }
     for w in visible:
         if w.get("foreground"):
             return {
@@ -151,6 +192,7 @@ def _active_non_studio_window() -> Optional[dict[str, Any]]:
                 "title": (w.get("title") or "")[:120],
                 "process": w.get("process") or "",
                 "rect": w.get("rect") or {},
+                "foreground": True,
             }
     visible.sort(key=lambda w: (0 if w.get("minimized") else 1, (w.get("rect") or {}).get("width", 0)), reverse=True)
     top = visible[0]
@@ -159,6 +201,7 @@ def _active_non_studio_window() -> Optional[dict[str, Any]]:
         "title": (top.get("title") or "")[:120],
         "process": top.get("process") or "",
         "rect": top.get("rect") or {},
+        "foreground": bool(top.get("foreground")),
     }
 
 
@@ -307,13 +350,14 @@ class PythonSensoryMotor:
         max_elements: int = 50,
         max_width: int = 1440,
         quality: int = 80,
+        prefer_background: bool = False,
     ) -> dict[str, Any]:
         target = None
         try:
             if window_title:
                 target = find_window(title_pattern=window_title)
             else:
-                target = _active_non_studio_window()
+                target = _active_non_studio_window(prefer_background=prefer_background)
         except Exception:
             target = None
 
@@ -324,9 +368,10 @@ class PythonSensoryMotor:
             except Exception:
                 elements = []
 
+        effective_title = window_title or (str(target.get("title") or "") if (prefer_background and target) else "")
         if include_screenshot or not elements:
             snap = capture_to_base64_jpeg(
-                window_title=window_title,
+                window_title=effective_title,
                 max_width=max_width,
                 quality=quality,
                 keep_click_reference=True,
@@ -365,6 +410,84 @@ class PythonSensoryMotor:
 
     def set_control_text(self, text: str, *, silent: bool = False, **kwargs: Any) -> dict[str, Any]:
         return UIAEngine().set_text(text=text, silent=silent, **kwargs)
+
+    def background_click(self, hwnd: int, screen_x: int, screen_y: int, right_button: bool = False) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        if os.name != "nt" or not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        pt = wintypes.POINT(int(screen_x), int(screen_y))
+        user32.ScreenToClient(wintypes.HWND(hwnd), ctypes.byref(pt))
+        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+        down_msg, up_msg, mk = (0x0204, 0x0205, 0x0002) if right_button else (0x0201, 0x0202, 0x0001)
+        return bool(
+            user32.PostMessageW(wintypes.HWND(hwnd), down_msg, mk, lparam)
+            and user32.PostMessageW(wintypes.HWND(hwnd), up_msg, 0, lparam)
+        )
+
+    def background_scroll(
+        self,
+        hwnd: int,
+        delta_clicks: int = -3,
+        screen_x: Optional[int] = None,
+        screen_y: Optional[int] = None,
+    ) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        if os.name != "nt" or not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        rect = wintypes.RECT()
+        user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+        sx = int(screen_x if screen_x is not None else (rect.left + rect.right) // 2)
+        sy = int(screen_y if screen_y is not None else (rect.top + rect.bottom) // 2)
+        wheel_delta = max(-20, min(20, int(delta_clicks))) * 120
+        wparam = ((wheel_delta & 0xFFFF) << 16)
+        lparam = ((sy & 0xFFFF) << 16) | (sx & 0xFFFF)
+        return bool(user32.PostMessageW(wintypes.HWND(hwnd), 0x020A, wparam, lparam))
+
+    def background_key(self, hwnd: int, key: str = "PageDown") -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        vk_map = {
+            "pagedown": 0x22,
+            "pgdn": 0x22,
+            "pageup": 0x21,
+            "pgup": 0x21,
+            "home": 0x24,
+            "end": 0x23,
+            "up": 0x26,
+            "down": 0x28,
+            "left": 0x25,
+            "right": 0x27,
+            "escape": 0x1B,
+            "esc": 0x1B,
+            "tab": 0x09,
+            "space": 0x20,
+            "enter": 0x0D,
+        }
+        vk = vk_map.get(str(key or "").strip().lower())
+        if os.name != "nt" or not hwnd or vk is None:
+            return False
+        user32 = ctypes.windll.user32
+        return bool(
+            user32.PostMessageW(wintypes.HWND(hwnd), 0x0100, vk, 1)
+            and user32.PostMessageW(wintypes.HWND(hwnd), 0x0101, vk, 0xC0000001)
+        )
+
+    def find_parallel_window(
+        self,
+        title_pattern: str = "",
+        process_pattern: str = "",
+        prefer_background: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        if title_pattern.strip() or process_pattern.strip():
+            return find_window(title_pattern=title_pattern, process_pattern=process_pattern)
+        return _active_non_studio_window(prefer_background=prefer_background)
 
 
 _active_provider: SensoryMotorProvider = PythonSensoryMotor()

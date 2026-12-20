@@ -4,8 +4,9 @@ import { api } from '../../api/client'
 import type { ScreenCondition, WorkflowSettings } from '../../types'
 
 const kinds = {
-  web_text: ['网页可见文字', '例如 需要人工确认'],
   web_visible: ['网页可见元素', '填写 CSS 或 XPath 选择器'],
+  web_text: ['网页可见文字', '例如 发送消息'],
+  web_url: ['网页网址包含', '例如 /user/ 或 search'],
   window: ['桌面窗口标题', '填写窗口标题关键词'],
   screen_text: ['桌面文字识别', '填写屏幕上的文字'],
   screen_image: ['桌面图片', '填写模板文件名'],
@@ -63,6 +64,31 @@ export function WorkflowChecks({settings, change}:{settings:WorkflowSettings; ch
     </label>
     <p className="text-slate-500">填 0 可一直等。接管中不限时，断开后重新等待响应，超时将停止流程。</p>
     <p className="text-slate-500">关键操作还可在步骤属性里设置完成条件。桌面识字较慢，优先选网页元素或窗口标题。</p>
+  </div>
+}
+
+export function StepPrecondition({rule,web,change,cdp}:{rule?:ScreenCondition;web:boolean;change:(r?:ScreenCondition)=>void;cdp?:string}) {
+  return <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs">
+    <label className="flex gap-2 items-center font-medium"><input type="checkbox" checked={!!rule}
+      onChange={e=>change(e.target.checked?{kind:web?'web_visible':'window',value:'',timeout_sec:8,on_fail:'retry_prev'}:undefined)}/>
+      执行前检查前置条件（步骤门禁）</label>
+    {rule && <div className="space-y-2.5 mt-2.5">
+      <Rule rule={rule} change={change} cdp={cdp}/>
+      <div className="grid grid-cols-2 gap-2">
+        <label className="block">等待上限（秒）
+          <input className="af-input text-xs mt-1" type="number" min={0} max={120} value={rule.timeout_sec ?? 8}
+            onChange={e=>change({...rule,timeout_sec:Math.max(0,Math.min(120,Math.round(+e.target.value)))})}/></label>
+        <label className="block">未满足时策略
+          <select className="af-input text-xs mt-1" value={rule.on_fail || 'retry_prev'}
+            onChange={e=>change({...rule,on_fail:e.target.value as ScreenCondition['on_fail']})}>
+            <option value="retry_prev">自动补触发上一步</option>
+            <option value="assist">暂停通知手机协助</option>
+            <option value="fail">直接报错阻止执行</option>
+          </select>
+        </label>
+      </div>
+      <p className="text-slate-600 leading-relaxed">确保上一步效果已真实生效且满足本步执行前提，未就绪时自动回溯重触发上一步或拦截，绝不盲目执行。</p>
+    </div>}
   </div>
 }
 

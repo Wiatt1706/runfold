@@ -9,15 +9,16 @@ from app.models import WorkflowStep
 
 
 _COMMAND = re.compile(r"^(?:请帮我|帮我|请)?\s*(?:操作电脑|控制电脑|操作桌面)[\s，,：:。]*")
+_APP_ACTION = re.compile(r"^(?:请帮我|帮我|请)?\s*(?:打开|切换到|最小化|最大化)(?!\s*(?:https?://|网页|网址))[^?？]+$", re.I)
 _REUSABLE = re.compile(r"重复|批量|每天|每周|定时|循环|数据池|建表|表格结构|流程")
 _MAX_STEPS = 8
 
 
 def desktop_draft(prompt: str, model_role: str) -> dict | None:
     match = _COMMAND.match(prompt)
-    if not match or _REUSABLE.search(prompt):
+    if _REUSABLE.search(prompt) or (not match and not _APP_ACTION.fullmatch(prompt)):
         return None
-    goal = prompt[match.end():].strip()
+    goal = (prompt[match.end():] if match else prompt).strip()
     if not goal:
         raise ValueError("请在「操作电脑」后说出要操作的应用和目标。")
     if "{{" in goal or len(goal) > 500:
@@ -38,7 +39,7 @@ def desktop_draft(prompt: str, model_role: str) -> dict | None:
         },
     )
     return {
-        "reply": "桌面任务草稿已就绪。请先核对目标和权限，保存后再确认运行。",
+        "reply": "请核对桌面任务。可以只执行这一次，也可以保存为流程。",
         "source": "local",
         "workflow": {
             "name": "桌面 · " + " ".join(goal.split())[:36],

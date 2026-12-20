@@ -199,8 +199,11 @@ export interface WorkflowProposal {
 
 import type {
   ApprovalItem,
+  AudioEngineCatalog,
+  AudioEngineId,
   BlueprintCase,
   CDPStatus,
+  CopilotStatus,
   DashboardStats,
   DataField,
   DataFieldType,
@@ -410,6 +413,11 @@ export const api = {
   updateParamPreset: (id: string, data: Partial<ParamPreset>) =>
     req<ParamPreset>(`/api/param-presets/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteParamPreset: (id: string) => req<{ ok: boolean }>(`/api/param-presets/${id}`, { method: 'DELETE' }),
+  runDesktopOnce: (goal: string, modelRole: 'default' | 'fast', companion: boolean) =>
+    req<{ run_id: string }>('/api/workflows/desktop-once', {
+      method: 'POST', headers: { 'X-Runfold-Local': 'studio' },
+      body: JSON.stringify({ goal, model_role: modelRole, companion_hud: companion }),
+    }),
   runWorkflow: (id: string, opts: RunOptions = {}, signal?: AbortSignal, target?: Connection) =>
     req<{ run_id: string }>(`/api/workflows/${id}/run`, {
       method: 'POST', signal,
@@ -814,6 +822,46 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }),
   allowLanFirewall: () => req<{ ok: boolean; detail: string }>('/api/tools/firewall/allow-lan', { method: 'POST' }),
+  // Next-Gen Zero-Focus Streaming Copilot & Pluggable Multi-Audio Bus
+  copilotStatus: () => req<CopilotStatus>('/api/copilot/status'),
+  getAudioEngines: () => req<AudioEngineCatalog>('/api/copilot/audio-engines'),
+  updateAudioEngines: (payload: {
+    engine?: AudioEngineId
+    asr_provider?: 'inherit' | 'browser' | 'openai_compatible' | 'local_sherpa'
+    asr_base_url?: string
+    asr_model?: string
+    tts_provider?: 'browser' | 'system_sapi' | 'openai_tts' | 'muted'
+    tts_voice?: string
+    speculative_clauses?: boolean
+    zero_focus?: boolean
+  }) =>
+    req<AudioEngineCatalog>('/api/copilot/audio-engines', {
+      method: 'PUT',
+      headers: { 'X-Runfold-Local': 'studio' },
+      body: JSON.stringify(payload),
+    }),
+  streamCopilotSpeech: (payload: { text: string; is_final: boolean; session_id?: string; reset?: boolean }) =>
+    req<{
+      committed: string[]
+      dispatched: Array<Record<string, any>>
+      reply: string
+      status: CopilotStatus
+    }>('/api/copilot/stream-speech', {
+      method: 'POST',
+      headers: { 'X-Runfold-Local': 'studio' },
+      body: JSON.stringify(payload),
+    }),
+  resolveSafetyGate: (approved: boolean, ticketId = '') =>
+    req<{ ok: boolean; ticket: Record<string, any> }>('/api/copilot/safety-gate/resolve', {
+      method: 'POST',
+      headers: { 'X-Runfold-Local': 'studio' },
+      body: JSON.stringify({ approved, ticket_id: ticketId }),
+    }),
+  abortCopilot: () =>
+    req<{ ok: boolean; stopped_copilot: number; stopped_runner: number }>('/api/copilot/abort', {
+      method: 'POST',
+      headers: { 'X-Runfold-Local': 'studio' },
+    }),
 }
 
 export function buildWsUrl(path: string, extraParams?: Record<string, string>, target?: Connection): string {

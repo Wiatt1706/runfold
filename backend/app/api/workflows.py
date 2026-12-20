@@ -3,13 +3,15 @@ import re
 import sqlite3
 from typing import Literal
 
-from fastapi import APIRouter, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from app.api.chat import ChatPoll, chat_response, poll_chat
+from app.api.local import local_only
 from app.api.versions import router as versions_router, version_errors
 from app.core.ai_abstractor import abstract_workflow_with_ai
 from app.core.ai_architect import run_architect
-from app.core.ai_bridge import AIBridge, MissingModelConfig
+from app.core.ai_bridge import AIBridge, MissingModelConfig  # noqa: F401 - re-exported for test patch hooks
+from app.core.audio_engines import transcribe_audio_flexible
 from app.core.editor_commands import EditorContext, plan_edits, try_local_edits
 from app.core.intent_router import execute_control_command, match_control_command
 from app.core.workflow_planner import plan_workflow, try_local_home
@@ -19,14 +21,16 @@ from app.core.hotkey_manager import hotkey_manager
 from app.core.rehearsal import preview_workflow
 from app.core.runner import broadcaster, runner
 from app.core.workspace_drafts import SaveDraft
-from app.database import DraftConflict, db
+from app.database import DraftConflict, db, utc_now_iso
 from app.models import (
     RunRequest,
     SingleStepTestRequest,
     Workflow,
     WorkflowCreate,
     WorkflowStep,
+    WorkflowSettings,
     WorkflowUpdate,
+    new_id,
 )
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
@@ -370,7 +374,7 @@ async def transcribe_voice_command(file: UploadFile = File(...)):
     if len(raw) > 12 * 1024 * 1024:
         raise HTTPException(413, "语音文件不能超过 12MB")
     try:
-        text = AIBridge().transcribe_audio(
+        text = transcribe_audio_flexible(
             raw,
             filename=file.filename or "voice.webm",
             mime_type=file.content_type or "audio/webm",
@@ -430,6 +434,34 @@ def duplicate_workflow(workflow_id: str):
         hotkey=None,
     )
     return db.create_workflow(copy_data)
+
+
+class DesktopOnceRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=500)
+    model_role: Literal["default", "fast"] = "default"
+    companion_hud: bool = False
+    model_config = {"extra": "forbid"}
+
+
+@router.post("/desktop-once", dependencies=[Depends(local_only)])
+def run_desktop_once(req: DesktopOnceRequest):
+    """Rebuild the reviewed desktop action locally. Never accept executable steps or scripts."""
+    from app.core.desktop_draft import desktop_draft
+    try:
+        proposal = desktop_draft("操作电脑，" + req.goal, req.model_role)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if not proposal or proposal["workflow"]["description"] != req.goal:
+        raise HTTPException(422, "请核对本次桌面任务的目标")
+    draft = proposal["workflow"]
+    now = utc_now_iso()
+    workflow = Workflow(
+        id=new_id("once"), name=draft["name"], description=req.goal, steps=draft["steps"],
+        webhook_token="", created_at=now, updated_at=now,
+        settings=WorkflowSettings(show_hud=not req.companion_hud, screenshot_on_error=False,
+                                  concurrency_mode="exclusive_desktop", on_conflict="skip"),
+    )
+    return {"run_id": runner.start_workflow_async(workflow)}
 
 
 @router.post("/{workflow_id}/run")

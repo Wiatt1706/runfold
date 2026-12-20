@@ -85,11 +85,12 @@ class HotkeyManager:
             self._native_poll_stop.clear()
 
             def _watch_native_stop() -> None:
-                while not self._native_poll_stop.wait(0.04):
+                while not self._native_poll_stop.wait(0.03):
                     g = self._native_guard
                     if g is not None and g.is_stop_requested():
+                        reason = getattr(g, "stop_reason", lambda: "f12")() or "f12"
                         g.reset_stop()
-                        self._on_emergency_stop()
+                        self._on_emergency_stop(reason=reason)
 
             t = threading.Thread(
                 target=_watch_native_stop,
@@ -129,17 +130,38 @@ class HotkeyManager:
             except Exception as e:
                 print(f"[HotkeyManager] 注册全局热键失败: {e}")
 
-    def _on_emergency_stop(self) -> None:
+    def _on_emergency_stop(self, reason: str = "hotkey") -> None:
         from app.core.recorder import recorder
         from app.core.overlay_tools import toolbox_manager
+        from app.engine.action_contract import safety_gate_broker
+
+        aborted_gates = safety_gate_broker.abort_all(reason=reason)
+        copilot_stopped = 0
+        try:
+            from app.core.streaming_copilot import copilot_hub
+            copilot_stopped = copilot_hub.abort_all(reason=reason)
+        except Exception:
+            pass
         stopped = runner.stop_all()
         rec_stopped = False
         if recorder.is_recording:
             recorder.stop()
             toolbox_manager.close_recorder_pill()
             rec_stopped = True
-        if stopped > 0 or rec_stopped:
-            broadcaster.emit("toast", {"level": "warn", "message": f"全局热键 F12 触发：已停止运行任务({stopped})与录制！"})
+        label = "连按两下 Esc" if reason == "double_esc" else "全局热键 F12"
+        total_stopped = stopped + copilot_stopped + aborted_gates
+        broadcaster.emit(
+            "emergency_stop",
+            {"reason": reason, "stopped": total_stopped, "recording_stopped": rec_stopped},
+        )
+        if total_stopped > 0 or rec_stopped:
+            broadcaster.emit(
+                "toast",
+                {
+                    "level": "warn",
+                    "message": f"{label} 急停触发：已立刻叫停后台任务({stopped + copilot_stopped})与待确认操作({aborted_gates})！",
+                },
+            )
 
     def _make_launcher(self, workflow_id: str, workflow_name: str) -> Callable[[], None]:
         def _launch() -> None:

@@ -195,6 +195,36 @@ class WebSession:
             self.stop_checker()
         self.check_access()
 
+    _NOISY_REQ_KEYWORDS = ("/log", "/monitor", "/collect", "/beacon", "/telemetry", "/heartbeat", "/ping", "mcs.snssdk", "mon.snssdk")
+
+    @staticmethod
+    def _registrable_domain(host: str) -> str:
+        h = (host or "").split(":", 1)[0].strip().lower().strip(".")
+        if not h or h.replace(".", "").isdigit():
+            return h
+        parts = h.split(".")
+        if len(parts) <= 2:
+            return h
+        if len(parts) >= 3 and parts[-2] in ("com", "net", "org", "gov", "edu", "co") and len(parts[-1]) == 2:
+            return ".".join(parts[-3:])
+        return ".".join(parts[-2:])
+
+    @classmethod
+    def _is_related_api_origin(cls, page_url: str, req_url: str) -> bool:
+        cur_p = urlsplit(page_url)
+        req_p = urlsplit(req_url)
+        if not cur_p.netloc or not req_p.netloc:
+            return True
+        if (cur_p.scheme, cur_p.netloc) == (req_p.scheme, req_p.netloc):
+            low_path = (req_p.path or "").lower()
+            return not any(k in low_path for k in cls._NOISY_REQ_KEYWORDS)
+        if cur_p.scheme != req_p.scheme:
+            return False
+        if cls._registrable_domain(cur_p.hostname or "") != cls._registrable_domain(req_p.hostname or ""):
+            return False
+        low_full = f"{req_p.netloc}{req_p.path}".lower()
+        return not any(k in low_full for k in cls._NOISY_REQ_KEYWORDS)
+
     def _observe_request(self, request: Any) -> None:
         try:
             kind = request.resource_type
@@ -202,9 +232,7 @@ class WebSession:
                 return
             if self._page is None or request.frame != self._page.main_frame:
                 return
-            cur_origin = urlsplit(self._page.url)[:2]
-            req_origin = urlsplit(request.url)[:2]
-            if cur_origin[1] and req_origin[1] and req_origin != cur_origin:
+            if not self._is_related_api_origin(self._page.url, request.url):
                 return
             self._req_seq += 1
             self._inflight_requests[id(request)] = time.monotonic()
@@ -539,6 +567,21 @@ class WebSession:
         finally:
             session.detach()
 
+    def sync_latest_page(self) -> Any:
+        """若已有活跃会话且浏览器刚弹出新标签页，立即将 _page 同步到最新标签页（不会冷启动新浏览器）。"""
+        if self._page is None:
+            return None
+        if len(self._page_events) > self._followed_events:
+            latest = self._page_events[-1]
+            self._followed_events = len(self._page_events)
+            try:
+                if latest is not self._page and not latest.is_closed():
+                    self._page = latest
+                    self._page.bring_to_front()
+            except Exception:
+                pass
+        return self._page
+
     def _ensure_page(self) -> Any:
         self._check_stop()
         previous = self._page
@@ -551,15 +594,7 @@ class WebSession:
             except Exception:
                 self.connect(**self._connection)
         # 迟到的弹窗（点击后浏览器稍晚才创建标签页）：下一次操作时补跟一次
-        if len(self._page_events) > self._followed_events:
-            latest = self._page_events[-1]
-            self._followed_events = len(self._page_events)
-            try:
-                if latest is not self._page and not latest.is_closed():
-                    self._page = latest
-                    self._page.bring_to_front()
-            except Exception:
-                pass
+        self.sync_latest_page()
         if self._page is not previous:
             self.check_access(stop_text=self._stop_text)
         return self._page
@@ -673,28 +708,74 @@ class WebSession:
 
     @staticmethod
     def _first_visible_with_status(loc: Any) -> tuple[Any, str]:
-        """一次往返找出第一个「可见且可用」的匹配，区分「确实全部隐藏」和「非真实 DOM（如 Mock）」。"""
+        """
+        一次往返找出第一个「可见且处于顶层未被浮层/弹窗遮挡」的匹配：
+        - 优先返回视口内且 elementFromPoint 命中的元素（"visible"）
+        - 其次返回视口外可见元素（需滚动，"visible"）
+        - 仅当所有可见元素都被上层弹窗/遮罩挡住时才返回 ("occluded")，防止误点弹窗底下的背景链接
+        - 兼容单测 Mock 返回整数索引的旧协议
+        """
         try:
-            idx = loc.evaluate_all(
-                """els => els.findIndex(e => {
-                    const r = e.getBoundingClientRect();
-                    if (r.width <= 0 || r.height <= 0) return false;
-                    const s = getComputedStyle(e);
-                    if (s.visibility === 'hidden' || s.display === 'none' || s.opacity === '0') return false;
-                    return e.disabled !== true && e.getAttribute('aria-disabled') !== 'true';
-                })"""
+            res = loc.evaluate_all(
+                """els => {
+                    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                    let offscreenIdx = -1;
+                    let occludedIdx = -1;
+                    for (let i = 0; i < els.length; i++) {
+                        const e = els[i];
+                        const r = e.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        const s = getComputedStyle(e);
+                        if (s.visibility === 'hidden' || s.display === 'none' || s.opacity === '0') continue;
+                        if (e.disabled === true || e.getAttribute('aria-disabled') === 'true') continue;
+                        const inView = r.right > 1 && r.bottom > 1 && r.left < vw - 1 && r.top < vh - 1;
+                        if (!inView) {
+                            if (offscreenIdx < 0) offscreenIdx = i;
+                            continue;
+                        }
+                        const cx = Math.min(vw - 2, Math.max(1, r.left + r.width * 0.5));
+                        const cy = Math.min(vh - 2, Math.max(1, r.top + r.height * 0.5));
+                        const hit = document.elementFromPoint(cx, cy);
+                        if (hit && (hit === e || e.contains(hit) || hit.contains(e))) {
+                            return { idx: i, status: 'top' };
+                        }
+                        // 元素中心恰好被角标/图标微遮时，再测一个左上偏内点位
+                        const lx = Math.min(vw - 2, Math.max(1, r.left + Math.min(12, r.width * 0.25)));
+                        const ly = Math.min(vh - 2, Math.max(1, r.top + Math.min(12, r.height * 0.25)));
+                        const hit2 = document.elementFromPoint(lx, ly);
+                        if (hit2 && (hit2 === e || e.contains(hit2) || hit2.contains(e))) {
+                            return { idx: i, status: 'top' };
+                        }
+                        if (occludedIdx < 0) occludedIdx = i;
+                    }
+                    if (offscreenIdx >= 0) return { idx: offscreenIdx, status: 'offscreen' };
+                    if (occludedIdx >= 0) return { idx: occludedIdx, status: 'occluded' };
+                    return { idx: -1, status: 'hidden' };
+                }"""
             )
         except Exception:
             return None, "unknown"
-        if isinstance(idx, bool) or not isinstance(idx, (int, float)):
+        if isinstance(res, dict):
+            idx_val = res.get("idx", -1)
+            st = str(res.get("status") or "hidden")
+            if isinstance(idx_val, bool) or not isinstance(idx_val, (int, float)):
+                return None, "unknown"
+            i = int(idx_val)
+            if i < 0:
+                return None, "hidden"
+            if st == "occluded":
+                return loc.nth(i), "occluded"
+            return loc.nth(i), "visible"
+        if isinstance(res, bool) or not isinstance(res, (int, float)):
             return None, "unknown"
-        i = int(idx)
+        i = int(res)
         return (loc.nth(i), "visible") if i >= 0 else (None, "hidden")
 
     @staticmethod
     def _first_visible(loc: Any) -> Any:
-        found, _ = WebSession._first_visible_with_status(loc)
-        return found
+        found, status = WebSession._first_visible_with_status(loc)
+        return found if status == "visible" else None
 
     def _resolve_target(
         self,
@@ -707,7 +788,7 @@ class WebSession:
         require_visible: bool = True,
         parent_uid: str = "",
     ) -> tuple[Any, str, int, str]:
-        """按「主选择器 → 候选选择器」+「主页面 → 内嵌框架」顺序解析，优先返回真正可见的节点。"""
+        """按「主选择器 → 候选选择器」+「主页面 → 内嵌框架」顺序解析，优先返回顶层可见未被遮挡的节点。"""
         main_scopes: list[tuple[Any, str, str]] = []
         frame_scopes: list[tuple[Any, str, str]] = []
         for sel in selectors:
@@ -715,6 +796,8 @@ class WebSession:
             main_scopes.append(main)
             frame_scopes.extend(frames)
         scopes = main_scopes + frame_scopes
+        occluded_fallback: Optional[tuple[Any, str, int, str]] = None
+        first_occluded_at: Optional[float] = None
         hidden_fallback: Optional[tuple[Any, str, int, str]] = None
 
         while True:
@@ -729,13 +812,23 @@ class WebSession:
                 if cnt <= 0:
                     continue
                 vis, status = self._first_visible_with_status(base)
-                if vis is not None:
+                if vis is not None and status == "visible":
                     return vis, label, cnt, sel
                 if status == "unknown" or not require_visible:
-                    return base.first, label, cnt, sel
+                    return (vis if vis is not None else base.first), label, cnt, sel
+                if vis is not None and status == "occluded":
+                    if occluded_fallback is None:
+                        occluded_fallback = (vis, label, cnt, sel)
+                        first_occluded_at = time.monotonic()
+                    continue
                 if hidden_fallback is None:
                     hidden_fallback = (base.first, label, cnt, sel)
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if occluded_fallback is not None and first_occluded_at is not None and (now - first_occluded_at) >= 0.8:
+                return occluded_fallback
+            if now >= deadline:
+                if occluded_fallback is not None:
+                    return occluded_fallback
                 return hidden_fallback if hidden_fallback is not None else (None, "", 0, "")
             time.sleep(0.12)
 
@@ -861,7 +954,8 @@ class WebSession:
         req_started = self._req_seq > req_seq_before
 
         if self._context is not None:
-            end = time.monotonic() + 0.16
+            # 观察窗口不能因为刚发出埋点/统计 XHR 就提前退出，否则点击 <a target="_blank"> 时会漏捕稍后弹出的新标签页
+            end = time.monotonic() + 0.36
             while time.monotonic() < end:
                 if len(self._page_events) > events_before:
                     new_page = self._page_events[-1]
@@ -881,13 +975,11 @@ class WebSession:
                     pass
                 if self._req_seq > req_seq_before:
                     req_started = True
-                    break
                 time.sleep(0.03)
 
-        if new_page is not None:
+        def _adopt_new_page(pg: Any) -> bool:
             try:
-                self._page = new_page
-                opened_new_tab = True
+                self._page = pg
                 self._page.wait_for_load_state("domcontentloaded", timeout=remaining_ms)
                 self.wait_for_settled(self._page, timeout_ms=min(3500, remaining_ms))
             except Exception:
@@ -897,7 +989,10 @@ class WebSession:
             except Exception:
                 pass
             self._followed_events = len(self._page_events)
-            return opened_new_tab
+            return True
+
+        if new_page is not None:
+            return _adopt_new_page(new_page)
 
         try:
             url_changed = url_changed or (page.url != url_before)
@@ -912,11 +1007,60 @@ class WebSession:
         elif req_started or self._active_inflight_count() > 0:
             self.wait_for_settled(page, timeout_ms=min(3000, remaining_ms))
 
+        # 收敛期间若有迟到的新标签页弹出，也立即跟随切换，避免后续步骤在旧页签上盲跑
+        if self._context is not None:
+            late_page = None
+            if len(self._page_events) > events_before:
+                late_page = self._page_events[-1]
+            else:
+                try:
+                    pages = self._context.pages
+                    if len(pages) > pages_before:
+                        late_page = pages[-1]
+                except Exception:
+                    late_page = None
+            if late_page is not None and late_page is not page:
+                return _adopt_new_page(late_page)
+
         return opened_new_tab
 
-    def click(
+    def _check_until_condition(self, page: Any, until_selector: str, until_state: str = "visible") -> bool:
+        """Check if `until_selector` has reached `until_state` (visible | hidden | attached | detached)."""
+        sel = str(until_selector or "").strip()
+        if not sel:
+            return True
+        st = str(until_state or "visible").strip().lower()
+        main, frames = self._scopes_for(page, sel)
+        scopes = [main] + frames
+        total_cnt = 0
+        any_visible = False
+        for base, _lbl, _s in scopes:
+            try:
+                cnt = base.count()
+            except Exception:
+                continue
+            if cnt <= 0:
+                continue
+            total_cnt += cnt
+            vis, status = self._first_visible_with_status(base)
+            if (vis is not None and status == "visible") or status == "unknown":
+                any_visible = True
+                if st in ("visible", "attached"):
+                    return True
+        if st == "visible":
+            return any_visible
+        if st == "attached":
+            return total_cnt > 0
+        if st == "detached":
+            return total_cnt == 0
+        # "hidden": satisfied when element doesn't exist or all matches are hidden
+        return not any_visible
+
+    def _perform_single_click_or_hover(
         self,
         selector: str,
+        *,
+        action: str = "click",
         button: str = "left",
         clicks: int = 1,
         force: bool = False,
@@ -927,6 +1071,8 @@ class WebSession:
         parent_uid: str = "",
     ) -> dict[str, Any]:
         sel = str(selector or "").strip()
+        act = str(action or "click").strip().lower()
+        is_hover = act == "hover"
         if not sel:
             raise RuntimeError("点击网页元素：选择器为空，请先拾取或填写元素选择器")
 
@@ -959,8 +1105,9 @@ class WebSession:
         if target is None:
             detail = f"；选择器解析错误：{errors[-1]}" if errors else ""
             searched = "主页面与内嵌框架" if not parent_selector else "当前卡片"
+            verb = "悬停" if is_hover else "点击"
             raise RuntimeError(
-                f"点击网页元素超时：{budget_ms}ms 内在{searched}未找到匹配元素"
+                f"{verb}网页元素超时：{budget_ms}ms 内在{searched}未找到匹配元素"
                 f"（选择器：{sel}；已尝试 {1 + len(candidates)} 个候选{detail}）"
             )
 
@@ -976,7 +1123,7 @@ class WebSession:
         # 不可见（display:none / 尺寸为 0）：任何降级都点不到，直接给出明确错误
         if not force and hit.get("reason") == "not_visible":
             raise RuntimeError(
-                f"点击目标不可见：{sel}（元素尺寸为 0 或 display:none）。"
+                f"{'悬停' if is_hover else '点击'}目标不可见：{sel}（元素尺寸为 0 或 display:none）。"
                 f"请先触发它的展开/渲染条件，或改用可见的父元素/按钮"
             )
 
@@ -984,7 +1131,7 @@ class WebSession:
         if not force and not hit.get("ok") and self.stealth_level == "strict":
             occluder = hit.get("occluder") or hit.get("reason") or "未知浮层"
             raise RuntimeError(
-                f"点击被阻断：目标元素「{sel}」被「{occluder}」遮挡，且严格反检测模式已禁用 DOM 事件兜底。"
+                f"{'悬停' if is_hover else '点击'}被阻断：目标元素「{sel}」被「{occluder}」遮挡，且严格反检测模式已禁用 DOM 事件兜底。"
                 f"请改用更精确的选择器（如目标按钮本身），或在流程设置里把反检测强度调为「均衡」"
             )
 
@@ -999,41 +1146,66 @@ class WebSession:
         remaining_ms = max(1500, int((deadline - time.monotonic()) * 1000))
         self.check_access()
 
-        # 2) 优先拟人点击（真实 CDP 输入事件，isTrusted=true）
-        method = "click"
         pointer: dict[str, Any] = {}
-        if force:
-            method = self._click_locator(target, remaining_ms, button=button, clicks=clicks, force=True)
-        elif profile.get("enabled") and hit.get("ok") and hit.get("box"):
-            try:
-                # 若命中测试距现在略久或动画刚停，复测一次落点确保无漂移
-                box = hit.get("box") or {}
-                point = None
-                if box:
-                    point = (
+        if is_hover:
+            method = "hover"
+            if profile.get("enabled") and hit.get("ok") and hit.get("box"):
+                try:
+                    box = hit.get("box") or {}
+                    hx, hy = (
                         float(box.get("x", 0)) + float(box.get("width", 0)) * float(hit.get("fx", 0.5)),
                         float(box.get("y", 0)) + float(box.get("height", 0)) * float(hit.get("fy", 0.5)),
                     )
-                pointer = human_click(
-                    page, box, profile, button=button, clicks=clicks, start=self._cursor, point=point
+                    end_xy = human_move_to(page, hx, hy, profile, start=self._cursor)
+                    self._cursor = end_xy
+                    pointer = {"x": end_xy[0], "y": end_xy[1]}
+                    dwell = profile.get("hover_dwell_ms") or (60, 140)
+                    time.sleep(max(0.08, random.uniform(dwell[0], max(dwell[1], 120)) / 1000.0))
+                    method = "human_hover"
+                except Exception:
+                    method = "hover"
+            if method == "hover":
+                try:
+                    target.hover(force=force, timeout=remaining_ms)
+                except Exception:
+                    if self.stealth_level == "strict":
+                        raise
+                    target.dispatch_event("mouseenter")
+                    target.dispatch_event("mouseover")
+                    method = "dispatch_hover"
+        else:
+            # 2) 优先拟人点击（真实 CDP 输入事件，isTrusted=true）
+            method = "click"
+            if force:
+                method = self._click_locator(target, remaining_ms, button=button, clicks=clicks, force=True)
+            elif profile.get("enabled") and hit.get("ok") and hit.get("box"):
+                try:
+                    box = hit.get("box") or {}
+                    point = None
+                    if box:
+                        point = (
+                            float(box.get("x", 0)) + float(box.get("width", 0)) * float(hit.get("fx", 0.5)),
+                            float(box.get("y", 0)) + float(box.get("height", 0)) * float(hit.get("fy", 0.5)),
+                        )
+                    pointer = human_click(
+                        page, box, profile, button=button, clicks=clicks, start=self._cursor, point=point
+                    )
+                    self._cursor = (pointer.get("x"), pointer.get("y"))
+                    method = "human"
+                except Exception as e:
+                    errors.append(f"拟人点击失败：{str(e)[:120]}")
+            if method == "click":
+                # 3) 降级链：真实点击 → 强制点击 → DOM 派发（严格反检测下禁用未受信事件）
+                method = self._click_locator(
+                    target,
+                    remaining_ms,
+                    button=button,
+                    clicks=clicks,
+                    force=False,
+                    allow_dispatch=self.stealth_level != "strict",
+                    use_human=False,
+                    pre_scrolled=bool(hit.get("ok")),
                 )
-                self._cursor = (pointer.get("x"), pointer.get("y"))
-                method = "human"
-            except Exception as e:
-                errors.append(f"拟人点击失败：{str(e)[:120]}")
-        if method == "click":
-            # 3) 降级链：真实点击 → 强制点击 → DOM 派发（严格反检测下禁用未受信事件）
-            # 命中校验失败（元素被浮层盖住）或刚才拟人点击本身报错时不再重复走坐标拟人点击
-            method = self._click_locator(
-                target,
-                remaining_ms,
-                button=button,
-                clicks=clicks,
-                force=False,
-                allow_dispatch=self.stealth_level != "strict",
-                use_human=False,
-                pre_scrolled=bool(hit.get("ok")),
-            )
 
         opened_new_tab = self._settle_after_action(
             page, url_before, pages_before, events_before, req_seq_before, remaining_ms
@@ -1043,6 +1215,7 @@ class WebSession:
             "selector": selector,
             "selector_used": used_sel,
             "url": self._page.url if self._page else page.url,
+            "action": "hover" if is_hover else "click",
             "click_method": method,
             "matched": matched,
             "scope": scope_label,
@@ -1053,6 +1226,123 @@ class WebSession:
             "human_level": self.human_level,
             "stealth_level": self.stealth_level,
         }
+
+    def click(
+        self,
+        selector: str,
+        button: str = "left",
+        clicks: int = 1,
+        force: bool = False,
+        timeout_ms: int = 10000,
+        parent_selector: str = "",
+        parent_index: Optional[int] = None,
+        selector_candidates: Optional[list[str]] = None,
+        parent_uid: str = "",
+        *,
+        action: str = "click",
+        until_selector: str = "",
+        until_state: str = "visible",
+        until_timeout_ms: int = 2200,
+        until_attempts: int = 3,
+    ) -> dict[str, Any]:
+        """
+        Click (or hover) a web element.
+        When `until_selector` is set, polls up to `until_timeout_ms` after each attempt for `until_selector`
+        to reach `until_state` (visible/hidden/attached/detached), re-clicking up to `until_attempts` times
+        only if the expected target still hasn't appeared (e.g., Douyin DM button opening drawer first, chat second).
+        """
+        until_sel = str(until_selector or "").strip()
+        if not until_sel:
+            return self._perform_single_click_or_hover(
+                selector,
+                action=action,
+                button=button,
+                clicks=clicks,
+                force=force,
+                timeout_ms=timeout_ms,
+                parent_selector=parent_selector,
+                parent_index=parent_index,
+                selector_candidates=selector_candidates,
+                parent_uid=parent_uid,
+            )
+
+        max_tries = max(1, min(10, int(until_attempts or 3)))
+        wait_each_ms = max(250, min(20000, int(until_timeout_ms or 2200)))
+        last_res: dict[str, Any] = {}
+        last_click_err: Optional[Exception] = None
+
+        # 幂等前置校验：若期待的目标状态已经满足（例如抽屉/面板本来就已展开），直接放行，避免把已展开的面板误点收起
+        if self._check_until_condition(self._ensure_page(), until_sel, until_state):
+            return {
+                "selector": selector,
+                "selector_used": selector,
+                "url": self._page.url if self._page else "",
+                "action": "hover" if str(action or "click").strip().lower() == "hover" else "click",
+                "click_method": "already_satisfied",
+                "opened_new_tab": False,
+                "until_selector": until_sel,
+                "until_state": until_state,
+                "until_satisfied": True,
+                "already_satisfied": True,
+                "attempts_used": 0,
+            }
+
+        for attempt in range(1, max_tries + 1):
+            self._check_stop()
+            try:
+                last_res = self._perform_single_click_or_hover(
+                    selector,
+                    action=action,
+                    button=button,
+                    clicks=clicks,
+                    force=force,
+                    timeout_ms=timeout_ms,
+                    parent_selector=parent_selector,
+                    parent_index=parent_index,
+                    selector_candidates=selector_candidates,
+                    parent_uid=parent_uid,
+                )
+                last_click_err = None
+            except WebAccessRestricted:
+                raise
+            except Exception as exc:
+                last_click_err = exc
+                # If the trigger itself disappeared because a previous click already opened the target, check target!
+                if self._check_until_condition(self._ensure_page(), until_sel, until_state):
+                    return {
+                        **last_res,
+                        "selector": selector,
+                        "until_selector": until_sel,
+                        "until_state": until_state,
+                        "until_satisfied": True,
+                        "attempts_used": attempt,
+                    }
+                if attempt >= max_tries:
+                    raise
+
+            poll_end = time.monotonic() + wait_each_ms / 1000.0
+            while True:
+                self._check_stop()
+                cur_page = self._ensure_page()
+                if self._check_until_condition(cur_page, until_sel, until_state):
+                    return {
+                        **last_res,
+                        "until_selector": until_sel,
+                        "until_state": until_state,
+                        "until_satisfied": True,
+                        "attempts_used": attempt,
+                    }
+                if time.monotonic() >= poll_end:
+                    break
+                time.sleep(0.10)
+
+        if last_click_err is not None:
+            raise last_click_err
+        verb = "悬停" if str(action or "click").strip().lower() == "hover" else "点击"
+        raise RuntimeError(
+            f"{verb}「{selector}」共尝试 {max_tries} 次后，期待的目标「{until_sel}」仍未达到 {until_state} 状态"
+            f"（每次等待 {wait_each_ms}ms）"
+        )
 
     def input_text(
         self,
@@ -1130,16 +1420,41 @@ class WebSession:
         except Exception:
             pass
 
+        # 富文本 / contenteditable（如抖音私信框、Slate/Draft.js 编辑器）：
+        # Playwright 的 fill() 直接改写 DOM textContent 而不触发 beforeinput/keydown，会导致 React 编辑器内部状态为空、发送按钮置灰！
+        is_contenteditable = False
+        try:
+            ce_flag = loc.evaluate(
+                "el => Boolean(el && el.isContentEditable && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')"
+            )
+            is_contenteditable = ce_flag is True
+        except Exception:
+            is_contenteditable = False
+
         # fill() 只产生一次 input 事件、没有 keydown 序列，风控站点能直接看出来；
         # 严格档统一改走真实键入（短文本；长文本仍走 fill 以免拖垮流程）
         effective_mode = input_mode
-        if input_mode == "fill" and self.stealth_level == "strict" and 0 < len(text) <= 200:
+        if is_contenteditable and effective_mode == "fill":
+            effective_mode = "type" if len(text) <= 240 else "insert_text"
+        elif input_mode == "fill" and self.stealth_level == "strict" and 0 < len(text) <= 200:
             effective_mode = "type"
         if input_mode == "paste" and self.stealth_level == "strict":
             # 粘贴的 inputType=insertFromPaste 且无按键序列，同样是好判据
             effective_mode = "type"
 
-        if effective_mode == "fill":
+        if not text:
+            # 空文本场景（如仅聚焦输入框并回车发送）：除非显式 clear_before，否则不做多余输入/覆盖
+            if clear_before:
+                if effective_mode == "fill" and not is_contenteditable:
+                    try:
+                        loc.fill("", timeout=timeout_ms)
+                    except Exception:
+                        page.keyboard.press("Control+A")
+                        page.keyboard.press("Backspace")
+                else:
+                    page.keyboard.press("Control+A")
+                    page.keyboard.press("Backspace")
+        elif effective_mode == "fill":
             try:
                 if clear_before:
                     loc.fill(text, timeout=timeout_ms)
@@ -1157,6 +1472,11 @@ class WebSession:
                     page.keyboard.press("Backspace")
                 self._human_type(loc, text, max(12, int(delay_ms)), timeout_ms)
                 effective_mode = "type"
+        elif effective_mode == "insert_text":
+            if clear_before:
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+            page.keyboard.insert_text(text)
         elif effective_mode == "paste":
             if clear_before:
                 page.keyboard.press("Control+A")
@@ -1824,42 +2144,117 @@ class WebSession:
             self.scroll(delta_y=delta_y or 480)
             return True
 
-    def return_to_list_page(self, list_page: Any, return_mode: str = "none") -> None:
-        """Cleanly return to the list page after finishing one card (close new tab OR browser back)."""
-        if return_mode == "close_new_tab":
-            if self._page and list_page and self._page != list_page:
-                try:
-                    self._page.close()
-                except Exception:
-                    pass
-                self._page = list_page
-                try:
+    def return_to_list_page(
+        self,
+        list_page: Any,
+        return_mode: str = "none",
+        *,
+        known_pages: Optional[set[Any]] = None,
+        list_url_before: str = "",
+    ) -> dict[str, Any]:
+        """
+        Cleanly return to `list_page` after finishing one card:
+        - `close_new_tab`: close all extra tabs opened during this card (including tabs opened by child steps!)
+        - `browser_back`: close any extra tabs opened during this card, then navigate `list_page` back
+        - `auto`: close any extra tabs opened during this card, AND if `list_page.url` changed (e.g. Douyin
+          `?modal_id=...` video overlay pushed onto history), automatically `go_back()` to restore the list!
+        """
+        if return_mode not in ("close_new_tab", "browser_back", "auto"):
+            return {"closed_tabs": 0, "went_back": False}
+
+        closed_tabs = 0
+        went_back = False
+        extra_pages: list[Any] = []
+        if self._context is not None and known_pages is not None:
+            try:
+                for pg in list(self._context.pages):
+                    if pg is not list_page and pg not in known_pages:
+                        extra_pages.append(pg)
+            except Exception:
+                pass
+        if not extra_pages and self._page and list_page and self._page != list_page:
+            extra_pages.append(self._page)
+
+        for pg in reversed(extra_pages):
+            try:
+                if not pg.is_closed():
+                    pg.close()
+                    closed_tabs += 1
+            except Exception:
+                pass
+
+        if list_page is not None:
+            try:
+                if not list_page.is_closed():
+                    self._page = list_page
+                    self._followed_events = len(self._page_events)
                     list_page.bring_to_front()
-                except Exception:
-                    pass
-        elif return_mode == "browser_back":
-            page = self._ensure_page()
+            except Exception:
+                self._page = list_page
+
+        need_back = return_mode == "browser_back"
+        if return_mode == "auto" and list_page is not None and list_url_before:
+            try:
+                cur_u = list_page.url
+                if isinstance(cur_u, str) and cur_u and cur_u != list_url_before:
+                    need_back = True
+            except Exception:
+                pass
+
+        if need_back:
+            page = list_page if list_page is not None else self._ensure_page()
             try:
                 page.go_back(wait_until="domcontentloaded", timeout=10000)
+                went_back = True
                 self.wait_for_settled(page, timeout_ms=2500)
             except Exception:
                 pass
-            if list_page and not list_page.is_closed():
-                self._page = list_page
+            if list_page is not None:
                 try:
-                    list_page.bring_to_front()
+                    if not list_page.is_closed():
+                        self._page = list_page
+                        self._followed_events = len(self._page_events)
+                        list_page.bring_to_front()
                 except Exception:
                     pass
 
-    def switch_tab(self, match: str = "", index: Optional[int] = None, new_url: str = "") -> dict[str, Any]:
-        self._ensure_page()
+        return {"closed_tabs": closed_tabs, "went_back": went_back}
+
+    def switch_tab(
+        self,
+        match: str = "",
+        index: Optional[int] = None,
+        new_url: str = "",
+        close_current: bool = False,
+    ) -> dict[str, Any]:
+        cur = self._ensure_page()
         # 手动指定标签页后，同步「已跟随」标记，避免自动跟随又把页面抢回去
         self._followed_events = len(self._page_events)
+        if close_current:
+            try:
+                if cur and not cur.is_closed():
+                    cur.close()
+            except Exception:
+                pass
+            remaining = [pg for pg in (self._context.pages if self._context else []) if not pg.is_closed()]
+            if not remaining:
+                self._page = self._context.new_page()
+                self._followed_events = len(self._page_events)
+                if new_url:
+                    return self.goto(new_url)
+                return {"url": self._page.url, "title": self._page.title(), "closed": True}
+            self._page = remaining[-1]
+            if not match and index is None and not new_url:
+                try:
+                    self._page.bring_to_front()
+                except Exception:
+                    pass
+                return {"url": self._page.url, "title": self._page.title(), "closed": True}
         if new_url:
             self._page = self._context.new_page()
             self._followed_events = len(self._page_events)
             return self.goto(new_url)
-        pages = self._context.pages
+        pages = [pg for pg in (self._context.pages if self._context else []) if not pg.is_closed()]
         if index is not None and 0 <= index < len(pages):
             self._page = pages[index]
             self._page.bring_to_front()

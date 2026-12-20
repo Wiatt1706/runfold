@@ -1,9 +1,13 @@
 """Wake, follow-up and consent checks. No real audio, model call, or desktop input."""
 
+from unittest.mock import patch
+
 from playwright.sync_api import expect
 
 
 def exercise_wake(page):
+    from app.api import workflows
+
     # A fresh browser context isolates both the speech stub and saved names/drafts.
     probe = page.context.browser.new_page(locale="zh-CN", reduced_motion="reduce")
     probe.set_default_timeout(4500)
@@ -11,6 +15,7 @@ def exercise_wake(page):
     probe.on("pageerror", lambda error: errors.append(str(error)))
     probe.on("request", lambda req: posts.append(req.url) if req.method == "POST" else None)
     probe.add_init_script("""window.rec = null
+      window.speechSynthesis.speak = item => { window.said = item }
       window.speak = transcript => rec.onresult({results: [[{transcript}]]})
       window.SpeechRecognition = class {
         start() {
@@ -46,7 +51,7 @@ def exercise_wake(page):
         switch.click()
         expect(switch).to_be_checked()
         assert probe.evaluate("window.rec === null")
-        click("收回悬浮球")
+        click("收球待命")
         expect(dock).to_have_attribute("data-wake", "true")
         assert probe.evaluate("rec.continuous")
 
@@ -58,22 +63,43 @@ def exercise_wake(page):
         probe.evaluate("window.dispatchEvent(new Event('pageshow'))")
         expect(dock).to_have_attribute("data-wake", "true")
         probe.evaluate("speak('你好，小爱同学，运行等待测试')")
-        expect(dock).to_have_attribute("data-level", "input")
-        expect(field).to_have_value("运行等待测试")
+        expect(dock).to_have_attribute("data-level", "panel")
+        expect(probe.locator(".rn-preview")).to_contain_text("静态预演")
         assert probe.evaluate("window.rec === null")
+        assert len(posts) == 1 and posts[0].endswith("/architect"), posts
 
-        field.fill("")
-        probe.keyboard.press("Escape")
+        field.fill("保留我的草稿")
+        click("收回悬浮球")
         expect(dock).to_have_attribute("data-wake", "true")
         probe.evaluate("speak('小爱同学！')")
-        expect(dock).to_have_attribute("data-voice", "listening")
+        expect(dock).to_have_attribute("data-live", "listening")
         assert not probe.evaluate("rec.continuous")
-        click("结束收音")
-        expect(field).to_have_value("查看定时任务")
-        assert not posts, posts
-
-        probe.keyboard.press("Escape")
+        probe.evaluate("speak('你好')")
+        expect(dock).to_have_attribute("data-live", "speaking")
+        assert probe.evaluate("window.rec === null")
+        probe.evaluate("said.onend()")
         expect(dock).to_have_attribute("data-wake", "true")
+        expect(field).to_have_value("保留我的草稿")
+        assert len(posts) == 2 and all(p.endswith("/architect") for p in posts)
+
+        probe.evaluate("speak('小爱同学！')")
+        expect(dock).to_have_attribute("data-live", "listening")
+        probe.evaluate("rec.onerror({ error: 'no-speech' })")
+        expect(dock).to_have_attribute("data-wake", "true")
+        assert len(posts) == 2
+        probe.route("**/api/runs/run_once/status", lambda route: route.fulfill(
+            json={"id": "run_once", "status": "completed", "desktop_control": False}))
+        with patch.object(workflows.runner, "start_workflow_async", return_value="run_once") as start:
+            probe.evaluate("speak('小爱同学，打开记事本')")
+            expect(probe.locator(".rn-review")).to_contain_text("打开记事本")
+            start.assert_not_called()
+            click("确认执行一次")
+            expect(probe.locator(".rn-task")).to_contain_text("已完成")
+            start.assert_called_once()
+            workflow, = start.call_args.args
+            assert workflow.steps[0].params["goal"] == "打开记事本"
+            assert [u.split("/")[-1] for u in posts[2:]] == ["architect", "desktop-once"]
+            expect(dock).to_have_attribute("data-wake", "true", timeout=7000)
         probe.evaluate("rec.onerror({ error: 'not-allowed' })")
         expect(dock).to_have_attribute("data-wake", "false")
         click("展开输入框")

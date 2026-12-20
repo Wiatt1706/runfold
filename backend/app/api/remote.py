@@ -13,11 +13,12 @@ import re
 import secrets
 import time
 from typing import Literal
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
+from app.api.local import local_only
 from app.config import DATA_DIR
 from app.core.remote import access, signature
 from app.core.runner import broadcaster, runner
@@ -25,20 +26,6 @@ from app.database import db
 
 router = APIRouter(prefix="/api/remote", tags=["remote"])
 log = logging.getLogger(__name__)
-
-
-def local_only(request: Request):
-    # Require an actual same-origin loopback UI. A relay uses a loopback HTTP
-    # client too, so the transport peer alone is insufficient.
-    local = ("localhost", "127.0.0.1", "::1")
-    origin = request.headers.get("origin", "")
-    if (not request.client or request.client.host not in local or request.url.hostname not in local
-            or any(k in request.headers for k in ("x-forwarded-for", "cf-connecting-ip", "forwarded", "x-runfold-relayed"))
-            or request.headers.get("x-runfold-local") != "studio"
-            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
-            or (origin and (urlsplit(origin).netloc != request.headers.get("host")
-                            or urlsplit(origin).scheme not in ("http", "https")))):
-        raise HTTPException(403, "仅允许在电脑本机工作台管理远程授权")
 
 
 def pin_required(request: Request) -> str:

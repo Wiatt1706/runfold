@@ -193,8 +193,9 @@ export function AssistanceFields({
               {form.number('timeout_sec', '等待超时(秒)', 300)}
               {form.select('on_reject', '拒绝时策略', 'fail', [
                 { value: 'fail', label: '终止报错' },
-                { value: 'skip_remaining', label: '结束本轮' },
-                { value: 'continue', label: '继续执行' },
+                { value: 'skip_item', label: '跳过本条（循环内进入下一项）' },
+                { value: 'skip_remaining', label: '结束整个流程' },
+                { value: 'continue', label: '继续下一步' },
               ])}
             </div>
             {form.text('save_to', '结果存入变量名', 'client_feedback')}

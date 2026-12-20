@@ -7,7 +7,7 @@
     [switch]$NoBrowser,
     [switch]$Tray,
     [switch]$Admin,
-    [switch]$AppWindow = $true,
+    [switch]$AppWindow,
     [switch]$Restart,
     [switch]$Stop,
     [switch]$BackendOnly,
@@ -37,7 +37,7 @@ if ($Admin) {
     $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $isAdm) {
         $options = @($Action, "-Port", $Port, "-FrontendPort", $FrontendPort)
-        foreach ($key in "NoBrowser","Tray","Restart","Stop","BackendOnly","FrontendOnly","NoReload","ReuseBackend") {
+        foreach ($key in "NoBrowser","Tray","AppWindow","Restart","Stop","BackendOnly","FrontendOnly","NoReload","ReuseBackend") {
             if (Get-Variable -Name $key -ValueOnly) { $options += "-$key" }
         }
         Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $options"
@@ -249,6 +249,11 @@ function Get-ServiceTree($Process) {
 function Stop-ServiceProcess($Process) {
     # Snapshot before closing the venv launcher: its console can exit with it.
     $tree = @(Get-ServiceTree $Process)
+    $entry = Join-Path $BackendDir "desktop_entry.py"
+    if ($Process.ProcessName -eq "python" -and (Test-Path -LiteralPath $entry)) {
+        & $VenvPython $entry --stop-owner $tree.Id
+        if ($LASTEXITCODE -eq 0 -and $Process.WaitForExit(7000)) { return }
+    }
     foreach ($item in $tree) {
         if (!$item.HasExited) {
             try { $item.Kill() } catch { if (!$item.HasExited) { throw } }
@@ -356,6 +361,7 @@ function Invoke-Development {
     $url = "http://127.0.0.1:$Port"
     if (!$FrontendOnly) {
         $env:AUTOFORGE_PORT = "$Port"
+        $env:RUNFOLD_SERVICE_TRAY = "$Port"
         $env:AUTOFORGE_VITE_PORT = if (!$BackendOnly) { "$FrontendPort" }
         $marker = Join-Path $PSScriptRoot "_api_watch.py"
         $arguments = "`"$marker`" --port $Port"
@@ -447,7 +453,9 @@ function Invoke-Development {
         throw
     }
     Write-Host "Runfold $url  日志 $RunDir"
-    if (!$NoBrowser -and !$BackendOnly) { Start-Process $url }
+    if (!$NoBrowser -and !$BackendOnly) {
+        Start-Process $url
+    }
 }
 
 if (!$static) {
@@ -526,4 +534,5 @@ if (-not $NoBrowser) {
 if ($reuseStudio) { return }
 
 Set-Location $BackendDir
+$env:RUNFOLD_SERVICE_TRAY = "$Port"
 & $VenvPython -m uvicorn main:app --host 0.0.0.0 --port $Port

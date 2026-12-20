@@ -19,7 +19,7 @@
    - `data/autoforge.db`、`.vault.key`、`packaging/.release.env`、`packaging/bin/` 与 `*.keystore` / `*.pfx` 已由 `.gitignore` 严格排除，切勿强制 `git add -f`。
    - 提交前运行 `git status -s` 确认无临时附件目录（如 `.codex-attachments/`）误入暂存区。
 3. **跨端关键能力就绪**：
-   - Windows 安装版默认打开 Runo。构建机需有 Rust、Windows 链接工具和 WebView2。打包脚本先用 `scripts/build-runo.ps1 -Force` 编译，再将 `runfold-runo.exe` 及所需加载库放入 `_internal/bin/runo`。PyInstaller 完成后用隔离的本机服务检查隐藏窗口启动和首次裁剪。安装后还应验证托盘菜单和「Runfold - 网页工作台」快捷方式。
+   - Windows 安装版默认在浏览器打开工作台。构建机需有 Rust、Windows 链接工具和 WebView2。打包脚本先用 `scripts/build-runo.ps1 -Force` 编译，再将 `runfold-runo.exe` 及所需加载库放入 `_internal/bin/runo`。PyInstaller 完成后用隔离的本机服务检查隐藏窗口启动和首次裁剪。安装后验证默认快捷方式和双击托盘只打开网页，再通过托盘菜单和「Runfold - Runo 悬浮助手」快捷方式分别手动启动助手。
    - **Windows 桌面打包**：`packaging/autoforge.spec` 显式采集全部 `app.*` 子模块（含 `storage`、`engine`、`ai_abstractor`、`ai_optimizer`），并由 `AutoForgeStudio.exe --self-test` 冻结自检验证。
    - **Android 移动工作台**：`mobile-app/scripts/prepare-android.mjs` 已注入 `RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`、`CAMERA` 与明文局域网访问权限，支持手机端 AI 语音指令与扫码配对。
 

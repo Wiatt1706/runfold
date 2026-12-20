@@ -81,7 +81,7 @@ def execute_list_items(
     empty_scrolls = 0
     active_win_rect: Optional[dict[str, int]] = None
 
-    def _run_card_children() -> None:
+    def _run_card_children(*, restore_web_page: bool = True) -> None:
         _sync_loop_frame(ctx)
         if handle:
             handle.current_step_id = step.id
@@ -94,7 +94,7 @@ def execute_list_items(
             _after_desktop_click()
         if not step.children:
             return
-        page = getattr(ctx.web, "_page", None)
+        page = getattr(ctx.web, "_page", None) if restore_web_page else None
         window = getattr(ctx, "_last_window_title", "")
         try:
             with ctx.pool.iteration():
@@ -376,13 +376,29 @@ def execute_list_items(
         epoch = 0
         nodupe_keys: set[str] = set()
 
-        def _return_to_list(mode: str) -> None:
-            if mode not in ("close_new_tab", "browser_back"):
+        def _return_to_list(
+            mode: str,
+            known_pages: Optional[set[Any]] = None,
+            list_url_before: str = "",
+        ) -> None:
+            if mode not in ("close_new_tab", "browser_back", "auto"):
                 return
-            if mode == "browser_back":
+            will_back = mode == "browser_back"
+            if mode == "auto" and list_page is not None and list_url_before:
+                try:
+                    cur_u = list_page.url
+                    will_back = bool(isinstance(cur_u, str) and cur_u and cur_u != list_url_before)
+                except Exception:
+                    will_back = False
+            if will_back:
                 runner._reserve_web_action(ctx, settings)
-            ctx.web.return_to_list_page(list_page, return_mode=mode)
-            if mode == "browser_back":
+            ret = ctx.web.return_to_list_page(
+                list_page,
+                return_mode=mode,
+                known_pages=known_pages,
+                list_url_before=list_url_before,
+            )
+            if (ret or {}).get("went_back") or mode == "browser_back":
                 # 返回列表页后等待列表 DOM 重新出现，避免下一轮直接扫空提前退出
                 deadline = time.perf_counter() + 2.0
                 poll_until(ctx, deadline, lambda: ctx.web.query_list_items(selector), interval=0.14, max_interval=0.32)
@@ -509,6 +525,21 @@ def execute_list_items(
                     "attrs": live.get("attrs", {}),
                 }
             )
+            known_pages_before: Optional[set[Any]] = None
+            if getattr(ctx.web, "_context", None) is not None:
+                try:
+                    known_pages_before = set(ctx.web._context.pages)
+                except Exception:
+                    known_pages_before = None
+            list_url_before = ""
+            if list_page is not None:
+                try:
+                    u0 = list_page.url
+                    list_url_before = u0 if isinstance(u0, str) else ""
+                except Exception:
+                    list_url_before = ""
+            pre_win = getattr(ctx, "_last_window_title", "")
+
             break_requested = False
             try:
                 if click_before:
@@ -526,16 +557,16 @@ def execute_list_items(
                             ctx._card_stack[-1]["x"] = ctx.vars["card_x"]
                             ctx._card_stack[-1]["y"] = ctx.vars["card_y"]
                             ctx._card_stack[-1]["region"] = fresh_r
-                _run_card_children()
-                _return_to_list(return_mode)
+                _run_card_children(restore_web_page=False)
+                _return_to_list(return_mode, known_pages_before, list_url_before)
                 processed += 1
             except _LoopContinueSignal:
                 processed += 1
-                _return_to_list(return_mode)
+                _return_to_list(return_mode, known_pages_before, list_url_before)
             except _LoopBreakSignal:
                 processed += 1
                 break_requested = True
-                _return_to_list(return_mode)
+                _return_to_list(return_mode, known_pages_before, list_url_before)
             except (StopRequestedError, SkipRemainingError, TakeoverRecordError, WebAccessRestricted, ValueError):
                 raise
             except Exception as item_err:
@@ -543,12 +574,25 @@ def execute_list_items(
                 if on_item_error == "continue_item":
                     failed_items += 1
                     log_fn(f"⚠ 第 {ctx.vars['card_index']} 张卡片处理异常，已自动跳过继续下一张：{item_err}", "warn", step.id, step.name)
-                    eff_ret = "close_new_tab" if (ctx.web._page and list_page and ctx.web._page != list_page) else return_mode
-                    _return_to_list(eff_ret)
+                    has_extra_tab = bool(ctx.web._page and list_page and ctx.web._page != list_page)
+                    if not has_extra_tab and known_pages_before is not None and getattr(ctx.web, "_context", None) is not None:
+                        try:
+                            has_extra_tab = any(
+                                pg is not list_page and pg not in known_pages_before for pg in ctx.web._context.pages
+                            )
+                        except Exception:
+                            pass
+                    eff_ret = return_mode
+                    if eff_ret == "none" and has_extra_tab:
+                        eff_ret = "auto" if list_url_before else "close_new_tab"
+                    elif eff_ret == "close_new_tab" and list_url_before:
+                        eff_ret = "auto"
+                    _return_to_list(eff_ret, known_pages_before, list_url_before)
                 else:
                     raise
             finally:
                 _pop_card_ctx()
+                _restore_loop_scope_after_children(ctx, list_page, pre_win)
             if break_requested:
                 break
 

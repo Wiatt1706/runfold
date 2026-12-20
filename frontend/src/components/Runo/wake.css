@@ -31,8 +31,7 @@
 .rn-wake [role=switch]:checked::after { transform: translateX(16px) }
 .rn-wake [role=switch]:disabled { opacity: .56; cursor: default }
 .rn-wake input:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px }
-.rn-wake-name, .rn-wake-owner { display: flex; gap: 8px; align-items: center }
-.rn-wake-name { justify-content: space-between; font-size: 13px }
+.rn-wake-name { display: flex; gap: 8px; align-items: center; justify-content: space-between; font-size: 13px }
 .rn-wake-name input {
   width: min(66%, 190px);
   padding: 6px 10px;

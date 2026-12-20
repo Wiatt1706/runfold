@@ -57,12 +57,13 @@ def exercise_dialog(browser, url, shots):
             dock.screenshot(path=shots / (name + ".png"))
 
     def listen():
-        click("语音对话")
-        click("开始对话")
+        click("语音指令")
         expect(dock).to_have_attribute("data-live", "listening")
 
     try:
         page.goto(url + "/?runo=1")
+        expect(dock).to_have_attribute("data-level", "orb")
+        click("展开输入框")
         field.click()
         field.fill("保留这段文字")
         listen()
@@ -86,6 +87,7 @@ def exercise_dialog(browser, url, shots):
         expect(page.locator(".rn-review")).to_contain_text("桌面截图")
         page.wait_for_timeout(150)
         shot("desktop-review")
+        expect(page.get_by_role("button", name="确认执行一次")).to_be_enabled()
         click("忽略")
         listen()
         click("流程")

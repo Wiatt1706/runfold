@@ -1,9 +1,14 @@
 import { useState } from 'react'
-import { ArrowUpRight, ChevronRight, Bell, CircleDot, Clock3, Layers, Plus, Play } from 'lucide-react'
+import { ArrowUpRight, ChevronRight, Bell, CircleDot, CalendarClock, Workflow as FlowIcon, Plus, Play } from 'lucide-react'
 import { api } from '../../api/client'
 import { t } from '../../locale'
 import type { DashboardStats, RunRecord, Workflow } from '../../types'
 import { HomeAssistant } from './HomeAssistant'
+
+const runLabels: Record<string, string> = {
+  completed: t('已完成','Completed'), failed: t('失败','Failed'), stopped: t('已停止','Stopped'),
+  running: t('运行中','Running'), queued: t('排队中','Queued'), paused: t('已暂停','Paused'),
+}
 
 interface Props {
   onRefresh: () => Promise<void>
@@ -41,25 +46,36 @@ export function DashboardView({ onRefresh, stats, workflows, runs, onOpenWorkflo
     <HomeAssistant workflows={workflows} open={onOpenWorkflow} refresh={onRefresh} run={run}
       configure={() => onNavigate('ai')}>
       <div className="home-actions">
-        <button onClick={start} disabled={recording}><CircleDot color="#ec5268"/>{t('开始录制','Start recording')}<ChevronRight aria-hidden="true"/></button>
-        <button onClick={onNewWorkflow}><Plus/>{t('新建流程','New workflow')}<ChevronRight aria-hidden="true"/></button>
-        <button onClick={() => onNavigate('scheduler')}><Clock3/>{t('定时任务','Schedules')}<ChevronRight aria-hidden="true"/></button>
+        <button onClick={start} disabled={recording}>
+          <CircleDot/><span>{t('开始录制','Start recording')}<small aria-hidden="true">{t('将操作录成流程','Capture your actions')}</small></span><ChevronRight/>
+        </button>
+        <button onClick={onNewWorkflow}>
+          <Plus/><span>{t('新建流程','New workflow')}<small aria-hidden="true">{t('从空白或模板开始','Start fresh or use a template')}</small></span><ChevronRight/>
+        </button>
+        <button onClick={() => onNavigate('scheduler')}>
+          <CalendarClock/><span>{t('定时任务','Schedules')}<small aria-hidden="true">{t('安排流程自动运行','Schedule a workflow')}</small></span><ChevronRight/>
+        </button>
         {!!stats?.pending_approvals && <button onClick={() => onNavigate('approvals')}><Bell/>{t('待审批','Approvals')} · {stats.pending_approvals}<ChevronRight aria-hidden="true"/></button>}
       </div>
       <section className="recent">
-        <div><h2>{t('我的流程','My workflows')}</h2>
+        <div><h2>{t('我的流程','My workflows')}{workflows.length > 0 && <span>{workflows.length}</span>}</h2>
           <button onClick={() => onNavigate('editor')}>{t('打开编辑器','Open editor')}<ArrowUpRight/></button>
         </div>
         {(all ? workflows : workflows.slice(0, 4)).map(w => {
-          const last = runs.find(r => r.workflow_id === w.id)
+          const status = runs.find(r => r.workflow_id === w.id)?.status || w.last_run_status
           return <article key={w.id}>
-            <button onClick={() => onOpenWorkflow(w.id)}><Layers/><strong>{w.name}</strong></button>
-            {last && <small data-result={last.status}>{last.status === 'completed' ? t('已完成','Completed') : last.status}</small>}
+            <button onClick={() => onOpenWorkflow(w.id)} title={t('打开流程「' + w.name + '」', 'Open workflow “' + w.name + '”')}><FlowIcon/><strong>{w.name}</strong></button>
+            <small data-result={status}>{status ? runLabels[status] || status : t('未运行','Not run')}</small>
             <button aria-label={t('运行 ','Run ') + w.name} onClick={() => run(w)}><Play/></button>
           </article>
         })}
         {workflows.length > 4 && <button onClick={() => setAll(!all)}>{all ? t('收起','Show less') : t('全部流程','Show all') + ' (' + workflows.length + ')'}</button>}
-        {!workflows.length && <p>{t('对话生成或录制的流程会保存在这里。','Your saved workflows will appear here.')}</p>}
+        {!workflows.length && <div className="workflow-empty">
+          <FlowIcon aria-hidden="true"/>
+          <p><strong>{t('还没有流程','No workflows yet')}</strong>
+            {t('描述任务、录制操作或新建流程，保存后就能在这里运行。','Describe a task, record your actions or create a workflow. Run it here once saved.')}
+          </p>
+        </div>}
       </section>
     </HomeAssistant>
   </div>

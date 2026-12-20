@@ -12,7 +12,7 @@ globalThis.window = {}
 globalThis.location = new URL('http://localhost/')
 const server = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, hmr: false } })
 const { resolveClientRoute, clientRoute } = await server.ssrLoadModule('/src/runtime.ts')
-const { dockFrame, dragAnchor, interpolate, physicalRect } = await server.ssrLoadModule('/src/components/Runo/geometry.ts')
+const { dockFrame, dragAnchor, interpolate, physicalRect, defaultSize, resizeFrame } = await server.ssrLoadModule('/src/components/Runo/geometry.ts')
 const { renameDraft } = await server.ssrLoadModule('/src/components/Runo/drafts.ts')
 const {
   stripMarkdownForSpeech,
@@ -79,16 +79,16 @@ test('Runo keeps the anchor through interruptions, mirrored expansion and DPI co
 
 test('Runo preserves the dragged bottom edge when content grows and the editor returns to chat', () => {
   for (const right of [true, false]) {
-    const frame = stage => dockFrame(stage, { x: right ? 1450 : 150, y: 800 }, 1600, 960, 402)
-    for (const stage of ['input', 'panel', 'editor', 'inspector']) {
+    const frame = stage => dockFrame(stage, { x: right ? 1450 : 150, y: 800 }, 1600, 960, { ...defaultSize, height: 450 })
+    for (const stage of ['input', 'panel', 'editor']) {
       const start = frame(stage)
       const dx = right ? -100 : 100
       const anchor = dragAnchor(start, dx, 60, 1600, 960, right)
-      const after = dockFrame(stage, anchor, 1600, 960, 402)
+      const after = dockFrame(stage, anchor, 1600, 960, { ...defaultSize, height: 450 })
       assert.equal(after.x, start.x + dx)
       assert.equal(after.y, start.y + 60)
       for (const next of ['panel', 'orb', 'input', 'task']) {
-        const f = dockFrame(next, anchor, 1600, 960, 650)
+        const f = dockFrame(next, anchor, 1600, 960, { ...defaultSize, height: 650 })
         assert.equal(f.y + f.height, after.y + after.height)
         assert.equal(f.x + (right ? f.width : 0), after.x + (right ? after.width : 0))
       }
@@ -96,13 +96,33 @@ test('Runo preserves the dragged bottom edge when content grows and the editor r
   }
 })
 
+test('Runo resizes from all edges without moving the opposite edge or losing size preferences', () => {
+  const size = { width: 540, editorWidth: 1020, height: 615 }
+  for (const stage of ['panel', 'editor']) {
+    const layout = w => dockFrame(stage, { x: 1300, y: 800 }, w, 1024, size)
+    const frame = layout(1600)
+    for (const edge of ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw']) {
+      const f = resizeFrame(frame, edge, 40, 30, 1600, 1024)
+      assert.equal(f.x - frame.x, edge.includes('w') ? 40 : 0)
+      assert.equal(f.y - frame.y, edge.includes('n') ? 30 : 0)
+      assert.equal(f.x + f.width - frame.x - frame.width, edge.includes('e') ? 40 : 0)
+      assert.equal(f.y + f.height - frame.y - frame.height, edge.includes('s') ? 30 : 0)
+    }
+    const min = resizeFrame(frame, 'se', -3000, -3000, 1600, 1024)
+    assert.equal(min.height, 450)
+    assert.equal(min.width, stage === 'editor' ? 822 : 380)
+    assert.equal(layout(390).width, 362)
+    assert.deepEqual(layout(1600), frame)
+  }
+})
+
 test('Runo clamps all stages to the work area and switches editor layout at 850px', () => {
   for (const width of [360, 390, 849, 850, 930, 1280]) {
-    for (const stage of ['orb', 'input', 'panel', 'editor', 'inspector', 'task']) {
+    for (const stage of ['orb', 'input', 'panel', 'editor', 'task']) {
       for (const x of [-600, width / 2, width + 800]) {
         const f = dockFrame(stage, { x, y: x }, width, 590)
         assert.ok(f.x >= 14 && f.y >= 14 && f.x + f.width <= width - 14 && f.y + f.height <= 576)
-        assert.equal(f.extra > 0, ['editor', 'inspector'].includes(stage) && width >= 850)
+        assert.equal(f.extra > 0, stage === 'editor' && width >= 850)
       }
     }
   }

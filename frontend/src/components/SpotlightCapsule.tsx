@@ -284,7 +284,7 @@ export function SpotlightCapsule({
             </a>
           )}
         </div>
-        <span>Alt+Space · Runfold Spotlight</span>
+        <span>Runfold Spotlight</span>
       </div>
     </div>
   )

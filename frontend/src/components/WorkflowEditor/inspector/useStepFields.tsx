@@ -139,7 +139,7 @@ export function useStepFields({ step, workflow, onChange, onNotify }: InspectorP
       // 选择器 + 候选指纹一起落盘：主选择器将来失效时，运行期可自动自愈
       updateParams({
         [targetField]: res.selector,
-        selector_candidates: res.candidates || [],
+        ...(targetField === 'selector' ? { selector_candidates: res.candidates || [] } : {}),
       })
       if (res.verified) {
         onNotify(

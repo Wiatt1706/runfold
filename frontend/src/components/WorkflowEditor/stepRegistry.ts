@@ -395,8 +395,12 @@ export function buildStepVisualSummary(
     case 'web_click':
     case 'web_wait':
     case 'web_select': {
+      if (step.type === 'web_click' && p.action === 'hover') chips.push({ kind: 'flag', label: '仅悬停', tone: 'violet' })
       if (step.type === 'web_click' && p.within_current_card) chips.push({ kind: 'flag', label: '卡片内', tone: 'emerald' })
       chips.push({ kind: 'selector', label: p.selector || '未拾取元素' })
+      if (step.type === 'web_click' && p.until_selector) {
+        chips.push({ kind: 'flag', label: `直至 ${String(p.until_selector).slice(0, 18)}`, tone: 'amber' })
+      }
       if (step.type === 'web_wait' && p.state) chips.push({ kind: 'flag', label: p.state })
       if (step.type === 'web_select' && (p.label || p.value)) chips.push({ kind: 'text', value: p.label || p.value })
       if (step.type === 'web_click' && Number(p.clicks || 1) > 1) chips.push({ kind: 'flag', label: `×${p.clicks}`, tone: 'blue' })
@@ -434,8 +438,13 @@ export function buildStepVisualSummary(
     }
 
     case 'web_switch_tab': {
-      chips.push({ kind: 'target', prefix: p.new_url ? '新建页签' : '切换页签', label: p.new_url || p.match || `#${p.index || 0}` })
-      plainText = p.new_url || p.match || ''
+      if (p.close_current) {
+        chips.push({ kind: 'flag', label: '关闭当前页签', tone: 'rose' })
+      }
+      if (!p.close_current || p.new_url || p.match || p.index != null) {
+        chips.push({ kind: 'target', prefix: p.new_url ? '新建页签' : '切换页签', label: p.new_url || p.match || `#${p.index || 0}` })
+      }
+      plainText = p.close_current ? '关闭当前标签页' : (p.new_url || p.match || '')
       break
     }
 

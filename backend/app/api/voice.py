@@ -15,7 +15,9 @@ from app.core.live_session import (
     match_voice_control_command,
 )
 from app.core.runner import runner
+from app.core.streaming_copilot import copilot_hub
 from app.database import db
+from app.engine.action_contract import safety_gate_broker
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["voice"])
@@ -139,6 +141,13 @@ async def ws_voice(websocket: WebSocket):
     if hasattr(session, "start"):
         await session.start(send_event)
 
+    loop = asyncio.get_running_loop()
+
+    def _on_copilot_event(evt: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(lambda payload=evt: asyncio.create_task(send_event(payload)))
+
+    unsubscribe_copilot = copilot_hub.subscribe(_on_copilot_event)
+
     try:
         while True:
             msg = await websocket.receive()
@@ -171,8 +180,21 @@ async def ws_voice(websocket: WebSocket):
             elif msg_type == "interrupt":
                 if active_task is not None and not active_task.done():
                     active_task.cancel()
+                copilot_hub.abort_all(reason="voice_interrupt")
                 ctrl = await session.interrupt()
                 await send_event(ctrl)
+            elif msg_type == "partial_text":
+                partial = str(data.get("text") or "").strip()
+                if partial and hasattr(session, "feed_partial_transcript"):
+                    for evt in session.feed_partial_transcript(partial):
+                        await send_event(evt)
+            elif msg_type == "safety_resolve":
+                resolved = safety_gate_broker.resolve(
+                    approved=bool(data.get("approved", False)),
+                    ticket_id=str(data.get("ticket_id") or ""),
+                    source="voice_ws",
+                )
+                await send_event({"type": "safety_resolved_ack", "ok": resolved is not None, "ticket": resolved})
             elif msg_type == "flush":
                 vad_events = session.flush_audio()
                 if vad_events:
@@ -225,7 +247,8 @@ async def ws_voice(websocket: WebSocket):
                 if cmd == "stop":
                     if active_task is not None and not active_task.done():
                         active_task.cancel()
-                    stopped = runner.stop_all()
+                    stopped_bg = copilot_hub.abort_all(reason="voice_stop")
+                    stopped = runner.stop_all() + stopped_bg
                     await send_event({
                         "type": "control",
                         "action": "stop",
@@ -238,6 +261,7 @@ async def ws_voice(websocket: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        unsubscribe_copilot()
         if hasattr(session, "close"):
             try:
                 await session.close()

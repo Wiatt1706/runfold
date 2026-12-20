@@ -106,6 +106,35 @@ _LIST_COMMON_JS = r"""
       return Array.from(document.querySelectorAll(sel));
     } catch (e) { return []; }
   }
+  /**
+   * 多列瀑布流（如抖音「多列」搜索结果、小红书瀑布流）在 DOM 中按列容器竖向分组：
+   * 第 1 列的第 4 张离线卡片在 DOM 顺序中排在第 2 列第 1 张首屏卡片之前。
+   * 仅当检测到后续节点明显跳回上方（y 回跳超过半张卡片高度）时，按视觉阅读顺序（从上到下、同行从左到右）重排；
+   * 普通单列列表、表格、CSS Grid 行优先网格则 100% 保持原 DOM 顺序。
+   */
+  function sortVisualWaterfall(entries) {
+    if (!entries || entries.length < 3) return entries || [];
+    let isWaterfall = false;
+    for (let i = 1; i < entries.length; i++) {
+      const prev = entries[i - 1].r, cur = entries[i].r;
+      if (prev.width <= 1 || prev.height <= 1 || cur.width <= 1 || cur.height <= 1) continue;
+      const jumpThreshold = Math.max(28, Math.min(prev.height, cur.height) * 0.45);
+      if (cur.top < prev.top - jumpThreshold && Math.abs(cur.left - prev.left) > 24) {
+        isWaterfall = true;
+        break;
+      }
+    }
+    if (!isWaterfall) return entries;
+    return entries.slice().sort((a, b) => {
+      const ra = a.r, rb = b.r;
+      const band = Math.max(28, Math.min(ra.height || 80, rb.height || 80) * 0.35);
+      if (Math.abs(ra.top - rb.top) <= band) {
+        if (Math.abs(ra.left - rb.left) > 4) return ra.left - rb.left;
+      }
+      if (ra.top !== rb.top) return ra.top - rb.top;
+      return a.domIdx - b.domIdx;
+    });
+  }
 """
 
 # 运行时列表扫描：与拾取器共用同一套文本提取与遮挡去重，保证「高亮看到的 == 循环到的 == 点击到的」
@@ -114,17 +143,23 @@ _LIST_SCAN_JS = r"""([sel, uidPrefix]) => {
   // 清掉上一次扫描残留的 uid，避免不同循环步骤/不同选择器在同一 DOM 上「共用」同一批锚点
   document.querySelectorAll('[data-af-uid]').forEach(n => { try { n.removeAttribute('data-af-uid'); } catch (e) {} });
   const all = resolveNodes(sel);
-  const kept = pruneCoveredDuplicates(all);
+  const keptSet = new Set(pruneCoveredDuplicates(all));
+  const rawEntries = [];
+  for (let i = 0; i < all.length; i++) {
+    const node = all[i];
+    if (!node || node.nodeType !== 1 || !keptSet.has(node)) continue;
+    rawEntries.push({ node: node, domIdx: i, r: node.getBoundingClientRect() });
+  }
+  const ordered = sortVisualWaterfall(rawEntries);
   const occ = new Map();
   const items = [];
   let idx = 0;
-  for (let i = 0; i < all.length; i++) {
-    const node = all[i];
-    if (!node || node.nodeType !== 1) continue;
-    if (kept.indexOf(node) < 0) continue;
+  for (let k = 0; k < ordered.length; k++) {
+    const node = ordered[k].node;
+    const i = ordered[k].domIdx;
+    const r = ordered[k].r;
     const uid = uidPrefix + '_' + idx;
     try { node.setAttribute('data-af-uid', uid); } catch (e) {}
-    const r = node.getBoundingClientRect();
     const txt = textOf(node);
     const a = node.tagName === 'A' ? node : node.querySelector('a[href]');
     const href = a ? (a.getAttribute('href') || '') : '';
@@ -240,7 +275,23 @@ LIST_PICKER_JS = r"""
     const p = el.parentElement;
     if (!p) return [];
     const sig = clsSig(el);
-    return Array.from(p.children).filter(c => c.tagName === el.tagName && (sig === '' || clsSig(c) === sig));
+    const direct = Array.from(p.children).filter(c => c.tagName === el.tagName && (sig === '' || clsSig(c) === sig));
+    // 多列瀑布流兼容：若父容器本身是并排瀑布流列（兄弟列同标签同签名），把相邻列中的同签名子卡片一并计入预期集合
+    const gp = p.parentElement;
+    if (gp) {
+      const pSig = clsSig(p);
+      const cols = Array.from(gp.children).filter(col => col.tagName === p.tagName && (pSig === '' || clsSig(col) === pSig));
+      if (cols.length >= 2 && cols.length <= 12) {
+        const across = [];
+        cols.forEach(col => {
+          Array.from(col.children).forEach(c => {
+            if (c.tagName === el.tagName && (sig === '' || clsSig(c) === sig)) across.push(c);
+          });
+        });
+        if (across.length > direct.length) return across;
+      }
+    }
+    return direct;
   }
   function sigOf(el) { return el.tagName + '|' + clsSig(el); }
   function anchorsOf(el) {
@@ -326,6 +377,7 @@ LIST_PICKER_JS = r"""
       const best = use[0];
       let nodes = pruneCoveredDuplicates(best.nodes);
       if (nodes.indexOf(el) < 0) nodes = best.nodes;
+      nodes = sortVisualWaterfall(nodes.map((n, di) => ({ node: n, domIdx: di, r: n.getBoundingClientRect() }))).map(x => x.node);
       const r = el.getBoundingClientRect();
       out.push({ level: level, el: el, selector: best.selector, nodes: nodes, siblingCount: sibs.length, area: r.width * r.height });
     });

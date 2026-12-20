@@ -115,7 +115,7 @@ class VaultRepositoryMixin:
             if not row:
                 return GlobalConfig()
             raw = json.loads(row["value_text"])
-            for name in ("ai_api_key", *NETWORK_SECRETS):
+            for name in ("ai_api_key", "audio_asr_api_key", "audio_tts_api_key", *NETWORK_SECRETS):
                 if raw.get(name + "_enc"):
                     raw[name] = self._cipher.decrypt(raw.pop(name + "_enc"))  # type: ignore[attr-defined]
             return GlobalConfig(**raw)
@@ -123,9 +123,10 @@ class VaultRepositoryMixin:
     def save_global_config(self, cfg: GlobalConfig) -> GlobalConfig:
         data = cfg.model_dump()
         self._encrypt_network_secrets(data)  # type: ignore[attr-defined]
-        api_key = data.pop("ai_api_key", "")
-        if api_key:
-            data["ai_api_key_enc"] = self._cipher.encrypt(api_key)  # type: ignore[attr-defined]
+        for key_name in ("ai_api_key", "audio_asr_api_key", "audio_tts_api_key"):
+            secret_val = data.pop(key_name, "")
+            if secret_val:
+                data[key_name + "_enc"] = self._cipher.encrypt(secret_val)  # type: ignore[attr-defined]
         with self._tx() as conn:  # type: ignore[attr-defined]
             conn.execute(
                 """

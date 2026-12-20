@@ -113,6 +113,34 @@ class RunoDraftTests(TestCase):
         self.assertEqual(self.db.get_workflow(saved["workflow"]["id"]).steps[0].type, "ai_agent")
         self.start.assert_not_called()
 
+    def test_desktop_once_requires_local_confirmation_and_rebuilds_the_step(self):
+        endpoint = "/api/workflows/desktop-once"
+        goal = "打开记事本"
+        result = self.ask(goal).json()
+        self.assertEqual(result["workflow"]["steps"][0]["params"]["goal"], goal)
+        self.start.assert_not_called()
+        app = FastAPI()
+        app.include_router(workflows.router)
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 8000)) as client:
+            self.assertEqual(client.post(endpoint, json={"goal": goal}).status_code, 403)
+            client.headers["X-Runfold-Local"] = "studio"
+            for headers in ({"Origin": "http://elsewhere.test"}, {"X-Runfold-Relayed": "1"}):
+                self.assertEqual(client.post(endpoint, headers=headers, json={"goal": goal}).status_code, 403)
+            for body in ({"goal": goal, "steps": []}, {"goal": "{{secret}}"}, {"goal": "每天打开记事本"}):
+                self.assertEqual(client.post(endpoint, json=body).status_code, 422)
+            self.start.assert_not_called()
+            self.start.return_value = "run_once"
+            result = client.post(endpoint, json={"goal": goal, "companion_hud": True})
+            self.assertEqual(result.json(), {"run_id": "run_once"})
+        self.start.assert_called_once()
+        workflow, = self.start.call_args.args
+        self.assertFalse(workflow.settings.show_hud)
+        self.assertEqual(workflow.settings.on_conflict, "skip")
+        self.assertEqual(workflow.settings.concurrency_mode, "exclusive_desktop")
+        self.assertEqual(workflow.steps[0].params["goal"], goal)
+        self.assertFalse(workflow.steps[0].params["allow_pool_access"])
+        self.assertEqual(self.snapshot(), self.before)
+
     def test_existing_clients_and_control_commands(self):
         for writable in (True, False):
             kit = ArchitectToolkit(allow_mutations=writable)

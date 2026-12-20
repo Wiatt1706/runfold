@@ -534,6 +534,11 @@ class StepExecutor(ABC):
 
             if not apr_res.get("approved", True):
                 on_reject = str(p.get("on_reject", "fail"))
+                if on_reject == "skip_item":
+                    if getattr(ctx, "_loop_frames", None):
+                        log_fn(f"⏭ 审批「{p.get('title')}」未通过，已跳过当前循环项继续下一条", "warn", step.id, step.name)
+                        raise _LoopContinueSignal()
+                    raise SkipRemainingError(f"审批「{p.get('title')}」被拒绝，结束流程")
                 if on_reject == "skip_remaining":
                     raise SkipRemainingError(f"审批「{p.get('title')}」被拒绝，结束流程")
                 elif on_reject == "fail":
@@ -748,8 +753,9 @@ class StepExecutor(ABC):
             mm = str(p.get("match_mode") or "exists")
             tgt = str(render_template(p.get("target", ""), ctx.vars, ctx.secrets))
             wcard = bool(p.get("within_current_card", False))
-            ok = ctx.check_web(selector=sel, match_mode=mm, target=tgt, within_current_card=wcard)
-            desc = f"网页元素 {sel[:24]} ({mm})"
+            wms = _safe_int(p.get("wait_ms"), 0)
+            ok = ctx.check_web(selector=sel, match_mode=mm, target=tgt, within_current_card=wcard, wait_ms=wms)
+            desc = f"网页元素 {sel[:24]} ({mm}{f', 等{wms}ms' if wms > 0 else ''})"
         else:
             expr = str(p.get("expression") or "True").strip() or "True"
             ok = bool(self._eval_expr(expr, ctx))
@@ -827,12 +833,15 @@ class StepExecutor(ABC):
                 reliable = p.get("reliable_consume", False)
                 if reliable and not any(child.enabled for child in step.children):
                     raise ValueError("可靠消费需要至少一个已启用的循环子步骤")
+                single_pass = p.get("single_pass", True) is not False
+                seen_cycle_ids: Optional[set[str]] = set() if single_pass else None
                 before = ctx.pool.review_count
                 for idx in range(max_cap):
                     if handle:
                         handle.check_stop()
                     with ctx.pool.acquire(pool_name, reliable=reliable, view_id=view_id, step_id=step.id,
-                                          check_stop=handle.check_stop if handle else None) as item:
+                                          check_stop=handle.check_stop if handle else None,
+                                          exclude_ids=seen_cycle_ids) as item:
                         if item is None:
                             log_fn(f"📦 数据池「{pool_name}」无更多可用行（共 {iterations} 条）", "info", step.id, step.name)
                             break

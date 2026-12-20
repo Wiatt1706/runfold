@@ -42,16 +42,59 @@ PICKER_JS = r"""
     try { return document.querySelectorAll(sel).length; } catch (e) { return -1; }
   }
 
+  function cleanActionLabel(node) {
+    if (!node || node.nodeType !== 1) return '';
+    const raw = String(node.innerText || node.textContent || '');
+    if (raw.indexOf('\n') >= 0) return '';
+    const t = raw.replace(/\s+/g, ' ').trim();
+    if (!t || t.length > 16) return '';
+    // 排除纯数字、时间戳、动态计数（如 "383粉丝"、"消息 (5)"、"00:59"、"11月25日"）
+    if (/^\d+$/.test(t) || /^\d+[.:\/-]\d+/.test(t)) return '';
+    if (/\(\d+\)|\d+\s*(万|粉丝|获赞|关注|作品|评论|点赞|收藏|分钟|小时|天前|月|日)/.test(t)) return '';
+    return t;
+  }
+
   function buildCandidates(el) {
     const out = [];
     if (!el || el.nodeType !== 1) return out;
     const tag = el.tagName.toLowerCase();
     if (el.id && isStableId(el.id)) out.push('#' + CSS.escape(el.id));
-    const attrs = ['data-testid', 'data-test', 'data-qa', 'name', 'aria-label', 'placeholder', 'title', 'alt'];
+    const attrs = ['data-e2e', 'data-testid', 'data-test', 'data-qa', 'data-cy', 'name', 'aria-label', 'placeholder', 'contenteditable', 'role', 'title', 'alt'];
     for (let i = 0; i < attrs.length; i++) {
       const v = el.getAttribute(attrs[i]);
       if (!v || v.length > 80) continue;
+      if (attrs[i] === 'role' && (v === 'presentation' || v === 'none' || v === 'generic')) continue;
       out.push(tag + '[' + attrs[i] + '="' + quoteAttr(v) + '"]');
+    }
+    // 语义文本与可交互祖先候选（对抗抖音/现代 SPA 混淆 CSS 类名与动态额外标签导致的 nth-of-type 漂移）
+    const lbl = cleanActionLabel(el);
+    if (lbl) {
+      let anc = el;
+      for (let d = 0; d < 3 && anc && anc.nodeType === 1; d++) {
+        const atag = anc.tagName.toLowerCase();
+        const arole = anc.getAttribute('role') || '';
+        if ((atag === 'button' || atag === 'a' || arole === 'button' || arole === 'tab' || arole === 'menuitem') && cleanActionLabel(anc) === lbl) {
+          if (atag === 'button' || atag === 'a') out.push(atag + ':has-text("' + quoteAttr(lbl) + '")');
+          else out.push('[role="' + quoteAttr(arole) + '"]:has-text("' + quoteAttr(lbl) + '")');
+          break;
+        }
+        anc = anc.parentElement;
+      }
+      out.push(tag + ':text-is("' + quoteAttr(lbl) + '")');
+    }
+    // 若最近 3 层祖先带有稳定 data-e2e / data-testid，优先生成锚定该语义容器的短选择器
+    let e2eAnc = el.parentElement;
+    for (let d = 0; d < 4 && e2eAnc && e2eAnc.nodeType === 1; d++) {
+      const e2e = e2eAnc.getAttribute('data-e2e') || e2eAnc.getAttribute('data-testid');
+      const attrKey = e2eAnc.hasAttribute('data-e2e') ? 'data-e2e' : 'data-testid';
+      if (e2e && e2e.length <= 64) {
+        const base = '[' + attrKey + '="' + quoteAttr(e2e) + '"]';
+        if (el.getAttribute('contenteditable') === 'true') out.push(base + ' [contenteditable="true"]');
+        if (lbl) out.push(base + ' ' + tag + ':text-is("' + quoteAttr(lbl) + '")');
+        if (tag === 'input' || tag === 'textarea' || tag === 'button') out.push(base + ' ' + tag);
+        break;
+      }
+      e2eAnc = e2eAnc.parentElement;
     }
     const parts = [];
     let cur = el;
@@ -60,6 +103,12 @@ PICKER_JS = r"""
       guard += 1;
       if (cur.id && isStableId(cur.id)) {
         parts.unshift('#' + CSS.escape(cur.id));
+        out.push(parts.join(' > '));
+        break;
+      }
+      const ce2e = cur.getAttribute && cur.getAttribute('data-e2e');
+      if (ce2e && ce2e.length <= 64 && cur !== el) {
+        parts.unshift('[data-e2e="' + quoteAttr(ce2e) + '"]');
         out.push(parts.join(' > '));
         break;
       }
