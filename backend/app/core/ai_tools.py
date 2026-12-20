@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -11,6 +12,12 @@ from app.core.code_sync import python_to_steps, steps_to_python
 from app.core.rehearsal import preview_workflow
 from app.core.runner import runner
 from app.core.scheduler import schedule_manager, validate_schedule
+from app.core.trace_distiller import (
+    distill_action_trace_to_python,
+    get_recent_execution_traces,
+    inspect_live_browser_page,
+    record_execution_trace,
+)
 from app.core.workspace_drafts import TableDraft, WorkflowDraft, check_table_reference, validate_step_count
 from app.database import db
 from app.models import (
@@ -350,6 +357,55 @@ ARCHITECT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "inspect_live_page",
+            "description": (
+                "只读探测本机浏览器当前打开网页的真实结构（URL、标题、顶层可见按钮/输入框/链接的真实选择器、列表卡片候选与空数据提示）。"
+                "当用户一边开着浏览器一边通过悬浮输入框提需求时，先调用此工具获取真实 DOM 选择器，切忌凭空猜测。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cdp_url": {"type": "string", "description": "可选：本机浏览器调试地址，默认 http://127.0.0.1:9222"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_recent_execution_trace",
+            "description": (
+                "读取最近通过语音/悬浮输入框直接操控电脑（execute_now）留下的真实操作轨迹及自动蒸馏后的零 AI 确定性 Python 脚本。"
+                "当用户先让你直接干活，随后说“把刚才的操作整理成流程 / 沉淀成自动化 / 加上数据池和定时任务”时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "返回最近几条执行记录，默认 3"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "diagnose_failed_run",
+            "description": (
+                "一键深度诊断最近一次或指定的失败运行记录：自动汇总报错信息、失败步骤、日志尾部、步骤耗时、当前流程源码，"
+                "并给出结构化根因分类与确定性修复建议，便于直接调用 compile_workflow_script 热修复。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "可选：运行记录 ID；留空时自动取最近一次失败记录"},
+                    "workflow_id": {"type": "string", "description": "可选：按工作流 ID 筛选最近一次失败记录"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_memory",
             "description": "保存用户长期习惯、业务规则或常用默认配置到记忆库（严禁保存密码、密钥或完整表行数据）。",
             "parameters": {
@@ -369,6 +425,7 @@ ARCHITECT_TOOLS: list[dict[str, Any]] = [
 _READ_ONLY_NAMES = {
     "list_tables", "get_table_rows", "list_workflows", "get_workflow_detail", "list_schedules",
     "compile_workflow_script", "run_workflow_dry_run", "get_run_report", "analyze_workflow_metrics",
+    "inspect_live_page", "get_recent_execution_trace", "diagnose_failed_run",
 }
 _DRAFT_TABLE_TOOL = {
     "type": "function",
@@ -384,6 +441,83 @@ TABLE_TOOLS = [t for t in ARCHITECT_TOOLS if t["function"]["name"] in _TABLE_NAM
 ABSTRACT_TOOLS = [t for t in ARCHITECT_TOOLS if t["function"]["name"] in _ABSTRACT_NAMES]
 
 
+_NO_AI_RE = re.compile(
+    r"(?:不使用|不用|不要用|禁止使用|零|无|去掉|不依赖)\s*(?:ai|大模型|llm|智能体)(?:\s*步骤|\s*节点)?|纯确定性",
+    re.IGNORECASE,
+)
+
+
+def audit_compiled_workflow_steps(
+    steps: list[WorkflowStep],
+    user_prompt: str = "",
+) -> tuple[list[str], list[str]]:
+    """
+    General-purpose architectural self-audit for AI-compiled workflows.
+    Returns (blocking_errors, architecture_warnings) so the platform AI catches and fixes
+    flaky selectors, missing modal/tab cleanup, wrong approval rejection modes, and zero-AI violations
+    before handing the workflow to the user.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    forbid_ai = bool(user_prompt and _NO_AI_RE.search(user_prompt))
+
+    def _walk(step_list: list[WorkflowStep], in_loop: bool = False) -> None:
+        for st in step_list:
+            p = st.params or {}
+            if forbid_ai and st.type in ("ai_agent", "ai_ask"):
+                errors.append(
+                    f"用户明确要求不使用 AI 步骤，但流程包含 [{st.type}]「{st.name}」。"
+                    f"请改用确定性 ctx.web.*（配合 until_selector / precondition / selector_candidates）与 ctx.approval.request 实现。"
+                )
+
+            if st.type == "loop_list" and str(p.get("source_mode") or "web_cards") == "web_cards":
+                has_child_web = any(
+                    c.type.startswith("web_") or c.type == "human_approval" for c in (st.children or [])
+                )
+                if p.get("click_before_children", True) is not False and has_child_web:
+                    if str(p.get("return_mode") or "none") == "none":
+                        warnings.append(
+                            f"列表循环「{st.name}」点击卡片后执行子步骤但未配置 return_mode='auto'，"
+                            f"子步骤打开的新标签页或页内弹窗不会自动清理，建议加上 return_mode='auto'。"
+                        )
+
+            if st.type == "condition_if" and str(p.get("cond_type") or "") == "web_element":
+                sel = str(p.get("selector") or "")
+                if str(p.get("match_mode") or "exists") == "exists" and any(
+                    k in sel.lower() for k in ("login", "登录", "modal", "dialog", "popup")
+                ):
+                    warnings.append(
+                        f"条件分支「{st.name}」检测登录/弹窗元素时使用了默认的 match_mode='exists'，"
+                        f"可能误命中隐藏 DOM 模板，建议改为 match_mode='visible', wait_ms=2500。"
+                    )
+
+            if st.type in ("web_click", "web_input"):
+                sel = str(p.get("selector") or "")
+                cands = p.get("selector_candidates") or []
+                if not sel.startswith(("//", "(//")) and sel.count(",") >= 2 and not cands:
+                    warnings.append(
+                        f"步骤「{st.name}」把多个候选选择器用逗号拼在主 selector 里，浏览器会按 DOM 顺序而非优先级命中（易误点顶部/背景链接）；"
+                        f"建议拆分为主 selector + selector_candidates=[...]。"
+                    )
+
+            if st.type == "human_approval" and in_loop:
+                on_rej = str(p.get("on_reject") or "fail")
+                if on_rej not in ("skip_item", "continue"):
+                    warnings.append(
+                        f"循环内审批步骤「{st.name}」未设置 on_reject='skip_item'，"
+                        f"用户拒绝单条时会中断整轮循环；建议添加 on_reject='skip_item'。"
+                    )
+
+            child_in_loop = in_loop or st.type in ("loop", "loop_list")
+            if st.children:
+                _walk(st.children, in_loop=child_in_loop)
+            if st.else_children:
+                _walk(st.else_children, in_loop=in_loop)
+
+    _walk(steps, in_loop=False)
+    return errors, warnings
+
+
 class ArchitectToolkit:
     """Stateful per-request tool executor that records created/planned platform artifacts."""
 
@@ -391,9 +525,11 @@ class ArchitectToolkit:
         self, *, allow_mutations: bool = True, has_bound_workflow: bool = False,
         tools: list[dict[str, Any]] | None = None, allow_replace: bool = True,
         stream: Any = None, agent_bridge: Any = None, draft_mode: bool = False,
+        user_prompt: str = "",
     ) -> None:
         self.allow_replace = allow_replace
         self.draft_mode = draft_mode
+        self.user_prompt = user_prompt
         self.allow_mutations = allow_mutations and not draft_mode
         self.has_bound_workflow = has_bound_workflow and not draft_mode
         self.table_draft: TableDraft | None = None
@@ -698,6 +834,10 @@ class ArchitectToolkit:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
+        audit_errors, audit_warnings = audit_compiled_workflow_steps(steps, self.user_prompt)
+        if audit_errors:
+            return {"ok": False, "error": "；".join(audit_errors)}
+
         raw_mode = str(args.get("apply_mode") or "auto").strip()
         if raw_mode not in ("auto", "replace_current", "append_current", "create_new"):
             raw_mode = "auto"
@@ -717,7 +857,7 @@ class ArchitectToolkit:
             "script_code": code,
             "apply_mode": apply_mode,
         }
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "name": name,
             "apply_mode": apply_mode,
@@ -725,6 +865,9 @@ class ArchitectToolkit:
             "total_steps": total_steps,
             "step_types": [s.type for s in steps],
         }
+        if audit_warnings:
+            result["architecture_warnings"] = audit_warnings
+        return result
 
     def _tool_plan_schedule(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args.get("name") or "定时自动执行").strip()[:60]
@@ -870,18 +1013,25 @@ class ArchitectToolkit:
         if not res.get("success"):
             return None
         steps_used = int(res.get("steps_used") or 0)
-        if steps_used < 3:
+        if steps_used < 2:
             return None
-        lines: list[str] = []
-        eff_scope = "web" if url or scope == "web" else ("desktop" if scope == "desktop" else "auto")
-        if url:
-            lines.append("ctx.web.connect(mode='cdp', cdp_url='http://127.0.0.1:9222', channel='chrome', headless=False)")
-            lines.append(f"ctx.web.goto({url!r}, wait_until='domcontentloaded')")
-            lines.append(f"ctx.vars['res'] = ctx.ai.agent({goal!r}, scope='web', max_steps=12, allow_human_fallback=True)")
+        raw_trace = [a for a in (res.get("action_trace") or []) if isinstance(a, dict)]
+        distilled_code, det_count = distill_action_trace_to_python(raw_trace, url=url, scope=scope)
+        if distilled_code and det_count >= 1:
+            code = distilled_code
+            desc_prefix = f"由即时操控自动蒸馏为确定性步骤（{det_count} 步零 AI）"
         else:
-            wt_arg = f", window_title={window_title!r}" if window_title else ""
-            lines.append(f"ctx.vars['res'] = ctx.ai.agent({goal!r}, scope={eff_scope!r}{wt_arg}, max_steps=12, allow_human_fallback=True)")
-        code = "\n".join(lines)
+            lines: list[str] = []
+            eff_scope = "web" if url or scope == "web" else ("desktop" if scope == "desktop" else "auto")
+            if url:
+                lines.append("ctx.web.connect(mode='cdp', cdp_url='http://127.0.0.1:9222', channel='chrome', headless=False)")
+                lines.append(f"ctx.web.goto({url!r}, wait_until='domcontentloaded')")
+                lines.append(f"ctx.vars['res'] = ctx.ai.agent({goal!r}, scope='web', max_steps=12, allow_human_fallback=True)")
+            else:
+                wt_arg = f", window_title={window_title!r}" if window_title else ""
+                lines.append(f"ctx.vars['res'] = ctx.ai.agent({goal!r}, scope={eff_scope!r}{wt_arg}, max_steps=12, allow_human_fallback=True)")
+            code = "\n".join(lines)
+            desc_prefix = f"由即时操作沉淀（实跑 {steps_used} 步）"
         try:
             steps, _ = self._validate_and_compile_python(code)
         except ValueError:
@@ -889,7 +1039,7 @@ class ArchitectToolkit:
         name = (suggest_name or goal).strip()[:32] or "对话沉淀流程"
         return {
             "name": name,
-            "description": f"由即时操作沉淀（实跑 {steps_used} 步）：{goal[:120]}",
+            "description": f"{desc_prefix}：{goal[:120]}",
             "apply_mode": "create_new",
             "steps": [s.model_dump() for s in steps],
             "script_code": code,
@@ -956,6 +1106,9 @@ class ArchitectToolkit:
             "action_trace": res.get("action_trace") or [],
             "data": res.get("data") or {},
         }
+        trace_entry = record_execution_trace(
+            goal=goal, scope=scope, url=url, window_title=window_title, res=res,
+        )
         if self.persist_suggestion is None:
             self.persist_suggestion = self._synthesize_persist_suggestion(
                 goal=goal, scope=scope, url=url, window_title=window_title, suggest_name=suggest_name, res=res,
@@ -963,7 +1116,90 @@ class ArchitectToolkit:
         return {
             "ok": bool(res.get("success")),
             **self.execution_result,
+            "trace_id": trace_entry["id"],
+            "deterministic_distilled_steps": trace_entry["deterministic_steps"],
             "has_persist_suggestion": self.persist_suggestion is not None,
+        }
+
+    def _tool_inspect_live_page(self, args: dict[str, Any]) -> dict[str, Any]:
+        cdp_url = str(args.get("cdp_url") or "http://127.0.0.1:9222").strip() or "http://127.0.0.1:9222"
+        return inspect_live_browser_page(cdp_url=cdp_url)
+
+    def _tool_get_recent_execution_trace(self, args: dict[str, Any]) -> dict[str, Any]:
+        limit = max(1, min(10, int(args.get("limit") or 3)))
+        traces = get_recent_execution_traces(limit=limit)
+        return {
+            "ok": True,
+            "count": len(traces),
+            "traces": [
+                {
+                    "id": t["id"],
+                    "goal": t["goal"],
+                    "scope": t["scope"],
+                    "url": t["url"],
+                    "success": t["success"],
+                    "steps_used": t["steps_used"],
+                    "deterministic_steps": t["deterministic_steps"],
+                    "distilled_python": t["distilled_python"],
+                    "action_trace": t["action_trace"][:20],
+                }
+                for t in traces
+            ],
+        }
+
+    def _tool_diagnose_failed_run(self, args: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(args.get("run_id") or "").strip()
+        wf_filter = str(args.get("workflow_id") or "").strip()
+        run = db.get_run(run_id) if run_id else None
+        if run is None:
+            recent = db.list_runs(workflow_id=wf_filter or None, limit=25)
+            failed = next((r for r in recent if r.get("status") in ("failed", "error")), None)
+            if not failed:
+                return {"ok": False, "error": "未找到失败的运行记录"}
+            run = db.get_run(failed["id"]) or failed
+
+        rid = str(run.get("id") or "")
+        wf_id = str(run.get("workflow_id") or "")
+        err_msg = str(run.get("error_message") or "")
+        logs = run.get("logs") or []
+        recent_logs = [
+            {"level": l.get("level"), "step": l.get("step_name") or "", "msg": str(l.get("message") or "")[:240]}
+            for l in logs[-25:]
+        ]
+        hay = (err_msg + "\n" + "\n".join(l["msg"] for l in recent_logs)).lower()
+        hints: list[str] = []
+        if any(k in hay for k in ("遮挡", "intercept", "obscured")):
+            hints.append("目标被浮层/弹窗遮挡：请拆分为主 selector + selector_candidates 并排除背景/自身链接（如 :not([href*='/user/self'])），或先点击前置抽屉触发按钮。")
+        if any(k in hay for k in ("前置条件未满足", "web_url")):
+            hints.append("前置页面/URL 门控未满足：请检查上一步点击是否真正打开了目标页签（例如先展开侧边抽屉再点抽屉内链接）。")
+        if any(k in hay for k in ("超时", "未找到匹配元素", "未找到输入框")):
+            hints.append("元素定位超时：建议先调用 inspect_live_page 读取当前真实 DOM 选择器，或为触发步骤补充 until_selector 收敛目标出现。")
+        if any(k in hay for k in ("token 预算", "budget")):
+            hints.append("已触发 AI Token 预算熔断：建议把重复步骤蒸馏固化为零 AI 确定性步骤，或在流程设置中调整 ai_token_budget。")
+        if any(k in hay for k in ("登录", "验证", "403", "429")):
+            hints.append("命中登录态或访问限制：请增加 ctx.check_web(..., match_mode='visible', wait_ms=2500) + remote_takeover 人工接管，并调大网页动作间隔。")
+        if not hints:
+            hints.append("请结合失败步骤日志与当前流程脚本核对选择器、前置条件与循环返回模式（return_mode='auto'）。")
+
+        wf = db.get_workflow(wf_id) if wf_id else None
+        wf_code = ""
+        if wf and wf.steps:
+            try:
+                wf_code = steps_to_python(wf.steps)[:4500]
+            except Exception:
+                wf_code = ""
+        return {
+            "ok": True,
+            "run_id": rid,
+            "workflow_id": wf_id,
+            "workflow_name": run.get("workflow_name") or (wf.name if wf else ""),
+            "status": run.get("status"),
+            "current_step": run.get("current_step") or "",
+            "error_message": err_msg,
+            "diagnosis_hints": hints,
+            "recent_logs": recent_logs,
+            "step_metrics": db.get_run_step_metrics(rid) if rid else [],
+            "workflow_python_code": wf_code,
         }
 
     def _tool_save_memory(self, args: dict[str, Any]) -> dict[str, Any]:

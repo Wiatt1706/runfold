@@ -205,6 +205,8 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
                 extras.append(f"until_timeout_ms={int(p['until_timeout_ms'])}")
             if int(p.get("until_attempts", 3) or 3) != 3:
                 extras.append(f"until_attempts={int(p['until_attempts'])}")
+        if isinstance(p.get("precondition"), dict) and str(p["precondition"].get("value") or "").strip():
+            extras.append(f"precondition={dict(p['precondition'])!r}")
         extra_str = (", " + ", ".join(extras)) if extras else ""
         return [
             f"ctx.web.click({p.get('selector', '')!r}, button={p.get('button', 'left')!r}, "
@@ -213,7 +215,12 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
 
     if t == "web_input":
         cands = p.get("selector_candidates") or []
-        extra = f", selector_candidates={list(cands)!r}" if isinstance(cands, list) and cands else ""
+        in_extras = []
+        if isinstance(cands, list) and cands:
+            in_extras.append(f"selector_candidates={list(cands)!r}")
+        if isinstance(p.get("precondition"), dict) and str(p["precondition"].get("value") or "").strip():
+            in_extras.append(f"precondition={dict(p['precondition'])!r}")
+        extra = (", " + ", ".join(in_extras)) if in_extras else ""
         return [
             f"ctx.web.input_text({p.get('selector', '')!r}, {p.get('text', '')!r}, "
             f"input_mode={p.get('input_mode', 'fill')!r}, clear_before={bool(p.get('clear_before', True))}, "
@@ -254,6 +261,8 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
 
     if t == "human_approval":
         var_name = p.get("save_to") or "client_feedback"
+        on_rej = str(p.get("on_reject") or "").strip()
+        extra_rej = f", on_reject={on_rej!r}" if on_rej and on_rej != "fail" else ""
         return [
             f"ctx.vars[{var_name!r}] = ctx.approval.request("
             f"title={p.get('title', '请人工处理')!r}, "
@@ -261,7 +270,7 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
             f"approval_type={p.get('approval_type', 'text_input')!r}, "
             f"capture_mode={p.get('capture_mode', 'region')!r}, "
             f"allow_takeover={p.get('allow_takeover', True) is not False}, "
-            f"web_selector={p.get('web_selector', '')!r}).get('text', '')"
+            f"web_selector={p.get('web_selector', '')!r}{extra_rej}).get('text', '')"
         ]
 
     if t == "pool_pop":
@@ -611,7 +620,8 @@ def steps_to_python(steps: list[WorkflowStep], indent: int = 0, *, _numbers: dic
             if p.get("click_before_children") is False:
                 kw_parts.append("click_before_children=False")
             for key in ("after_click_mode", "after_click_wait_ms", "initial_wait_sec", "scroll_wait_ms",
-                        "ready_text", "ready_region", "ready_window_title", "ready_exact", "max_wait_ms", "on_item_error"):
+                        "ready_text", "ready_region", "ready_window_title", "ready_exact", "max_wait_ms",
+                        "on_item_error", "dedupe_pool", "dedupe_field"):
                 if p.get(key) not in (None, ""):
                     kw_parts.append(f"{key}={p[key]!r}")
             kw_parts.append(f"dedupe={bool(p.get('dedupe', True))}")
@@ -1003,6 +1013,8 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
             params_c["until_state"] = str(_arg_val(pos, kw, 99, "until_state", "visible") or "visible")
             params_c["until_timeout_ms"] = int(_arg_val(pos, kw, 99, "until_timeout_ms", 2200) or 2200)
             params_c["until_attempts"] = int(_arg_val(pos, kw, 99, "until_attempts", 3) or 3)
+        if "precondition" in kw and isinstance(kw["precondition"][1], dict):
+            params_c["precondition"] = dict(kw["precondition"][1])
         verb_lbl = "悬停网页元素" if params_c.get("action") == "hover" else "点击网页元素"
         return "web_click", f"{verb_lbl} {sel[:22]}", params_c
 
@@ -1012,9 +1024,14 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         imode = str(_arg_val(pos, kw, 2, "input_mode", "fill") or "fill")
         cb = bool(_arg_val(pos, kw, 3, "clear_before", True))
         pe = bool(_arg_val(pos, kw, 4, "press_enter", False))
-        return "web_input", f"网页填写「{text[:14]}」", {
+        params_in: dict[str, Any] = {
             "selector": sel, "text": text, "input_mode": imode, "clear_before": cb, "press_enter": pe
         }
+        if "selector_candidates" in kw and isinstance(kw["selector_candidates"][1], list):
+            params_in["selector_candidates"] = list(kw["selector_candidates"][1])
+        if "precondition" in kw and isinstance(kw["precondition"][1], dict):
+            params_in["precondition"] = dict(kw["precondition"][1])
+        return "web_input", f"网页填写「{text[:14]}」", params_in
 
     if chain == ["ctx", "web", "wait_for"]:
         sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
@@ -1069,6 +1086,7 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
             "title": title, "prompt": prompt, "approval_type": atype,
             "capture_mode": cmode, "web_selector": wsel, "save_to": var,
             **({"allow_takeover": bool(kw["allow_takeover"][1])} if "allow_takeover" in kw else {}),
+            **({"on_reject": str(kw["on_reject"][1])} if "on_reject" in kw and str(kw["on_reject"][1] or "").strip() else {}),
         }
 
     if chain == ["ctx", "pool", "pop"]:

@@ -17,6 +17,7 @@ const server = await createServer({
 const { readChat } = await server.ssrLoadModule('/src/api/chatStream.ts')
 const { api } = await server.ssrLoadModule('/src/api/client.ts')
 const { AssistantText } = await server.ssrLoadModule('/src/components/ui/AssistantText.tsx')
+const { createReplyStream, advanceText } = await server.ssrLoadModule('/src/components/ui/LiveReply.tsx')
 await server.close()
 
 const headers = { 'Content-Type': 'application/x-ndjson; charset=utf-8' }
@@ -162,4 +163,58 @@ test('model HTML and images stay inert, links are limited to credential-free HTT
   assert.ok(html.includes('图片'))
   assert.equal(html.match(/<a\b/g)?.length, 1)
   assert.match(html, /<a href="https:\/\/example\.test\/docs" target="_blank" rel="noopener noreferrer">文档<\/a>/)
+})
+
+test('tool round resets replace previews without a blank frame or leaking stale text', () => {
+  const { update, progress, clear } = createReplyStream()
+  update(delta('正在核对'))
+  update({ type: 'tool', name: 'list_tables' })
+  assert.equal(progress.read().tool, 'list_tables')
+  update({ type: 'reset' })
+  update(delta(''))
+  assert.equal(progress.read().text, '正在核对')
+  update(delta('共有'))
+  update(delta('三张表'))
+  assert.deepEqual(progress.read(), { text: '共有三张表', tool: '' })
+  clear()
+  assert.deepEqual(progress.read(), { text: '', tool: '' })
+})
+
+test('large bursts catch up within the frame budget without splitting emoji', () => {
+  const answer = '🌱进度'.repeat(200)
+  let shown = ''
+  for (let budget = 160; budget > 0; budget -= 16) {
+    const next = advanceText(shown, answer, 16, budget)
+    assert.ok(next.length > shown.length && next.startsWith(shown))
+    assert.ok(next.length - shown.length < 100)
+    assert.doesNotMatch(next, /[\ud800-\udbff]$/)
+    shown = next
+  }
+  assert.equal(shown, answer)
+})
+
+test('unfinished emphasis is a preview only; code, copied text and final Markdown stay literal', () => {
+  const preview = value => renderToStaticMarkup(createElement(AssistantText, {value, streaming:true}))
+  assert.match(preview('正在 **核对'), /<strong>核对<\/strong>/)
+  assert.match(preview('使用 `orders'), /<code>orders<\/code>/)
+  assert.match(preview('~~~txt\n**核对'), /<pre><code>\*\*核对<\/code>/)
+  assert.match(render('正在 **核对'), /\*\*核对/)
+})
+
+test('only six recent text turns are sent and late corrections survive the context limit', async t => {
+  const turns = Array.from({ length: 8 }, (_, i) => ({
+    user: String(i) + '🌱'.repeat(512) + '改为周一', assistant: '答复', result: { run: true },
+  }))
+  let body
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    body = JSON.parse(init.body)
+    return Response.json(result)
+  })
+  await api.architectWorkspace('继续', turns)
+  assert.equal(body.history.length, 6)
+  const first = body.history[0]
+  assert.deepEqual(Object.keys(first), ['user', 'assistant'])
+  assert.match(first.user, /^2🌱/)
+  assert.match(first.user, /改为周一$/)
+  assert.equal(Array.from(first.user).length, 500)
 })

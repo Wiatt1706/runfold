@@ -13,7 +13,25 @@
     linear-gradient(180deg,#f2f6ff,transparent 430px),#f7f9fc;
 }
 .chat {width:min(880px,91%);margin:auto;display:flex;flex-direction:column;padding:clamp(20px,calc(16vh - 92px),88px) 0 36px;font-size:14px}
-.chat[data-started=true] {height:100%;padding:20px 0 24px}
+.chat[data-started=true] {height:100%;padding:12px 0 20px}
+.home-surface:has(.chat[data-started=true]) {background:linear-gradient(#f6f9ff,#fff 22%,#fff 83%,#f5f8ff)}
+.chat-top {padding:0 0 10px;border-bottom:1px solid #e3eaf5}
+.thread-title,.chat-options {display:flex;align-items:center;gap:6px}
+.thread-title {flex:1;min-width:0;gap:10px}
+.thread-title img {width:26px;height:26px}
+.thread-title strong {font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-top button.new-chat {background:#fff;box-shadow:0 1px 3px #1f43810b;border:1px solid #dae3f4;color:#2555c7}
+.chat-top button {white-space:nowrap}
+.chat[data-started=true] .composer {padding-block:13px 10px;flex:none}
+.chat[data-started=true] textarea {min-height:42px}
+.chat-options .rf-history-trigger {color:#506584}
+.voice-tools small {color:#65768e;font-variant-numeric:tabular-nums}
+.composer .voice-tools button:not(.send) {width:36px;height:36px;border-radius:50%;color:#405374}
+.composer .voice-tools button.bg-rose-500 {color:white;background:#cc304b}
+.composer .voice-tools button:not(.send) svg {width:18px;height:18px}
+.chat-error,.chat-warning {font-size:13px;background:#fff7ed;color:#954514;padding:10px 14px;margin-bottom:10px;border-radius:12px;overflow-wrap:anywhere}
+.chat-error {display:flex;align-items:center;justify-content:space-between;gap:8px;background:#fff2f4;color:#972443}
+.chat-error button {flex:none;text-decoration:underline}
 .chat svg {width:16px;height:16px;flex:none}
 .chat button {display:inline-flex;align-items:center;justify-content:center;gap:7px;transition:background .18s,color .18s,box-shadow .18s,border-color .18s;border-radius:10px;font-size:13px;font-weight:500;color:#334461;padding:8px 12px}
 .chat button:enabled:hover {background:var(--rf-tint);color:var(--rf-hover)}
@@ -38,10 +56,9 @@
 .composer textarea::placeholder {color:#6b7c97}
 .composer>div,.chat-top,.match,.recent>div,.recent article {display:flex;align-items:center;justify-content:space-between;gap:8px}
 .composer button:not(.send) {font-size:12px;padding:6px 9px;min-height:32px}
-.composer .model-settings,.voice-tools button[aria-pressed=false] {color:var(--rf-muted)}
+.composer .model-settings {color:var(--rf-muted)}
 .composer .model-settings {background:#f4f7fc;border:1px solid #e8edf6}
 .voice-tools {display:flex;align-items:center;gap:4px}
-.voice-tools button[aria-pressed=true] {color:var(--rf-hover);background:var(--rf-tint);border-color:#c4d6ff}
 .voice-tools .send {margin-left:5px}
 .workflow-assistant .send {display:grid;place-items:center;flex:none}
 :is(.chat,.workflow-assistant) .send,.chat .primary {background:var(--rf-accent);color:white;box-shadow:inset 0 1px #fff4,0 3px 10px #2856e431}
@@ -98,12 +115,29 @@
 .workflow-empty svg {width:44px;height:44px;border:1px dashed #c9d7ed;background:#f6f9ff;padding:10px;border-radius:13px;color:#6686b8}
 .workflow-empty p {font-size:13px;line-height:1.7}
 .workflow-empty strong {display:block;font-weight:600;color:#354864;font-size:14px;margin-bottom:2px}
-.thread {flex:1;min-height:0;overflow-y:auto;padding:6px 6px 28px;scrollbar-width:thin;line-height:1.7;overflow-wrap:anywhere}
-.thread p {white-space:pre-wrap}
-.bubble {margin:18px 0 18px auto;color:#fff;background:var(--rf-accent);max-width:85%;width:fit-content;border-radius:20px 20px 5px 20px;padding:10px 18px}
-.reply {display:flex;gap:12px;align-items:flex-start;margin:16px 0}
-.reply img {width:25px}
-.thread [role=alert] {color:#922538;background:#fff9;padding:12px;border-radius:16px}
+.thread-frame {flex:1;position:relative;min-height:0}
+.thread,[data-follow] {overflow-anchor:none;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#d4deed transparent}
+.thread {height:100%;overflow-y:auto;line-height:1.7;overflow-wrap:anywhere;margin-right:-14px;padding-right:14px}
+.thread>div {display:flow-root;padding:24px 6px 18px}
+.exchange+.exchange {margin-top:26px}
+.user-message {display:flex;justify-content:flex-end;align-items:center;gap:6px}
+.user-message button {color:#677c9d;padding:7px;border-radius:50%}
+.user-message button svg {width:14px;height:14px}
+.user-message button:disabled {visibility:hidden}
+@media (hover:hover) {
+  .user-message:not(:hover) button:not(:focus-visible) {opacity:0}
+}
+.bubble {white-space:pre-wrap;background:#eaf1ff;color:#192e57;max-width:82%;width:fit-content;border-radius:18px 18px 5px 18px;padding:10px 16px;font-size:15px}
+.reply {display:flex;gap:13px;align-items:flex-start;margin-top:22px}
+.reply img {width:26px;height:26px;flex:none}
+.answer {flex:1;min-width:0}
+.thread .rf-markdown {font-size:15px;line-height:1.8;color:#202e45}
+.answer-actions,.thread .rf-live-answer [role=status] {display:flex;align-items:center;min-height:28px;margin-top:7px}
+.thread .rf-live-answer [role=status]:first-child {margin:0}
+.answer-actions button {padding:4px 7px;color:#687991;font-size:12px;margin-left:-6px;border-radius:7px}
+.answer-actions svg {width:14px;height:14px}
+.chat .back-latest {position:absolute;bottom:12px;left:50%;transform:translateX(-50%);background:#fff;color:#3355a4;
+  border-radius:24px;border:1px solid #dce4f3;box-shadow:0 4px 14px #14367b1a;font-size:12px}
 .plan,.match {border-radius:18px;padding:16px 20px;margin:14px 0 0 34px}
 .plan input {display:block;width:100%;background:none;font-size:18px;font-weight:600;padding-block:4px}
 .plan ol {counter-reset:item;margin:12px 0 16px}
@@ -140,6 +174,13 @@
   .welcome-art svg,.welcome-art::before,.model-settings span {display:none}
   .examples {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
   .examples button {padding:6px 2px}
+  .thread {margin-right:-8px;padding-right:8px}
+  .thread>div {padding:18px 0}
+  .thread .rf-markdown,.bubble {font-size:14px}
+  .reply {gap:8px;margin-top:16px}
+  .reply img {width:21px;height:21px;margin-top:2px}
+  .chat-top .rf-history-trigger span {display:none}
+  .chat-top button {padding:7px;gap:4px}
   .composer.glass {padding:14px 10px 10px}
   .composer button:not(.send) {padding:5px;gap:4px}
   .voice-tools {gap:1px}
@@ -149,7 +190,7 @@
 }
 @container home (max-width:360px) {
   .composer>div {gap:2px}
-  .voice-tools button[aria-pressed] {font-size:11px;padding-inline:3px}
+  .voice-tools small,.composer .rf-history-trigger span {display:none}
   .home-actions button {padding:8px 3px}
 }
 

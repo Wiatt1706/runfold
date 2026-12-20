@@ -47,6 +47,8 @@ def check():
         if pin != (hosts[i]["pin"] if i != 2 else "654321"):
             errors.append(("wrong pin", i))
             return r.abort()
+        if u.path.endswith("/workflows/architect"):
+            return r.fulfill(json={"reply": f"{names[i]}的回复", "workflow":None, "artifacts":{}})
         if req.method == "POST":
             writes.append((i, u.path))
             if u.path.endswith("/resolve"):
@@ -288,6 +290,7 @@ def check():
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.route("**/*", route)
         page.route_web_socket("**/*", socket)
+        page.set_default_timeout(5500)
         saved = [dict(hosts[0], pin="expired"), hosts[1]]
         page.add_init_script("localStorage.setItem('autoforge_mobile_hosts'," + json.dumps(json.dumps(saved)) +
                              ");localStorage.setItem('autoforge_active_host_id/d/pc0','1')")
@@ -295,6 +298,24 @@ def check():
         expect(page.locator(".mc-pc")).to_have_count(2)
         expect(page.locator(".mc-row[data-state=online]")).to_have_count(2)
         assert "#" not in page.url
+        page.locator(".mc-row[data-state=online]").filter(has_text=names[0]).click()
+        click("AI 遥控")
+        expect(page.get_by_role("button", name="语音输入")).to_have_count(1)
+        expect(page.get_by_role("button", name="语音直发")).to_have_count(0)
+        page.get_by_role("textbox", name="任务指令").fill("总结一下")
+        click("发送")
+        text(names[0] + "的回复").wait_for()
+        preview("chat-remote")
+        click("新对话")
+        click("历史对话")
+        page.locator(".rf-open-chat").click()
+        text(names[0] + "的回复").wait_for()
+        click("返回总控台")
+        page.locator(".mc-row[data-state=online]").filter(has_text=names[1]).click()
+        click("AI 遥控")
+        click("历史对话")
+        page.locator(".rf-history").wait_for()
+        assert not page.locator(".rf-open-chat").count()
         assert not errors, errors
         browser.close()
         print("Multi-PC isolation, approvals, monitoring, schedules, workflow steps, PIN and layout passed")

@@ -375,6 +375,28 @@ def execute_list_items(
         list_page = ctx.web._ensure_page()
         epoch = 0
         nodupe_keys: set[str] = set()
+        dedupe_pool = str(p.get("dedupe_pool") or "").strip()
+        dedupe_field = str(p.get("dedupe_field") or "item_key").strip() or "item_key"
+        skipped_ledger = 0
+
+        def _card_ledger_key(it: dict[str, Any]) -> str:
+            for k in ("did", "href", "fingerprint"):
+                v = str(it.get(k) or "").strip()
+                if v:
+                    return v[:180]
+            return ""
+
+        def _in_dedupe_ledger(it: dict[str, Any]) -> bool:
+            if not dedupe_pool:
+                return False
+            lkey = _card_ledger_key(it)
+            if not lkey:
+                return False
+            try:
+                found = ctx.pool.find(dedupe_pool, dedupe_field, lkey, op="eq")
+                return bool(found)
+            except Exception:
+                return False
 
         def _return_to_list(
             mode: str,
@@ -398,8 +420,8 @@ def execute_list_items(
                 known_pages=known_pages,
                 list_url_before=list_url_before,
             )
-            if (ret or {}).get("went_back") or mode == "browser_back":
-                # 返回列表页后等待列表 DOM 重新出现，避免下一轮直接扫空提前退出
+            if (ret or {}).get("went_back") or (ret or {}).get("dismissed_modal") or mode == "browser_back":
+                # 返回列表页/关闭详情浮层后等待列表 DOM 重新出现，避免下一轮直接扫空提前退出
                 deadline = time.perf_counter() + 2.0
                 poll_until(ctx, deadline, lambda: ctx.web.query_list_items(selector), interval=0.14, max_interval=0.32)
             else:
@@ -438,6 +460,10 @@ def execute_list_items(
             ctx.web.park_mouse_neutral()
             items = _scan_list(lambda: ctx.web.query_list_items(selector))
             if not items:
+                if processed == 0 and failed_items == 0:
+                    ctx.vars["last_list_empty"] = True
+                    ctx.vars["last_list_count"] = 0
+                    log_fn("📭 当前搜索/列表为空数据（0 条匹配），已跳过无效滚动与重复查询", "info", step.id, step.name)
                 break
             target: Optional[dict[str, Any]] = None
             passed_items, rejected_items = split_items(items, filter_spec)
@@ -454,6 +480,10 @@ def execute_list_items(
                             dup_counted.add(fp)
                             skipped_dupes += 1
                         continue
+                    if _in_dedupe_ledger(it):
+                        seen_fps.add(fp)
+                        skipped_ledger += 1
+                        continue
                     target = it
                     break
             else:
@@ -461,6 +491,10 @@ def execute_list_items(
                 for it in passed_items:
                     key = f"{epoch}:{it['index']}:{it['fingerprint']}"
                     if key in nodupe_keys:
+                        continue
+                    if _in_dedupe_ledger(it):
+                        nodupe_keys.add(key)
+                        skipped_ledger += 1
                         continue
                     nodupe_keys.add(key)
                     target = it
@@ -559,6 +593,21 @@ def execute_list_items(
                             ctx._card_stack[-1]["region"] = fresh_r
                 _run_card_children(restore_web_page=False)
                 _return_to_list(return_mode, known_pages_before, list_url_before)
+                if dedupe_pool:
+                    lkey = _card_ledger_key(live)
+                    if lkey:
+                        try:
+                            ctx.pool.push(
+                                dedupe_pool,
+                                {
+                                    dedupe_field: lkey,
+                                    "title": card_label,
+                                    "href": str(live.get("href") or "")[:180],
+                                    "status": "已处理",
+                                },
+                            )
+                        except Exception as ledger_err:
+                            log_fn(f"⚠ 写入去重台账「{dedupe_pool}」失败：{ledger_err}", "warn", step.id, step.name)
                 processed += 1
             except _LoopContinueSignal:
                 processed += 1
@@ -596,7 +645,13 @@ def execute_list_items(
             if break_requested:
                 break
 
-        return _finish(f"✓ 网页卡片循环完成：共处理 {processed} 张")
+        ctx.vars["last_list_empty"] = processed == 0 and failed_items == 0 and skipped_ledger == 0
+        ctx.vars["last_list_count"] = processed
+        ledger_note = f"，跨日台账已跳过 {skipped_ledger} 项" if skipped_ledger else ""
+        res_out = _finish(f"✓ 网页卡片循环完成：共处理 {processed} 张{ledger_note}")
+        if skipped_ledger:
+            res_out["skipped_ledger"] = skipped_ledger
+        return res_out
 
     # ---- Mode 1.5: Native Windows UIA Desktop List/Card Items (`uia_items`) ----
     if source_mode == "uia_items":

@@ -220,6 +220,13 @@ export function WorkflowSettingsModal({
               <p className="mt-1 text-[11px] text-slate-500">0 表示不限。网页操作和 HTTP 请求步骤共用次数，含循环、重试与子流程。单个动作可能发出多个请求。</p>
             </div>
             <div>
+              <label className="af-label" htmlFor="ai-token-budget">单次运行 AI Token 预算上限</label>
+              <input id="ai-token-budget" type="number" min={0} step={1000} className="af-input font-mono text-xs"
+                value={draft.settings.ai_token_budget ?? 0}
+                onChange={e => updateSettings({ ai_token_budget: Math.max(0, Math.round(Number(e.target.value))) })}/>
+              <p className="mt-1 text-[11px] text-slate-500">0 表示不限。超出预算立即熔断停止 AI 调用，防止循环失控产生意外模型费用。</p>
+            </div>
+            <div>
               <label className="af-label" htmlFor="web-stop-text">网页停止提示词</label>
               <textarea id="web-stop-text" rows={3} className="af-input text-xs"
                 placeholder={'请完成安全验证\n访问过于频繁'} value={draft.settings.web_stop_text || ''}

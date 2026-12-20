@@ -1,0 +1,26 @@
+.rf-history {
+  width:min(380px,calc(100vw - 24px));padding:12px;border-radius:16px;
+  color:#22314a;font-size:13px;box-shadow:0 14px 48px -10px #1a356838,0 2px 6px #152a4e0a;
+  display:flex;flex-direction:column;max-height:min(500px,var(--radix-popover-content-available-height));
+}
+.rf-history :is(header,label,form,button),.rf-history-list>div {display:flex;align-items:center;gap:6px}
+.rf-history header {justify-content:space-between;font-size:15px;padding:0 0 8px 5px}
+.rf-history button,.workflow-assistant .rf-history-trigger {padding:7px;color:#61718a;border-radius:8px;flex:none;font-size:12px}
+.rf-history button:hover,.workflow-assistant .rf-history-trigger:hover {color:#1c51cc;background:#eaf1ff}
+.rf-history button.danger:hover {color:#be2346;background:#fff0f3}
+.rf-history svg {width:15px;height:15px;flex:none}
+.rf-history label,.rf-history form input {background:#f6f8fc;padding:8px 10px;border:1px solid #dee6f2;border-radius:10px;color:#5c708d;gap:9px}
+.rf-history label:focus-within,.rf-history form input:focus {border-color:#87adff;background:white}
+.rf-history input {flex:1;min-width:0;background:none;outline:none;color:#24344e}
+.rf-history-list {margin-top:8px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.rf-history-list>div {padding:3px 5px;border-radius:10px;gap:2px}
+.rf-history-list>div[aria-current=true] {background:#edf3ff}
+.rf-history-list>div:hover {background:#f4f7fb}
+.rf-history .rf-open-chat,.rf-history form,.rf-history-list .truncate {min-width:0;flex:1;text-align:left;font-size:13px;color:#273951;gap:10px}
+.rf-history .rf-open-chat:hover {background:none;color:#164ff5}
+.rf-open-chat span {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.rf-open-chat small {display:block;font-size:11px;margin-top:3px;color:#637591}
+.rf-history-list p {text-align:center;padding:30px 8px;color:#637591}
+.rf-history footer {padding:10px 6px 0;margin-top:6px;font-size:12px;color:#62718a;border-top:1px solid #e7edf6}
+.mc-main[data-tab=ai] {overflow-anchor:none}
+.mc-main .rf-history-trigger {display:inline-flex;align-items:center;gap:6px;min-height:40px}

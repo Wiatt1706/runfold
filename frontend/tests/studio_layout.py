@@ -12,6 +12,124 @@ DIST = Path(__file__).resolve().parents[1] / "dist"
 MONACO = (DIST.parent / "node_modules/@monaco-editor/react").resolve().parents[1] / "monaco-editor/min/vs"
 
 
+def check_chat(page, click, preview):
+    composer = page.get_by_role("textbox", name="描述流程")
+    assert page.get_by_role("button", name="语音输入").count() == 1
+    assert not page.get_by_role("button", name="语音直发").count()
+    assert not page.get_by_role("button", name="实时语音").count()
+    page.reload()
+    click("历史对话")
+    history = page.locator(".rf-history")
+    history.get_by_role("searchbox").fill("12 条订单")
+    assert history.locator(".rf-open-chat").count() == 1
+    click("重命名")
+    page.get_by_label("对话标题").fill("每日订单汇总")
+    click("保存标题")
+    preview("chat-history")
+    history.locator(".rf-open-chat").click()
+    page.locator(".rf-markdown table").wait_for()
+    assert page.locator(".exchange").count() == 2
+    assert not page.locator(".match, .plan").count()
+    page.locator(".exchange").last.hover()
+    page.get_by_role("button", name="重新编辑问题").last.click()
+    assert composer.input_value() == "展示同步结果"
+    composer.fill("继续")
+    with page.expect_request("**/api/workflows/architect") as followup:
+        composer.press("Enter")
+    turns = followup.value.post_data_json["history"]
+    assert len(turns) == 2 and turns[1]["user"] == "展示同步结果"
+    page.locator(".exchange").nth(2).locator(".rf-markdown").wait_for()
+    click("新对话")
+    page.emulate_media(reduced_motion="no-preference")
+    # Give the real fetch reader a controllable NDJSON source, including a long pause
+    # between tool rounds. No timers, real microphones or model accounts required.
+    page.evaluate(r"""() => {
+        const fetch = window.fetch
+        window.fetch = (url, init) => {
+            if (!url.endsWith('/api/workflows/architect')) return fetch(url, init)
+            window.submitted = JSON.parse(init.body)
+            return Promise.resolve(new Response(new ReadableStream({start(controller) {
+                window.emit = event => controller.enqueue(new TextEncoder().encode(JSON.stringify(event) + '\n'))
+                init.signal.addEventListener('abort', () => controller.error(init.signal.reason))
+            }}), {headers: {'content-type': 'application/x-ndjson'}}))
+        }
+    }""")
+    composer.fill("测试流式回复")
+    composer.press("Enter")
+    page.get_by_role("button", name="取消", exact=True).wait_for()
+    assert page.evaluate("window.submitted.history") == []
+    def emit(event):
+        page.evaluate("event => window.emit(event)", event)
+
+    emit({"type": "delta", "text": "核对中"})
+    page.get_by_text("核对中", exact=True).wait_for()
+    emit({"type": "tool", "name": "list_tables"})
+    page.get_by_text("读取数据表", exact=True).wait_for()
+    emit({"type": "reset"})
+    page.get_by_text("正在回复…", exact=True).wait_for()
+    assert page.get_by_text("核对中", exact=True).is_visible()
+    answer = "## 同步进度\n\n" + "\n\n".join(f"第 {n} 批订单已核对" for n in range(40))
+    emit({"type": "delta", "text": answer})
+    page.get_by_text("第 39 批订单已核对", exact=True).wait_for()
+    page.wait_for_function("""() => {
+        const el = document.querySelector('.thread')
+        return el.scrollHeight > el.clientHeight && el.scrollHeight - el.clientHeight - el.scrollTop < 2
+    }""")
+    panel = page.locator(".thread")
+    panel.evaluate("el => el.scrollTop = 50")
+    page.get_by_role("button", name="回到最新").wait_for()
+    page.evaluate("window.firstHeading = document.querySelector('.rf-markdown h3')")
+    emit({"type": "delta", "text": "\n\n**全部完成**"})
+    page.get_by_text("全部完成", exact=True).wait_for()
+    emit({"type": "result", "result": dict(reply=answer + "\n\n**全部完成**", workflow=None,
+          artifacts=dict(created_tables=[], created_schedules=[], created_workflows=[], planned_schedules=[]))})
+    page.get_by_role("button", name="复制回复", exact=True).wait_for()
+    assert page.evaluate("window.firstHeading === document.querySelector('.rf-markdown h3')")
+    assert panel.evaluate("el => el.scrollTop") == 50
+    click("回到最新")
+    assert panel.evaluate("el => el.scrollHeight - el.clientHeight - el.scrollTop < 2")
+    composer.fill("中途取消")
+    composer.press("Enter")
+    click("取消")
+    page.wait_for_function("document.querySelector('.composer textarea').value === '中途取消'")
+    assert page.locator(".exchange").count() == 1
+    click("历史对话")
+    click("删除对话")
+    click("确认删除")
+    page.emulate_media(reduced_motion="reduce")
+    page.reload()
+    click("历史对话")
+    assert history.locator(".rf-open-chat").count() == 1
+    assert "每日订单汇总" in history.inner_text()
+    click("关闭历史对话")
+    page.evaluate("""() => {
+        window.SpeechRecognition = class {
+            start() {}
+            stop() {
+                this.onresult({results: [[{transcript: '补充说明'}]]})
+                this.onend()
+            }
+            abort() {}
+        }
+        const write = Storage.prototype.setItem
+        Storage.prototype.setItem = function(key, value) {
+            if (key.startsWith('runfold.chat.')) throw new DOMException('Full', 'QuotaExceededError')
+            write.call(this, key, value)
+        }
+    }""")
+    composer.fill("开始")
+    click("语音输入")
+    composer.fill("编辑中")
+    click("停止录音")
+    assert composer.input_value() == "编辑中 补充说明"
+    assert not page.locator(".exchange").count()
+    composer.press("Enter")
+    page.get_by_text("Welcome to Runfold").wait_for()
+    page.locator(".chat-warning").wait_for()
+    page.reload()
+    composer.wait_for()
+
+
 def check_step_canvas(page, workflows, common, click, preview):
     def step(id, name, kind, params, **other):
         return dict(common, id=id, name=name, type=kind, params=params, **other)
@@ -307,6 +425,7 @@ def check():
         preview("chat-reply")
         click("新对话")
         assert send.is_disabled()
+        check_chat(page, click, preview)
         click("收起导航")
         if os.getenv("RUNFOLD_TEST_PREVIEW"):
             page.set_viewport_size({"width":1280,"height":720})
@@ -473,6 +592,15 @@ def check():
         assistant.get_by_role("textbox").fill("增加等待步骤")
         assert submit.is_enabled()
         preview("editor-assistant")
+        assert assistant.get_by_role("button", name="语音输入").count() == 1
+        submit.click()
+        assistant.get_by_text("Welcome to Runfold").wait_for()
+        assistant.get_by_role("button", name="新对话").click()
+        assistant.get_by_role("button", name="历史对话").click()
+        page.locator(".rf-open-chat").wait_for()
+        assert page.locator(".rf-open-chat").count() == 1
+        page.locator(".rf-open-chat").click()
+        assistant.get_by_text("Welcome to Runfold").wait_for()
         page.keyboard.press("Escape")
         click("更多流程操作")
         click("分屏")

@@ -309,6 +309,13 @@ function versionPath(id: string, versionId?: string) {
   return versionId ? `${base}/${encodeURIComponent(versionId)}` : base
 }
 
+// HomeTurn accepts 500 characters per side. Keep late corrections and conclusions too.
+function chatExcerpt(value: string) {
+  if (value.length <= 500) return value
+  const chars = Array.from(value)
+  return chars.length <= 500 ? value : chars.slice(0, 297).join('') + '\n…\n' + chars.slice(-200).join('')
+}
+
 export const api = {
   // Workflows
   planEditorChange: (prompt: string, editor: { types: string[]; selected: number }, signal: AbortSignal) =>
@@ -347,7 +354,7 @@ export const api = {
         prompt,
         stream: !!onUpdate,
         relay_stream: !!onUpdate && isRelayEndpoint(target?.baseUrl ?? resolveApiBase()),
-        history: history.slice(-6).map(({ user, assistant }) => ({ user: user.slice(0, 500), assistant: assistant.slice(0, 500) })),
+        history: history.slice(-6).map(({ user, assistant }) => ({ user: chatExcerpt(user), assistant: chatExcerpt(assistant) })),
         allow_mutations: allowMutations,
         home: !!ctx?.home,
         draft_mode: ctx?.draftMode,

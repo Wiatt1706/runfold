@@ -5,8 +5,14 @@
 .rf-markdown > * + * {margin-top:.7em}
 .rf-markdown :is(h2,h3,h4) {font-weight:650; line-height:1.45; color:#142340}
 .rf-markdown :is(h2,h3,h4):not(:first-child) {margin-top:1.15em}
-.rf-markdown h2 {font-size:1.24em}
+.rf-markdown h2 {font-size:1.24em;letter-spacing:-.015em}
 .rf-markdown h3 {font-size:1.12em}
+.rf-markdown h4,.rf-markdown strong {color:#142543;font-weight:650}
+.rf-markdown li>:is(ol,ul),.rf-markdown li>p+p {margin-top:.3em}
+.rf-markdown li:has(>input) {list-style:none}
+.rf-markdown li>input {accent-color:#275bd8;margin-left:-1.4em}
+.rf-markdown :is(h2,h3,h4,p,li) {text-wrap:wrap;word-break:normal}
+.rf-markdown a:hover {color:#123888}
 .rf-markdown :is(ul,ol) {padding-left:1.55em}
 .rf-markdown ul {list-style:disc}
 .rf-markdown ol {list-style:decimal}
@@ -15,19 +21,32 @@
 .rf-markdown li input {margin-right:.5em}
 .rf-markdown a {color:#214fc1; text-decoration:underline; text-underline-offset:3px}
 .rf-markdown hr {border-color:#dae2ef}
-.rf-markdown blockquote {border-left:3px solid #93a9e3;padding-left:.9em;color:#546582}
-.rf-markdown code {font: .92em/1.65 ui-monospace,Consolas,monospace}
-.rf-markdown :not(pre)>code {background:#ebf0fc;color:#2f4988;border-radius:4px;padding:.1em .32em}
+.rf-markdown blockquote {border-left:3px solid #92aeeb;padding:.65em 1em;color:#495c7b;background:#f5f8ff;border-radius:0 9px 9px 0}
+.rf-markdown code {font: .92em/1.7 ui-monospace,Consolas,monospace;tab-size:4}
+.rf-markdown :not(pre)>code {background:#ebf0fc;color:#2f4988;border-radius:5px;padding:.1em .35em;box-decoration-break:clone;-webkit-box-decoration-break:clone}
 .rf-markdown .rf-code,.rf-markdown .rf-table-scroll {border:1px solid #dbe3ee;border-radius:10px;overflow:hidden;background:white}
+.rf-markdown .rf-code>div>span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rf-markdown .rf-code>div {display:flex;align-items:center;justify-content:space-between;padding:3px 10px 3px 14px;background:#f2f5fa;color:#586b85;font-size:12px;gap:10px}
 .rf-markdown .rf-code button {display:inline-flex;align-items:center;gap:5px;flex:none;min-height:30px;padding:4px 7px;color:#405876;font-size:12px}
 .rf-markdown .rf-code svg {width:14px;height:14px}
-.rf-markdown pre {white-space:pre;overflow:auto;padding:12px 14px;max-height:48vh}
+.rf-markdown .rf-code button:hover {background:#e3ebf9;color:#22479d}
+.rf-markdown pre {white-space:pre;overflow:auto;padding:13px 16px;max-height:48vh;background:#fafbfe;color:#1c3359}
+.rf-markdown :is(pre,.rf-table-scroll) {scrollbar-width:thin;scrollbar-color:#c4d2e7 transparent;overscroll-behavior-x:contain}
 .rf-markdown .rf-table-scroll {overflow:auto}
-.rf-markdown table {width:100%;font-size: .94em;text-align:left;border-collapse:collapse}
+.rf-markdown table {width:100%;table-layout:fixed;font-size: .94em;text-align:left;border-collapse:collapse}
 .rf-markdown :is(th,td) {padding:7px 12px;min-width:6em;vertical-align:top;border-bottom:1px solid #e7ecf3}
-.rf-markdown th {background:#f2f5fa;font-weight:600}
+.rf-markdown th {background:#f2f5fa;font-weight:600;color:#324766}
+.rf-markdown td {font-variant-numeric:tabular-nums}
+.rf-markdown tbody tr:nth-child(even) {background:#f9fbfe}
+.rf-markdown tbody tr:hover {background:#f1f6ff}
 .rf-markdown tbody tr:last-child td {border:0}
 .rf-live-answer {min-width:0;flex:1}
 .rf-live-answer [role=status] {display:flex;align-items:center;gap:7px;font-size:12px;color:#566886}
 .rf-live-answer .rf-markdown+[role=status] {margin-top:9px}
+
+.workflow-assistant .rf-markdown {font-size:13px}
+.workflow-assistant [data-follow] {padding-right:4px}
+.rf-live-answer [role=status] {min-height:24px}
+@media (prefers-reduced-motion:reduce) {
+  .rf-live-answer .animate-spin {animation:none}
+}

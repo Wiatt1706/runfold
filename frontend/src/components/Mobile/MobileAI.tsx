@@ -1,4 +1,6 @@
-import { AssistantText } from '../ui/AssistantText'
+import { clientRoute } from '../../runtime'
+import { ChatHistory, useChatHistory } from '../ui/ChatHistory'
+import { useChatScroll } from '../ui/useChatScroll'
 import { LiveReply, useReplyProgress } from '../ui/LiveReply'
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowUpRight, Clock3, Database, Loader2, Play, Search, Sparkles, Square, Workflow } from 'lucide-react'
@@ -6,7 +8,7 @@ import { api, type ArchitectResult, type SavedPCHost } from '../../api/client'
 import { t } from '../../locale'
 import { FoldGlyph } from '../ui/FoldGlyph'
 import { LiveVoiceBanner, LiveVoiceButton } from '../ui/LiveVoiceControls'
-import { VoiceMicButton, useVoiceAutoSend } from '../ui/VoiceMicButton'
+import { VoiceMicButton, useVoiceAutoSend, type VoiceState } from '../ui/VoiceMicButton'
 import { useLiveVoice } from '../../hooks/useLiveVoice'
 import type { DeviceActions } from './useDeviceActions'
 import type { DeviceState } from './useMobileSync'
@@ -35,6 +37,16 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
   const [error, setError] = useState('')
   const [runningId, setRunningId] = useState('')
   const [voiceAutoSend, toggleVoiceAutoSend] = useVoiceAutoSend()
+  const [voice, setVoice] = useState<VoiceState>('idle')
+  const web = !clientRoute.native
+  const history = useChatHistory(web ? 'remote/' + (host.id || clientRoute.relay || 'direct') : undefined)
+  const scroll = useChatScroll(true, history.current.id, !!pending, '.mc-main')
+  const locked = busy || !!runningId || (web && voice !== 'idle')
+  function switchChat(messages: Turn[]) {
+    setTurns(messages)
+    setInput('')
+    setError('')
+  }
   const abortRef = useRef<AbortController | null>(null)
   const liveVoice = useLiveVoice({
     target: host,
@@ -80,7 +92,7 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
 
   const send = async (preset?: string) => {
     const text = (preset ?? input).trim()
-    if (!text || busy || !actions.enabled) return
+    if (!text || locked || !actions.enabled) return
     abortRef.current?.abort()
     const ctrl = new AbortController()
     abortRef.current = ctrl
@@ -89,9 +101,9 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
     if (!preset) setInput('')
     setBusy(true)
     try {
-      const history = turns.slice(-5)
-      const res = await api.architectWorkspace(text, history, ctrl.signal, true, { home: true }, host, stream.update)
+      const res = await api.architectWorkspace(text, turns, ctrl.signal, true, { home: true }, host, stream.update)
       if (ctrl.signal.aborted) return
+      if (web) history.append(text, res.reply)
       setTurns((prev) => [...prev, { user: text, assistant: res.reply, result: res }])
       void actions.refresh()
     } catch (err) {
@@ -154,7 +166,7 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
   ]
 
   return (
-    <section className="flex flex-col gap-3 pb-4">
+    <section ref={scroll.panel} className="flex flex-col gap-3 min-h-full pb-1">
       <div className="mc-heading">
         <h2><Sparkles size={18} className="text-blue-600"/>{t('AI 遥控', 'AI remote')}</h2>
         <button className="mc-link" type="button" onClick={onTakeOver} disabled={device.status !== 'online'}>
@@ -163,10 +175,18 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
         </button>
       </div>
 
+      {web && <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+        <ChatHistory history={history} disabled={locked} onSwitch={switchChat}/>
+        {turns.length > 0 && <button className="mc-link" disabled={locked}
+          onClick={() => { history.select(); switchChat([]) }}>{t('新对话','New chat')}</button>}
+      </div>}
+      {web && history.failed && <p role="status" className="text-xs text-amber-800">
+        {t('部分对话可能未保存，请检查浏览器存储。','Check browser storage. Some chats may be unsaved.')}
+      </p>}
       {!turns.length && !pending && (
         <div className="mc-card mc-list">
           {examples.map(({icon:Icon, text}) => (
-            <button key={text} type="button" disabled={busy || !actions.enabled}
+            <button key={text} type="button" disabled={locked || !actions.enabled}
               onClick={() => void send(text)} className="mc-row">
               <Icon size={18} className="text-blue-600 shrink-0"/>
               {text}
@@ -176,18 +196,19 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
         </div>
       )}
 
-      {turns.map((turn, idx) => {
+      {(pending ? [...turns, { user: pending, assistant: '' }] : turns).map((turn: Turn, idx) => {
         const art = turn.result?.artifacts
         const exec = turn.result?.execution
         const plan = turn.result?.workflow || turn.result?.persist_suggestion
         const showPlanBtn = !!plan && !(art?.created_workflows?.length)
         return (
-          <div key={idx} className="flex flex-col gap-2">
-            <div className="self-end max-w-[88%] rounded-2xl rounded-br-sm bg-blue-600 text-white px-3.5 py-2 text-xs leading-relaxed">
+          <div key={history.current.id + idx} className="flex flex-col gap-2">
+            <div className="self-end max-w-[88%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-blue-100 text-blue-950 px-3.5 py-2 text-sm leading-relaxed">
               {turn.user}
             </div>
             <div className="mc-card p-3 flex flex-col gap-2 text-xs text-slate-700">
-              <AssistantText value={turn.assistant}/>
+              <LiveReply progress={idx === turns.length ? stream.progress : undefined}
+                answer={idx === turns.length ? undefined : turn.assistant}/>
 
               {exec && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -278,23 +299,16 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
         )
       })}
 
-      {pending && (
-        <div className="flex flex-col gap-2">
-          <div className="self-end max-w-[88%] rounded-2xl rounded-br-sm bg-blue-600 text-white px-3.5 py-2 text-xs leading-relaxed">
-            {pending}
-          </div>
-          <div className="mc-card p-3"><LiveReply progress={stream.progress}/></div>
-        </div>
-      )}
-
       {error && (
         <div role="alert" className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700">
           {error}
         </div>
       )}
 
-      <LiveVoiceBanner live={liveVoice} compact />
-      <div className="mc-card p-3 flex flex-col gap-2 focus-within:border-blue-400 sticky bottom-0">
+      {!web && <LiveVoiceBanner live={liveVoice} compact />}
+      {scroll.paused && <button className="sticky bottom-32 self-center rounded-full bg-white shadow px-3 py-2 text-blue-700 text-xs"
+        onClick={scroll.latest}>{t('回到最新','Jump to latest')}</button>}
+      <div className="mc-card p-3 mt-auto flex flex-col gap-2 focus-within:border-blue-400 sticky bottom-0">
         <textarea
           rows={2}
           maxLength={1600}
@@ -316,29 +330,32 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
             {device.workflows && t(`已同步 ${device.workflows.length} 个流程`, `${device.workflows.length} flows synced`)}
           </span>
           <div className="flex items-center gap-1.5">
-            <LiveVoiceButton live={liveVoice} compact disabled={busy || !actions.enabled} />
-            <button
-              type="button"
-              onClick={toggleVoiceAutoSend}
-              aria-pressed={voiceAutoSend}
-              className={`h-7 px-2 rounded-lg text-[11px] border transition ${
-                voiceAutoSend
-                  ? 'bg-blue-50 text-blue-700 border-blue-200 font-medium'
-                  : 'text-slate-500 border-transparent hover:bg-slate-100'
-              }`}
-            >
-              {t('语音直发', 'Auto-send')}
-            </button>
+            {!web && <>
+              <LiveVoiceButton live={liveVoice} compact disabled={busy || !actions.enabled} />
+              <button
+                type="button"
+                onClick={toggleVoiceAutoSend}
+                aria-pressed={voiceAutoSend}
+                className={`h-7 px-2 rounded-lg text-[11px] border transition ${
+                  voiceAutoSend
+                    ? 'bg-blue-50 text-blue-700 border-blue-200 font-medium'
+                    : 'text-slate-500 border-transparent hover:bg-slate-100'
+                }`}
+              >
+                {t('语音直发', 'Auto-send')}
+              </button>
+            </>}
             <VoiceMicButton
+              onStateChange={setVoice}
               compact
               target={host}
               disabled={busy || !actions.enabled}
               onTranscript={(txt) => {
                 const merged = input.trim() ? `${input.trim()} ${txt}` : txt
-                if (voiceAutoSend) {
+                if (!web && voiceAutoSend) {
                   void send(merged)
                 } else {
-                  setInput(merged)
+                  setInput(prev => [prev.trim(), txt].filter(Boolean).join(' ').slice(0, 1600))
                 }
               }}
               onError={(msg) => setError(msg)}
@@ -356,7 +373,7 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
               <button
                 type="button"
                 aria-label={t('发送', 'Send')}
-                disabled={!actions.enabled || !input.trim()}
+                disabled={locked || !actions.enabled || !input.trim()}
                 onClick={() => void send()}
                 className="inline-flex items-center justify-center w-11 h-11 rounded-full bg-blue-600 text-white disabled:opacity-40"
               >

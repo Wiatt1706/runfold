@@ -605,7 +605,7 @@ export default function DesktopStudioApp() {
 
             <div className="flex items-center sm:gap-1 sm:ml-1 sm:border-l sm:border-slate-200 sm:pl-3">
               <button className="h-8 rounded-lg text-xs font-semibold px-2 text-slate-600 hover:bg-slate-100" title={t('切换至英文 · 刷新界面','Switch to Chinese · Reload')} onClick={switchLanguage}>{t('EN','中文')}</button>
-              <Tooltip>
+              {activeTab !== 'dashboard' && activeTab !== 'editor' && (<Tooltip>
                 <TooltipTrigger asChild>
                   <Button
                     variant="ghost"
@@ -618,7 +618,7 @@ export default function DesktopStudioApp() {
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>{t('极速语音命令胶囊 (Alt+Space)', 'Voice Spotlight (Alt+Space)')}</TooltipContent>
-              </Tooltip>
+              </Tooltip>)}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button

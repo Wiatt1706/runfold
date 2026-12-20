@@ -2156,14 +2156,21 @@ class WebSession:
         Cleanly return to `list_page` after finishing one card:
         - `close_new_tab`: close all extra tabs opened during this card (including tabs opened by child steps!)
         - `browser_back`: close any extra tabs opened during this card, then navigate `list_page` back
-        - `auto`: close any extra tabs opened during this card, AND if `list_page.url` changed (e.g. Douyin
-          `?modal_id=...` video overlay pushed onto history), automatically `go_back()` to restore the list!
+        - `auto`: close any extra tabs opened during this card, AND if `list_page.url` changed:
+          * Same-path modal overlay (e.g. `?modal_id=...` pushed via `replaceState` or `pushState`): first try
+            dismissing the overlay in-place via `Escape` (up to 2 presses for nested drawers) so SPA filters and
+            scroll position stay intact and `go_back()` never overshoots past the list page!
+          * If `go_back()` is needed and overshoots to a different path (classic `history.replaceState` trap),
+            automatically recover to `list_url_before` so the list loop never lands on the homepage and exits early!
         """
         if return_mode not in ("close_new_tab", "browser_back", "auto"):
-            return {"closed_tabs": 0, "went_back": False}
+            return {"closed_tabs": 0, "went_back": False, "dismissed_modal": False}
+
+        from urllib.parse import urlsplit
 
         closed_tabs = 0
         went_back = False
+        dismissed_modal = False
         extra_pages: list[Any] = []
         if self._context is not None and known_pages is not None:
             try:
@@ -2192,23 +2199,67 @@ class WebSession:
             except Exception:
                 self._page = list_page
 
-        need_back = return_mode == "browser_back"
-        if return_mode == "auto" and list_page is not None and list_url_before:
+        def _safe_url(pg: Any) -> str:
             try:
-                cur_u = list_page.url
-                if isinstance(cur_u, str) and cur_u and cur_u != list_url_before:
-                    need_back = True
+                u = pg.url
+                return u if isinstance(u, str) else ""
             except Exception:
-                pass
+                return ""
 
-        if need_back:
-            page = list_page if list_page is not None else self._ensure_page()
+        def _same_path(u1: str, u2: str) -> bool:
+            if not u1 or not u2:
+                return False
+            p1, p2 = urlsplit(u1), urlsplit(u2)
+            return (p1.scheme, p1.netloc, p1.path.rstrip("/")) == (p2.scheme, p2.netloc, p2.path.rstrip("/"))
+
+        page = list_page if list_page is not None else self._ensure_page()
+        cur_u = _safe_url(page) if page is not None else ""
+        url_changed = bool(list_url_before and cur_u and cur_u != list_url_before)
+        same_path_modal = bool(return_mode == "auto" and url_changed and _same_path(cur_u, list_url_before))
+
+        # 1) 同路径弹窗浮层（如 ?modal_id=...）：优先按 Escape 原地关闭，保留筛选条件与滚动位置，避免 replaceState 下 go_back 退回首页
+        if same_path_modal and page is not None:
+            kb = getattr(page, "keyboard", None)
+            if kb is not None and callable(getattr(kb, "press", None)):
+                for _ in range(2):
+                    try:
+                        kb.press("Escape")
+                    except Exception:
+                        break
+                    wait_end = time.monotonic() + 0.42
+                    while time.monotonic() < wait_end:
+                        now_u = _safe_url(page)
+                        if now_u and now_u != cur_u and _same_path(now_u, list_url_before):
+                            dismissed_modal = True
+                            cur_u = now_u
+                            break
+                        time.sleep(0.06)
+                    if dismissed_modal:
+                        self.wait_for_settled(page, timeout_ms=1500)
+                        break
+
+        need_back = return_mode == "browser_back"
+        if return_mode == "auto" and not dismissed_modal and list_url_before:
+            cur_u = _safe_url(page) if page is not None else ""
+            if cur_u and cur_u != list_url_before:
+                need_back = True
+
+        if need_back and page is not None:
             try:
                 page.go_back(wait_until="domcontentloaded", timeout=10000)
                 went_back = True
                 self.wait_for_settled(page, timeout_ms=2500)
             except Exception:
                 pass
+            # 防退过头保护：若站点用 history.replaceState 改写 URL，go_back() 会直接退回上一页（如首页），此处自动拉回原列表页
+            if return_mode == "auto" and list_url_before:
+                after_u = _safe_url(page)
+                if after_u and not _same_path(after_u, list_url_before):
+                    try:
+                        page.goto(list_url_before, wait_until="domcontentloaded", timeout=15000)
+                        self.wait_for_settled(page, timeout_ms=2500)
+                    except Exception:
+                        pass
             if list_page is not None:
                 try:
                     if not list_page.is_closed():
@@ -2218,7 +2269,7 @@ class WebSession:
                 except Exception:
                     pass
 
-        return {"closed_tabs": closed_tabs, "went_back": went_back}
+        return {"closed_tabs": closed_tabs, "went_back": went_back, "dismissed_modal": dismissed_modal}
 
     def switch_tab(
         self,

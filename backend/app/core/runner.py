@@ -967,7 +967,7 @@ class WorkflowRunner(StepExecutor):
             human_like=settings.human_like,
             mouse_speed=settings.mouse_speed,
         )
-        ai = AIBridge()
+        ai = AIBridge(token_budget=int(getattr(settings, "ai_token_budget", 0) or 0))
         ctx = ExecutionContext(
             "debug_step", merged, secrets_map, inp, vis, uia, web, ai, _log, dummy_stop,
             reserve_web_action=lambda: self._reserve_web_action(ctx, settings),
@@ -1206,7 +1206,7 @@ class WorkflowRunner(StepExecutor):
             human_like=settings.human_like,
             mouse_speed=settings.mouse_speed,
         )
-        ai = AIBridge()
+        ai = AIBridge(token_budget=int(getattr(settings, "ai_token_budget", 0) or 0))
 
         # A published run must never resolve a missing child against a mutable draft.
         resolve_workflow = (handle.frozen_workflows.get if handle.frozen_workflows is not None

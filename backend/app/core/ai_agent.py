@@ -139,12 +139,12 @@ def run_bounded_agent(
         ghost_cursor_cb=ghost_cursor_cb,
     )
     skill = None
-    if is_web and use_skill_cache and not success_criteria.strip():
+    if is_web and use_skill_cache:
         skill = WebSkill(effective_raw_goal, getattr(ctx, "vars", {}), cache_namespace)
         started = time.perf_counter()
         replay = skill.replay(ctx.web._ensure_page(), actions, web_frame, cap)
         timings["replay_ms"] = round((time.perf_counter() - started) * 1000, 2)
-        if replay is not None:
+        if replay is not None and (replay.get("success") or not success_criteria.strip()):
             log(replay["summary"], "success" if replay["success"] else "warn")
             return {**replay, "timings": timings}
 
@@ -212,6 +212,13 @@ def run_bounded_agent(
         step_idx = 0
         while step_idx < cap:
             step_idx += 1
+            # 大小模型自动分层路由：无截图的纯 DOM 结构决策且未停滞时，优先下沉到 fast_model（省 5~10 倍费用）
+            step_model = model
+            if not step_model and not data_url and stagnation == 0:
+                fast_m = getattr(ctx.ai, "fast_model", "")
+                if isinstance(fast_m, str) and fast_m.strip():
+                    step_model = fast_m.strip()
+
             ctx._stop_checker()
             started = time.perf_counter()
             if is_web:
@@ -311,6 +318,13 @@ def run_bounded_agent(
             if data_url:
                 prompt_parts.append({"type": "image_url", "image_url": {"url": data_url}})
 
+            # 大小模型自动分层路由：无截图的纯 DOM 结构决策且未停滞时，优先下沉到 fast_model（省 5~10 倍费用）
+            step_model = model
+            if not step_model and not data_url and stagnation == 0:
+                fast_m = getattr(ctx.ai, "fast_model", "")
+                if isinstance(fast_m, str) and fast_m.strip():
+                    step_model = fast_m.strip()
+
             ctx._stop_checker()
             started = time.perf_counter()
             if hud_fn:
@@ -346,7 +360,7 @@ def run_bounded_agent(
                         {"role": "user", "content": prompt_parts},
                     ],
                     _on_line,
-                    model=model,
+                    model=step_model,
                     use_vision=bool(data_url),
                     temperature=0.1,
                     timeout_sec=60.0,
@@ -368,7 +382,7 @@ def run_bounded_agent(
                     {"role": "user", "content": prompt_parts},
                 ],
                 tools=actions.tools,
-                model=model,
+                model=step_model,
                 use_vision=bool(data_url),
                 tool_choice="required" if step_idx < cap else "auto",
                 temperature=0.1,

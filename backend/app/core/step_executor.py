@@ -835,6 +835,22 @@ class StepExecutor(ABC):
                     raise ValueError("可靠消费需要至少一个已启用的循环子步骤")
                 single_pass = p.get("single_pass", True) is not False
                 seen_cycle_ids: Optional[set[str]] = set() if single_pass else None
+                empty_cooldown_min = max(0.0, float(p.get("empty_cooldown_min") or 0))
+                cache_scope = f"{workflow_id or 'wf'}:{pool_name}"
+                run_empty_keys: set[str] = set()
+                skipped_empty = 0
+
+                def _row_query_key(val: Any) -> str:
+                    if isinstance(val, dict):
+                        for v in val.values():
+                            s = str(v or "").strip()
+                            if s:
+                                return " ".join(s.lower().split())[:120]
+                        return ""
+                    return " ".join(str(val or "").strip().lower().split())[:120]
+
+                from app.core.trace_distiller import is_empty_query_cached, record_empty_query
+
                 before = ctx.pool.review_count
                 for idx in range(max_cap):
                     if handle:
@@ -845,22 +861,38 @@ class StepExecutor(ABC):
                         if item is None:
                             log_fn(f"📦 数据池「{pool_name}」无更多可用行（共 {iterations} 条）", "info", step.id, step.name)
                             break
-                        ctx.vars[item_var] = _maybe_parse_json_container(item["value"])
+                        parsed_row = _maybe_parse_json_container(item["value"])
+                        q_key = _row_query_key(parsed_row)
+                        if q_key and (
+                            q_key in run_empty_keys
+                            or (empty_cooldown_min > 0 and is_empty_query_cached(cache_scope, q_key, cooldown_sec=empty_cooldown_min * 60.0))
+                        ):
+                            skipped_empty += 1
+                            log_fn(f"⏭ 智能避重：「{q_key[:32]}」近期检索为空数据，跳过重复查询", "info", step.id, step.name)
+                            continue
+                        ctx.vars[item_var] = parsed_row
                         ctx.vars[f"{item_var}_id"] = item["id"]
                         ctx.vars[f"{item_var}_remaining"] = item["remaining"]
+                        ctx.vars["last_list_empty"] = False
                         sig = _run_one_iteration(idx, f"「{pool_name}」(余{item['remaining']})", item)
                         iterations += 1
+                        if sig == "ok" and ctx.vars.get("last_list_empty") is True and q_key:
+                            run_empty_keys.add(q_key)
+                            record_empty_query(cache_scope, q_key)
                         if sig == "break":
                             if reliable:
                                 ctx.pool.require_review()
                             break
                 reviews = ctx.pool.review_count - before
                 result = {"iterations": iterations, "failed_items": failed_items, "loop_mode": loop_mode}
+                if skipped_empty:
+                    result["skipped_empty"] = skipped_empty
                 if reviews:
                     log_fn(f"数据池循环执行 {iterations} 轮，{reviews} 行待核对，请在数据中心确认结果", "warn", step.id, step.name)
                     result["review_count"] = reviews
                 else:
-                    log_fn(f"✓ 数据池循环完成：共执行 {iterations} 轮" + (f"（跳过异常 {failed_items} 轮）" if failed_items else ""), "success", step.id, step.name)
+                    extra_skip = f"，空数据避重跳过 {skipped_empty} 轮" if skipped_empty else ""
+                    log_fn(f"✓ 数据池循环完成：共执行 {iterations} 轮" + (f"（跳过异常 {failed_items} 轮{extra_skip}）" if failed_items else (f"（{extra_skip.lstrip('，')}）" if extra_skip else "")), "success", step.id, step.name)
                 return result
 
             if loop_mode == "text_lines":

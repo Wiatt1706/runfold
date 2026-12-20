@@ -47,12 +47,16 @@ class WorkflowSettings(BaseModel):
     # before running, and safely re-trigger an idempotent UI predecessor if its effect hasn't materialized yet.
     step_coupling: bool = True
     step_coupling_retries: int = Field(default=2, ge=0, le=5)
+    # Hard per-run AI token budget (0 = unlimited). Prevents runaway LLM spend in loops.
+    ai_token_budget: int = Field(default=0, ge=0, le=5_000_000)
 
     def with_parent_web_limits(self, parent: WorkflowSettings) -> WorkflowSettings:
         limits = (parent.web_action_limit, self.web_action_limit)
+        budgets = (parent.ai_token_budget, self.ai_token_budget)
         return self.model_copy(update={
             "web_action_interval_ms": max(parent.web_action_interval_ms, self.web_action_interval_ms),
             "web_action_limit": min((n for n in limits if n), default=0),
+            "ai_token_budget": min((n for n in budgets if n), default=0),
             "web_stop_text": "\n".join(filter(None, (parent.web_stop_text, self.web_stop_text))),
             "interruption_rules": [*parent.interruption_rules, *self.interruption_rules],
             "assist_on_error": parent.assist_on_error or self.assist_on_error,

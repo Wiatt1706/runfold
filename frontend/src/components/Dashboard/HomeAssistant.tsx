@@ -1,14 +1,14 @@
-import { AssistantText } from '../ui/AssistantText'
+import { ChatHistory, useChatHistory } from '../ui/ChatHistory'
+import { useChatScroll } from '../ui/useChatScroll'
+import { CopyText } from '../ui/AssistantText'
 import { LiveReply, useReplyProgress } from '../ui/LiveReply'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowUpRight, Loader2, Plus, Square, Settings2, ListFilter, Globe, Timer, Sparkles, Database, Clock3 } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { ArrowDown, ArrowUpRight, Loader2, Pencil, Plus, Square, Settings2, ListFilter, Globe, Timer, Sparkles, Database, Clock3 } from 'lucide-react'
 import { FoldGlyph } from '../ui/FoldGlyph'
 import { api, type ArchitectResult } from '../../api/client'
 import type { Workflow, WorkflowStep } from '../../types'
 import { t } from '../../locale'
-import { VoiceMicButton, useVoiceAutoSend } from '../ui/VoiceMicButton'
-import { LiveVoiceBanner, LiveVoiceButton } from '../ui/LiveVoiceControls'
-import { useLiveVoice } from '../../hooks/useLiveVoice'
+import { VoiceMicButton, type VoiceState } from '../ui/VoiceMicButton'
 
 type Props = {
   children: ReactNode
@@ -18,7 +18,6 @@ type Props = {
   open: (id: string) => void
   run: (workflow: Workflow) => Promise<boolean>
 }
-type Turn = { user: string; assistant: string }
 const labels: Record<string,string> = {
   web_connect:'Connect browser', web_goto:'Open page', web_click:'Click element', web_input:'Fill field', web_wait:'Wait for element',
   web_extract:'Read text', window_activate:'Focus window', uia_click:'Click control', uia_set_text:'Set text',
@@ -41,70 +40,47 @@ function Preview({ steps }: { steps: WorkflowStep[] }) {
 }
 
 export function HomeAssistant({ children, workflows, refresh, open, run, configure }: Props) {
-  const [input, setInput] = useState('')
+  const history = useChatHistory('home')
+  const { id, turns, title } = history.current
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const input = drafts[id] || ''
+  function setInput(value: string) {
+    setDrafts(old => ({ ...old, [id]: value }))
+  }
   const stream = useReplyProgress()
-  const [turns, setTurns] = useState<Turn[]>([])
   const [architectRes, setArchitectRes] = useState<ArchitectResult>()
   const [matches, setMatches] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
   const [needsModel, setNeedsModel] = useState(false)
-  const [voiceAutoSend, toggleVoiceAutoSend] = useVoiceAutoSend()
+  const [voice, setVoice] = useState<VoiceState>('idle')
+  const locked = busy || voice !== 'idle'
   const composer = useRef<HTMLTextAreaElement>(null)
-  const log = useRef<HTMLDivElement>(null)
   const request = useRef<AbortController>()
-  const liveVoice = useLiveVoice({
-    onControl: evt => {
-      setError('')
-      setNeedsModel(false)
-      append(`[${t('语音控制', 'Voice control')}]`, evt.reply || t('已执行打断控制。', 'Voice control applied.'))
-    },
-    onResult: (res, userText) => {
-      setError('')
-      setNeedsModel(false)
-      setArchitectRes(res)
-      append(userText || `[${t('持续语音', 'Live voice')}]`, res.reply)
-      if (
-        res.artifacts?.created_tables?.length ||
-        res.artifacts?.created_workflows?.length ||
-        res.artifacts?.created_schedules?.length
-      ) {
-        void refresh()
-      }
-    },
-    onError: msg => {
-      setError(msg)
-      setNeedsModel(msg.includes('模型'))
-    },
-  })
-  const started = !!(turns.length || pending || error || architectRes || liveVoice.active)
+  const started = !!(turns.length || pending || architectRes)
+  const scroll = useChatScroll(started, id, !!pending)
   useEffect(() => () => request.current?.abort(), [])
-  useEffect(() => {
-    if (log.current) log.current.scrollTop = log.current.scrollHeight
-  }, [turns, busy, error, architectRes])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const box = composer.current
     if (box) {
       box.style.height = 'auto'
-      box.style.height = Math.min(140,box.scrollHeight) + 'px'
+      box.style.height = Math.min(140, box.scrollHeight) + 'px'
     }
   }, [input, started])
 
-  function reset() {
-    setTurns([])
+  function switchChat() {
     setArchitectRes(undefined)
     setMatches([])
-    setInput('')
     setError('')
     setNeedsModel(false)
-    composer.current?.focus()
+    requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
   }
-  function append(user: string, assistant: string) {
-    setTurns(old => [...old, { user, assistant }])
-  }
+  const historyButton = <ChatHistory history={history} disabled={locked} onSwitch={switchChat}/>
+  const append = history.append
+
   async function send(text = input.trim()) {
-    if (!text || busy) return
+    if (!text || locked || request.current) return
     setError('')
     setNeedsModel(false)
     setInput('')
@@ -113,8 +89,7 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
     const controller = new AbortController()
     request.current = controller
     try {
-      const history = turns.slice(-4)
-      const res = await api.architectWorkspace(text, history, controller.signal, true, { home: true }, undefined, stream.update)
+      const res = await api.architectWorkspace(text, turns, controller.signal, true, { home: true }, undefined, stream.update)
       if (controller.signal.aborted) { setInput(text); return }
       setMatches([])
       if (typeof res.run_name === 'string') {
@@ -130,7 +105,7 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
       setArchitectRes(res)
       append(text, res.reply)
       if (res.artifacts.created_tables.length || res.artifacts.created_workflows.length || res.artifacts.created_schedules.length) {
-        await refresh()
+        void refresh().catch(() => setError(t('内容已创建，刷新列表失败。', 'Created successfully, but the list could not refresh.')))
       }
     } catch (e: any) {
       setInput(text)
@@ -138,10 +113,11 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
       if (!controller.signal.aborted) setError(e.status === 409 ? t(e.message,'Connect an AI model for this request, or try a local example.') :
         e.status === 502 ? t(e.message,'The model did not respond. Check your settings and try again.') : e.message)
     } finally {
+      request.current = undefined
       stream.clear()
       setPending('')
       setBusy(false)
-      requestAnimationFrame(() => composer.current?.focus())
+      requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
     }
   }
 
@@ -189,8 +165,15 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
   }
 
   return <section className="chat" data-started={started}>
-    {started ? <div className="chat-top"><img src="./wordmark.svg" alt="Runfold" width="78"/>
-      <button onClick={reset} disabled={busy}><Plus/>{t('新对话','New chat')}</button></div> :
+    {started ? <div className="chat-top">
+      <div className="thread-title"><img src="./icon.svg" alt="Runfold"/>
+        <strong title={title || pending}>{title || pending}</strong>
+      </div>
+      {historyButton}
+      <button className="new-chat" onClick={() => { history.select(); switchChat() }} disabled={locked}>
+        <Plus/>{t('新对话','New chat')}
+      </button>
+    </div> :
       <div className="welcome">
         <div className="welcome-art" aria-hidden="true">
           <svg viewBox="0 0 356 120" fill="none">
@@ -205,151 +188,157 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
         <h1>{t('今天想自动化什么？','What would you like to automate?')}</h1>
         <p>{t('用一句话描述任务，生成可编辑的流程。','Describe a task to turn it into an editable workflow.')}</p>
       </div>}
-    {started && <div className="thread" ref={log} role="log">
-      {turns.map(({user,assistant},i) => <div key={i}>
-        <p className="bubble">{user}</p><div className="reply"><img src="./icon.svg" alt="Runfold"/><AssistantText value={assistant}/></div>
-      </div>)}
-      {architectRes && (architectRes.workflow || architectRes.execution || architectRes.persist_suggestion || architectRes.artifacts.created_tables.length > 0 || architectRes.artifacts.created_workflows.length > 0 || architectRes.artifacts.planned_schedules.length > 0) && (
-        <div className="plan glass">
-          <small>{architectRes.execution ? t('即时执行回执', 'Live execution') : architectRes.source === 'local' ? t('本地快速方案', 'Local plan') : t('AI 助手方案', 'AI plan')}</small>
-          {architectRes.execution && (
-            <div className="rounded-lg border border-slate-200 bg-white/80 p-2.5 text-xs space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={`px-2 py-0.5 rounded-full font-medium ${architectRes.execution.success ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
-                  {architectRes.execution.success ? t('执行完成', 'Completed') : architectRes.execution.needs_review ? t('结果待核对', 'Needs review') : t('未完成', 'Incomplete')}
-                </span>
-                <span className="text-slate-600">{architectRes.execution.steps_used} {t('步', 'steps')}</span>
-                <span className="text-slate-500">
-                  {t(`结构直达 ${architectRes.execution.structure_only_steps} 步 / 视觉截图 ${architectRes.execution.vision_frames_used} 帧`,
-                    `${architectRes.execution.structure_only_steps} structure-only / ${architectRes.execution.vision_frames_used} vision`)}
-                </span>
+    {started && <div className="thread-frame">
+      <div className="thread" ref={scroll.panel} role="log" aria-label={t('对话内容','Conversation')}>
+        <div ref={scroll.content} key={id}>
+          {(pending ? [...turns, { user: pending, assistant: '' }] : turns).map(({user,assistant},i) => {
+            const live = i === turns.length
+            return <div className="exchange" key={i}>
+              <div className="user-message">
+                {!live && <button aria-label={t('重新编辑问题','Edit prompt')} title={t('重新编辑问题','Edit prompt')}
+                  disabled={locked || !!input} onClick={() => {
+                    setInput(user)
+                    composer.current?.focus({ preventScroll: true })
+                  }}><Pencil/></button>}
+                <p className="bubble">{user}</p>
               </div>
-              {architectRes.execution.action_trace.length > 0 && (
-                <div className="text-[11px] text-slate-600">
-                  {architectRes.execution.action_trace.slice(-4).map(a => `${a.step}.${a.tool}${a.ok ? '' : '✕'}`).join(' → ')}
+              <div className="reply">
+                <img src="./icon.svg" alt="Runfold"/>
+                <div className="answer">
+                  <LiveReply progress={live ? stream.progress : undefined} answer={live ? undefined : assistant}/>
+                  {!live && <div className="answer-actions"><CopyText value={assistant} label={t('复制回复','Copy reply')}/></div>}
+                </div>
+              </div>
+            </div>
+          })}
+          {!pending && architectRes && (architectRes.workflow || architectRes.execution || architectRes.persist_suggestion || architectRes.artifacts.created_tables.length > 0 || architectRes.artifacts.created_workflows.length > 0 || architectRes.artifacts.planned_schedules.length > 0) && (
+            <div className="plan glass">
+              <small>{architectRes.execution ? t('即时执行回执', 'Live execution') : architectRes.source === 'local' ? t('本地快速方案', 'Local plan') : t('AI 助手方案', 'AI plan')}</small>
+              {architectRes.execution && (
+                <div className="rounded-lg border border-slate-200 bg-white/80 p-2.5 text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`px-2 py-0.5 rounded-full font-medium ${architectRes.execution.success ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+                      {architectRes.execution.success ? t('执行完成', 'Completed') : architectRes.execution.needs_review ? t('结果待核对', 'Needs review') : t('未完成', 'Incomplete')}
+                    </span>
+                    <span className="text-slate-600">{architectRes.execution.steps_used} {t('步', 'steps')}</span>
+                    <span className="text-slate-500">
+                      {t(`结构直达 ${architectRes.execution.structure_only_steps} 步 / 视觉截图 ${architectRes.execution.vision_frames_used} 帧`,
+                        `${architectRes.execution.structure_only_steps} structure-only / ${architectRes.execution.vision_frames_used} vision`)}
+                    </span>
+                  </div>
+                  {architectRes.execution.action_trace.length > 0 && (
+                    <div className="text-[11px] text-slate-600">
+                      {architectRes.execution.action_trace.slice(-4).map(a => `${a.step}.${a.tool}${a.ok ? '' : '✕'}`).join(' → ')}
+                    </div>
+                  )}
+                </div>
+              )}
+              {architectRes.artifacts.created_tables.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {architectRes.artifacts.created_tables.map(tb => (
+                    <span key={tb.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      <Database size={12} />已建多维表：{tb.name} ({tb.row_count}行)
+                    </span>
+                  ))}
+                </div>
+              )}
+              {architectRes.artifacts.created_workflows.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {architectRes.artifacts.created_workflows.map(sw => (
+                    <button key={sw.id} type="button" onClick={() => open(sw.id)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100">
+                      <Sparkles size={12} />子流程：{sw.name} ({sw.step_count}步)
+                    </button>
+                  ))}
+                </div>
+              )}
+              {architectRes.artifacts.planned_schedules.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {architectRes.artifacts.planned_schedules.map((sch, idx) => (
+                    <span key={idx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
+                      <Clock3 size={12} />定时规则：{sch.name} ({sch.cron_expr || `${sch.interval_seconds}s`})
+                    </span>
+                  ))}
+                </div>
+              )}
+              {architectRes.workflow && (
+                <>
+                  <input
+                    aria-label={t('流程名称','Workflow name')}
+                    maxLength={48}
+                    value={architectRes.workflow.name}
+                    onChange={e => setArchitectRes({ ...architectRes, workflow: { ...architectRes.workflow!, name: e.target.value } })}
+                  />
+                  <Preview steps={architectRes.workflow.steps} />
+                  <button className="primary" disabled={locked || !architectRes.workflow.name.trim()} onClick={() => void saveArchitectResult()}>
+                    {t('保存并进入编辑器','Save and open editor')}<ArrowUpRight/>
+                  </button>
+                </>
+              )}
+              {!architectRes.workflow && architectRes.persist_suggestion && (
+                <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-2.5 text-xs space-y-2">
+                  <div className="text-blue-900 font-medium">
+                    {t(`可将刚才的操作沉淀为「${architectRes.persist_suggestion.name}」以便以后复用或定时`,
+                      `Save "${architectRes.persist_suggestion.name}" as a reusable workflow?`)}
+                  </div>
+                  <button className="primary" disabled={locked} onClick={() => void saveArchitectResult(architectRes.persist_suggestion)}>
+                    {t('沉淀为可复用流程','Save as reusable workflow')}<ArrowUpRight/>
+                  </button>
                 </div>
               )}
             </div>
           )}
-          {architectRes.artifacts.created_tables.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 text-xs">
-              {architectRes.artifacts.created_tables.map(tb => (
-                <span key={tb.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  <Database size={12} />已建多维表：{tb.name} ({tb.row_count}行)
-                </span>
-              ))}
-            </div>
-          )}
-          {architectRes.artifacts.created_workflows.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 text-xs">
-              {architectRes.artifacts.created_workflows.map(sw => (
-                <button key={sw.id} type="button" onClick={() => open(sw.id)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100">
-                  <Sparkles size={12} />子流程：{sw.name} ({sw.step_count}步)
-                </button>
-              ))}
-            </div>
-          )}
-          {architectRes.artifacts.planned_schedules.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 text-xs">
-              {architectRes.artifacts.planned_schedules.map((sch, idx) => (
-                <span key={idx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
-                  <Clock3 size={12} />定时规则：{sch.name} ({sch.cron_expr || `${sch.interval_seconds}s`})
-                </span>
-              ))}
-            </div>
-          )}
-          {architectRes.workflow && (
-            <>
-              <input
-                aria-label={t('流程名称','Workflow name')}
-                maxLength={48}
-                value={architectRes.workflow.name}
-                onChange={e => setArchitectRes({ ...architectRes, workflow: { ...architectRes.workflow!, name: e.target.value } })}
-              />
-              <Preview steps={architectRes.workflow.steps} />
-              <button className="primary" disabled={busy || !architectRes.workflow.name.trim()} onClick={() => void saveArchitectResult()}>
-                {t('保存并进入编辑器','Save and open editor')}<ArrowUpRight/>
-              </button>
-            </>
-          )}
-          {!architectRes.workflow && architectRes.persist_suggestion && (
-            <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-2.5 text-xs space-y-2">
-              <div className="text-blue-900 font-medium">
-                {t(`可将刚才的操作沉淀为「${architectRes.persist_suggestion.name}」以便以后复用或定时`,
-                  `Save "${architectRes.persist_suggestion.name}" as a reusable workflow?`)}
-              </div>
-              <button className="primary" disabled={busy} onClick={() => void saveArchitectResult(architectRes.persist_suggestion)}>
-                {t('沉淀为可复用流程','Save as reusable workflow')}<ArrowUpRight/>
-              </button>
-            </div>
-          )}
+          {!pending && workflows.filter(w => matches.includes(w.id)).map(w => <div key={w.id} className="match glass">
+            <button onClick={() => open(w.id)}>{w.name}<ArrowUpRight/></button>
+            <button className="primary" disabled={locked} onClick={() => launch(w)}>{t('确认运行','Confirm run')}</button>
+          </div>)}
+          {!pending && busy && <div role="status" className="reply"><Loader2 className="animate-spin"/>{t('处理中…','Working…')}</div>}
         </div>
-      )}
-      {workflows.filter(w => matches.includes(w.id)).map(w => <div key={w.id} className="match glass">
-        <button onClick={() => open(w.id)}>{w.name}<ArrowUpRight/></button>
-        <button className="primary" disabled={busy} onClick={() => launch(w)}>{t('确认运行','Confirm run')}</button>
-      </div>)}
-      {pending && <p className="bubble">{pending}</p>}
-      {pending ? <div className="reply"><img src="./icon.svg" alt="Runfold"/><LiveReply progress={stream.progress}/></div> :
-        busy && <div role="status" className="reply"><Loader2 className="animate-spin"/>{t('处理中…','Working…')}</div>}
-      {error && <div role="alert">{error} {needsModel && <button onClick={configure}>{t('配置 AI 模型','Configure AI')}</button>}</div>}
-    </div>}
-    {!started && error && (
-      <div role="alert" className="mb-2 rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700 flex items-center justify-between gap-2">
-        <span>{error}</span>
-        {needsModel && <button onClick={configure} className="underline shrink-0">{t('配置 AI 模型','Configure AI')}</button>}
       </div>
-    )}
-    <LiveVoiceBanner live={liveVoice} />
+      {scroll.paused && <button className="back-latest" onClick={scroll.latest}><ArrowDown/>{t('回到最新','Jump to latest')}</button>}
+    </div>}
+    {history.failed && <p role="status" className="chat-warning">{t('浏览器存储不可用，部分对话可能无法保存。','Browser storage unavailable. Some chats may not be saved.')}</p>}
+    {error && <div role="alert" className="chat-error">
+      <span>{error}</span>
+      {needsModel && <button onClick={configure}>{t('配置 AI 模型','Configure AI')}</button>}
+    </div>}
     <div className="composer glass">
       <textarea ref={composer} aria-label={t('描述流程','Describe a task')} rows={1} value={input} disabled={busy} maxLength={1600}
-        placeholder={t('例如，每天上午 9 点把昨天的订单汇总成表格…','For example, summarize yesterday’s orders at 9 AM…')}
+        placeholder={started ? t('继续提问或补充任务细节…', 'Ask a follow-up or add details…') : t('例如，每天上午 9 点把昨天的订单汇总成表格…','For example, summarize yesterday’s orders at 9 AM…')}
         onChange={e => setInput(e.target.value)} onKeyDown={e => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send() }
         }}/>
       <div>
-        <button className="model-settings" aria-label={t('模型设置','Model settings')} title={t('模型设置','Model settings')} onClick={configure}><Settings2/><span>{t('模型设置','Model settings')}</span></button>
+        <div className="chat-options">
+          <button disabled={locked} className="model-settings" aria-label={t('模型设置','Model settings')} title={t('模型设置','Model settings')} onClick={configure}><Settings2/><span>{t('模型设置','Model settings')}</span></button>
+          {!started && historyButton}
+        </div>
         <div className="voice-tools">
-          <LiveVoiceButton live={liveVoice} disabled={busy} />
-          <button
-            type="button"
-            onClick={toggleVoiceAutoSend}
-            aria-pressed={voiceAutoSend}
-            title={t('开启后语音识别完成将自动发送执行', 'Automatically send right after voice capture')}
-            className={`h-7 px-2 rounded-lg text-[11px] border transition ${
-              voiceAutoSend
-                ? 'bg-blue-50 text-blue-700 border-blue-200 font-medium'
-                : 'text-slate-500 border-transparent hover:bg-slate-100'
-            }`}
-          >
-            {t('语音直发', 'Auto-send')}
-          </button>
+          {input.length >= 1400 && <small>{input.length}/1600</small>}
           <VoiceMicButton
             compact
             disabled={busy}
+            onStateChange={setVoice}
             onTranscript={text => {
-              const merged = input.trim() ? `${input.trim()} ${text}` : text
-              if (voiceAutoSend) {
-                void send(merged)
-              } else {
-                setInput(merged)
-              }
+              const merged = [composer.current?.value.trim(), text].filter(Boolean).join(' ')
+              setInput(merged.slice(0, 1600))
+              setError(merged.length > 1600 ? t('仅保留前 1600 字，请分段输入。', 'Only the first 1,600 characters fit. Please split the message.') : '')
+              composer.current?.focus()
             }}
-            onError={msg => setError(msg)}
+            onError={msg => { setError(msg); setNeedsModel(false) }}
           />
           {pending ? <button className="send" aria-label={t('取消','Cancel')} onClick={() => request.current?.abort()}><Square fill="currentColor"/></button> :
-            <button className="send" aria-label={t('发送','Send')} title={t('发送 (Enter)','Send (Enter)')} onClick={() => send()} disabled={busy || !input.trim()}><FoldGlyph/></button>}
+            <button className="send" aria-label={t('发送','Send')} title={t('发送 (Enter)','Send (Enter)')} onClick={() => send()} disabled={locked || !input.trim()}><FoldGlyph/></button>}
         </div>
       </div>
     </div>
     {!started && <>
       <div className="examples">
         <span>{t('试一试','Try')}</span>
-        <button onClick={() => send(t('打开 https://example.com 并记录第一个标题','Open https://example.com and log the first heading'))}><Globe/>{t('提取网页标题','Extract a heading')}</button>
-        <button onClick={() => send(t('等待 2 秒，然后输出日志：完成','Wait 2 seconds, then log: Done'))}><Timer/>{t('等待并记录结果','Wait and log')}</button>
-        <button onClick={() => send(t('帮我建一个二手车车型和话术的多维表，并生成每天9点自动在抖音搜今日用户发私信的工作流','Create a used-car table and daily workflow'))}><Sparkles/>{t('定时搜客与建表','Plan lead capture')}</button>
-        <button onClick={() => send(t('运行流程','List workflows'))}><ListFilter/>{t('查找流程','Find a workflow')}</button>
+        <button disabled={locked} onClick={() => send(t('打开 https://example.com 并记录第一个标题','Open https://example.com and log the first heading'))}><Globe/>{t('提取网页标题','Extract a heading')}</button>
+        <button disabled={locked} onClick={() => send(t('等待 2 秒，然后输出日志：完成','Wait 2 seconds, then log: Done'))}><Timer/>{t('等待并记录结果','Wait and log')}</button>
+        <button disabled={locked} onClick={() => send(t('设计一个每天上午 9 点汇总订单的流程，先列出需要确认的数据来源和字段','Plan a daily order summary at 9 AM. Ask about data sources and fields first.'))}><Sparkles/>{t('规划每日汇总','Plan a daily report')}</button>
+        <button disabled={locked} onClick={() => send(t('运行流程','List workflows'))}><ListFilter/>{t('查找流程','Find a workflow')}</button>
       </div>
       {children}
     </>}

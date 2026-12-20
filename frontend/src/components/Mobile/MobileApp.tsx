@@ -155,7 +155,7 @@ export function MobileApp() {
     switch (page.tab) {
       case 'monitor': return <MobileMonitor desktop={desktop} device={device} actions={actions} open={openWorkflow}
           inbox={run => switchTab('approvals','assist:' + run.run_id)}/>
-      case 'ai': return <MobileAI host={host} device={device} actions={actions}
+      case 'ai': return <MobileAI key={host.baseUrl} host={host} device={device} actions={actions}
           openWorkflow={openWorkflow} onTakeOver={() => setRemote({run:desktopJob})}/>
       case 'approvals': return <>
         <MobileInbox device={device} actions={actions} focus={page.focus}

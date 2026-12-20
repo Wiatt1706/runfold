@@ -32,6 +32,7 @@ export interface WorkflowSettings {
   smart_pacing?: boolean
   step_coupling?: boolean
   step_coupling_retries?: number
+  ai_token_budget?: number
 }
 
 export type EditorCommand =

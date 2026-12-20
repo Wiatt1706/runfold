@@ -805,6 +805,15 @@ export function ListFields({
           {form.number('max_items', '最多处理 (含失败)', 30, { min: 0, max: 500 })}
           {form.text('item_var', '摘要变量名', 'card_text')}
         </div>
+        {(p.source_mode || 'web_cards') === 'web_cards' && (
+          <div className="p-2.5 rounded-xl bg-[#fafafa] border border-[#eceef2] space-y-2">
+            <div className="text-[11px] font-medium text-[#52525b]">跨日去重台账（可选 · 定时防重复触达）</div>
+            <div className="grid grid-cols-2 gap-2">
+              {form.text('dedupe_pool', '去重数据池名称', '', { placeholder: '如：已触达线索' })}
+              {form.text('dedupe_field', '唯一键字段', 'item_key', { placeholder: 'item_key' })}
+            </div>
+          </div>
+        )}
       </details>
     </div>
   )

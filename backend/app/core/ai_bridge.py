@@ -55,7 +55,7 @@ class AIBridge:
     """OpenAI-compatible LLM & Vision bridge for Digital Employee reasoning and visual locating."""
 
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "", vision_model: str = "",
-                 fast_model: str = "", *, stream: ChatStream | None = None) -> None:
+                 fast_model: str = "", *, stream: ChatStream | None = None, token_budget: int = 0) -> None:
         self.stream = stream
         cfg = db.get_global_config()
         self.base_url = (base_url or cfg.ai_base_url or "https://api.openai.com/v1").rstrip("/")
@@ -64,8 +64,15 @@ class AIBridge:
         self.vision_model = vision_model or cfg.ai_vision_model or self.model
         raw_fast = fast_model or getattr(cfg, "ai_fast_model", "")
         self.fast_model = raw_fast.strip() if isinstance(raw_fast, str) and raw_fast.strip() else self.model
+        self.token_budget = max(0, int(token_budget or 0))
         # One bridge per worker, shared with its subworkflows and SDK calls.
         self.reported_tokens: int | None = 0
+
+    def _check_token_budget(self) -> None:
+        if self.token_budget > 0 and self.reported_tokens is not None and self.reported_tokens >= self.token_budget:
+            raise RuntimeError(
+                f"已触发单次运行 AI Token 预算熔断（已用 {self.reported_tokens} / 上限 {self.token_budget}），已自动停止以节省开支"
+            )
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -97,6 +104,7 @@ class AIBridge:
         return False
 
     def _post_model(self, endpoint: str, payload: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
+        self._check_token_budget()
         try:
             if self.stream:
                 try:
@@ -131,6 +139,7 @@ class AIBridge:
         max_tokens: Optional[int] = 800,
     ) -> dict[str, Any]:
         """Stream compact JSON-line actions from model content deltas and dispatch per newline."""
+        self._check_token_budget()
         has_img = use_vision or self._has_image_content(messages)
         self._ensure_configured(vision=has_img)
         chosen_model = model or (self.vision_model if has_img else self.model)

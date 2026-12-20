@@ -832,3 +832,369 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertTrue(res["already_satisfied"])
         self.assertEqual(res["attempts_used"], 0)
         avatar_btn.click.assert_not_called()
+
+    def test_return_to_list_page_dismisses_same_path_modal_via_escape_and_guards_replace_state_overshoot(self):
+        # Case 1: Same-path modal (?modal_id=...) closed in-place by Escape without calling go_back()
+        w = WebSession(stealth_level="off", human_level="off")
+        list_url = "https://www.douyin.com/jingxuan/search/22%E5%B9%B4%E6%9C%AC%E7%94%B0%E6%80%9D%E5%9F%9F?type=general"
+        modal_url = list_url + "&modal_id=7302303701010500873"
+        list_page = Mock(url=modal_url)
+        list_page.is_closed.return_value = False
+        list_page.keyboard = Mock()
+        list_page.keyboard.press.side_effect = lambda key: setattr(list_page, "url", list_url) if key == "Escape" else None
+        extra_tab = Mock(url="https://www.douyin.com/user/MS4w_author")
+        extra_tab.is_closed.return_value = False
+
+        w._context = Mock(pages=[list_page, extra_tab])
+        w._page = extra_tab
+        w.wait_for_settled = Mock()
+
+        res = w.return_to_list_page(
+            list_page,
+            return_mode="auto",
+            known_pages={list_page},
+            list_url_before=list_url,
+        )
+        self.assertEqual(res["closed_tabs"], 1)
+        self.assertTrue(res["dismissed_modal"])
+        self.assertFalse(res["went_back"])
+        list_page.go_back.assert_not_called()
+        self.assertEqual(list_page.url, list_url)
+
+        # Case 2: If Escape doesn't dismiss and go_back() overshoots to homepage (replaceState), auto-recover to list_url
+        list_page2 = Mock(url=modal_url)
+        list_page2.is_closed.return_value = False
+        list_page2.keyboard = Mock()
+        list_page2.go_back.side_effect = lambda **_kw: setattr(list_page2, "url", "https://www.douyin.com/")
+        list_page2.goto.side_effect = lambda u, **_kw: setattr(list_page2, "url", u)
+        w._context = Mock(pages=[list_page2])
+        w._page = list_page2
+
+        res2 = w.return_to_list_page(
+            list_page2,
+            return_mode="auto",
+            known_pages={list_page2},
+            list_url_before=list_url,
+        )
+        self.assertTrue(res2["went_back"])
+        list_page2.goto.assert_called_once_with(list_url, wait_until="domcontentloaded", timeout=15000)
+        self.assertEqual(list_page2.url, list_url)
+
+    def test_code_sync_roundtrips_precondition_input_candidates_and_approval_on_reject(self):
+        steps = [
+            WorkflowStep(
+                type="web_click",
+                params={
+                    "selector": 'button:has-text("私信")',
+                    "selector_candidates": ['span:text-is("私信")'],
+                    "until_selector": 'div[contenteditable="true"]',
+                    "until_state": "visible",
+                    "until_timeout_ms": 2400,
+                    "until_attempts": 3,
+                    "precondition": {"kind": "web_url", "value": "/user/MS4w", "timeout_sec": 10, "on_fail": "retry_prev"},
+                },
+            ),
+            WorkflowStep(
+                type="web_input",
+                params={
+                    "selector": '[data-e2e="im-input"] [contenteditable="true"]',
+                    "selector_candidates": ['div[contenteditable="true"]'],
+                    "text": "{{loops.0.row.script}}",
+                    "input_mode": "type",
+                    "clear_before": True,
+                    "press_enter": False,
+                    "precondition": {"kind": "web_url", "value": "/user/MS4w", "timeout_sec": 6, "on_fail": "fail"},
+                },
+            ),
+            WorkflowStep(
+                type="human_approval",
+                params={
+                    "title": "确认发送？",
+                    "prompt": "拒绝跳过",
+                    "approval_type": "confirm",
+                    "capture_mode": "full_screen",
+                    "on_reject": "skip_item",
+                    "save_to": "dm_ok",
+                },
+            ),
+        ]
+        py = steps_to_python(steps)
+        ok, parsed, err, _ = python_to_steps(py, [])
+        self.assertTrue(ok, err)
+        self.assertEqual(parsed[0].params["precondition"]["value"], "/user/MS4w")
+        self.assertEqual(parsed[1].params["selector_candidates"], ['div[contenteditable="true"]'])
+        self.assertEqual(parsed[1].params["precondition"]["on_fail"], "fail")
+        self.assertEqual(parsed[2].params["on_reject"], "skip_item")
+
+    def test_architect_compile_audit_enforces_no_ai_and_flags_weak_patterns(self):
+        from app.core.ai_tools import ArchitectToolkit
+
+        # 1) Explicit no-AI user request must reject compiled workflow containing ctx.ai.agent
+        kit_no_ai = ArchitectToolkit(allow_mutations=False, user_prompt="希望不使用AI步骤完成抖音双层循环私信")
+        bad_ai = kit_no_ai.execute(
+            "compile_workflow_script",
+            {
+                "name": "错误含AI流程",
+                "python_code": "ctx.web.connect(mode='cdp')\nctx.vars['r'] = ctx.ai.agent('去私信', scope='web')\n",
+            },
+        )
+        self.assertFalse(bad_ai["ok"])
+        self.assertIn("不使用 AI 步骤", bad_ai["error"])
+
+        # 2) Weak deterministic draft triggers actionable architecture_warnings
+        weak_code = (
+            "ctx.web.connect(mode='cdp')\n"
+            "if ctx.check_web('#login-panel'):\n"
+            "    ctx.vars['ok'] = ctx.approval.request(title='登录', approval_type='remote_takeover')\n"
+            "for card in ctx.iter_list(source_mode='web_cards', selector='.card', max_items=5):\n"
+            "    ctx.web.click('a.one, a.two, a.three')\n"
+            "    ctx.vars['dm'] = ctx.approval.request(title='确认发送', approval_type='confirm')\n"
+        )
+        weak_res = kit_no_ai.execute("compile_workflow_script", {"name": "待加固流程", "python_code": weak_code})
+        self.assertTrue(weak_res["ok"])
+        warns = "\n".join(weak_res.get("architecture_warnings") or [])
+        self.assertIn("return_mode='auto'", warns)
+        self.assertIn("match_mode='visible'", warns)
+        self.assertIn("selector_candidates", warns)
+        self.assertIn("on_reject='skip_item'", warns)
+
+        # 3) Clean high-coupling deterministic workflow passes with zero warnings
+        clean_code = (
+            "ctx.web.connect(mode='cdp')\n"
+            "if ctx.check_web('#login-panel', match_mode='visible', wait_ms=2500):\n"
+            "    ctx.vars['ok'] = ctx.approval.request(title='登录', approval_type='remote_takeover', on_reject='skip_remaining')\n"
+            "for card in ctx.iter_list(source_mode='web_cards', selector='.card', max_items=5, return_mode='auto'):\n"
+            "    ctx.web.click('a.author', selector_candidates=['a.author-fallback'], until_selector='div[contenteditable=\"true\"]')\n"
+            "    ctx.vars['dm'] = ctx.approval.request(title='确认发送', approval_type='confirm', on_reject='skip_item')\n"
+        )
+        clean_res = kit_no_ai.execute("compile_workflow_script", {"name": "高耦合零AI流程", "python_code": clean_code})
+        self.assertTrue(clean_res["ok"])
+        self.assertNotIn("architecture_warnings", clean_res)
+
+    def test_execute_trace_distillation_and_live_inspect_available_in_draft_mode(self):
+        from app.core.ai_tools import ArchitectToolkit
+        from app.core.trace_distiller import record_execution_trace
+
+        # 1) Direct control trace is distilled to pure deterministic zero-AI SDK steps
+        entry = record_execution_trace(
+            goal="在抖音搜索22年本田思域并点开第一条",
+            scope="web",
+            url="https://www.douyin.com/",
+            window_title="Chrome",
+            res={
+                "success": True,
+                "steps_used": 3,
+                "action_trace": [
+                    {"tool": "web_input", "args": {"selector": '[data-e2e="searchbar-input"]', "text": "22年本田思域", "press_enter": True}},
+                    {"tool": "web_click", "args": {"selector": 'span:text-is("筛选")', "action": "hover", "until_selector": 'span:text-is("一天内")'}},
+                    {"tool": "web_click", "args": {"selector": 'span:text-is("一天内")'}},
+                ],
+            },
+        )
+        self.assertEqual(entry["deterministic_steps"], 4)
+        self.assertNotIn("ctx.ai.agent", entry["distilled_python"])
+        self.assertIn("until_selector", entry["distilled_python"])
+
+        # 2) Both `inspect_live_page` and `get_recent_execution_trace` are available in read-only Runo draft_mode
+        kit_draft = ArchitectToolkit(allow_mutations=False, draft_mode=True)
+        tool_names = {t["function"]["name"] for t in kit_draft.tools}
+        self.assertIn("inspect_live_page", tool_names)
+        self.assertIn("get_recent_execution_trace", tool_names)
+
+        tr = kit_draft.execute("get_recent_execution_trace", {"limit": 2})
+        self.assertTrue(tr["ok"])
+        self.assertGreaterEqual(tr["count"], 1)
+        self.assertEqual(tr["traces"][0]["id"], entry["id"])
+
+        # 3) Distilled code compiles cleanly to deterministic visual steps
+        comp = kit_draft.execute(
+            "compile_workflow_script",
+            {"name": "蒸馏确定性流程", "python_code": entry["distilled_python"]},
+        )
+        self.assertTrue(comp["ok"], comp.get("error"))
+        self.assertNotIn("ai_agent", comp["step_types"])
+
+    def test_empty_search_result_avoids_duplicate_queries_within_run_and_cooldown(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from app import database
+        from app.core.runner import WorkflowRunner
+        from app.core.script_sdk import ExecutionContext
+        from app.core.trace_distiller import clear_empty_query_cache
+        from app.models import DataPoolCreate, WorkflowSettings
+
+        clear_empty_query_cache()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            with (
+                patch.object(database, "DB_PATH", tmp / "empty_avoid.db"),
+                patch.object(database, "SECRET_KEY_PATH", tmp / "key"),
+            ):
+                test_db = database.Database()
+                try:
+                    test_db.create_pool(
+                        DataPoolCreate(
+                            name="冷门车型清单",
+                            mode="cycle",
+                            initial_items=[
+                                {"car_model": "不存在的冷门车A"},
+                                {"car_model": "不存在的冷门车A"},  # duplicate empty keyword in same run
+                                {"car_model": "有结果的车型B"},
+                            ],
+                        )
+                    )
+                    with patch("app.core.script_sdk.db", test_db):
+                        searched: list[str] = []
+                        page = Mock(url="https://www.douyin.com/jingxuan/search/demo")
+                        page.is_closed.return_value = False
+                        page.frames = []
+                        page.main_frame = Mock()
+                        w = WebSession(stealth_level="off", human_level="off")
+                        w._page = page
+                        w._context = Mock(pages=[page])
+                        w.park_mouse_neutral = Mock()
+
+                        def fake_query_items(_sel):
+                            kw = searched[-1] if searched else ""
+                            if "不存在" in kw:
+                                return []  # empty search result!
+                            return [
+                                {
+                                    "index": 0, "dom_index": 0, "uid": "u0", "text": "视频1",
+                                    "href": "", "did": "v1", "attrs": {}, "visible": True,
+                                    "left": 10, "top": 10, "width": 100, "height": 100, "fingerprint": "fp_v1",
+                                }
+                            ]
+
+                        w.query_list_items = Mock(side_effect=fake_query_items)
+                        w.click_nth = Mock(return_value={"index": 0, "opened_new_tab": False, "url": page.url})
+                        w.goto = Mock(side_effect=lambda url="", **_k: searched.append(url) or {"url": url, "title": ""})
+
+                        steps = [
+                            WorkflowStep(
+                                type="loop",
+                                params={
+                                    "loop_mode": "data_pool",
+                                    "pool_name": "冷门车型清单",
+                                    "single_pass": True,
+                                    "empty_cooldown_min": 30,
+                                    "item_var": "row",
+                                    "max_items": 10,
+                                },
+                                children=[
+                                    WorkflowStep(type="web_goto", params={"url": "https://www.douyin.com/search/{{row.car_model}}"}),
+                                    WorkflowStep(
+                                        type="loop_list",
+                                        params={"source_mode": "web_cards", "selector": ".card", "max_items": 2, "auto_scroll": False},
+                                        children=[],
+                                    ),
+                                ],
+                            )
+                        ]
+                        ctx = ExecutionContext("run_empty_1", {}, {}, Mock(), Mock(), Mock(), w, Mock(), lambda *a: None, lambda: None)
+                        ctx.sleep = Mock()
+                        WorkflowRunner()._run_steps_list(steps, ctx, WorkflowSettings(default_delay_ms=0), None, lambda *a: None, workflow_id="wf_empty_demo")
+                        # Duplicate empty keyword A was queried ONLY ONCE; keyword B ran normally!
+                        self.assertEqual(len(searched), 2)
+                        self.assertIn("不存在的冷门车A", searched[0])
+                        self.assertIn("有结果的车型B", searched[1])
+
+                        # Second run within 30-min cooldown: empty keyword A is skipped completely (0 queries for A)!
+                        searched.clear()
+                        ctx2 = ExecutionContext("run_empty_2", {}, {}, Mock(), Mock(), Mock(), w, Mock(), lambda *a: None, lambda: None)
+                        ctx2.sleep = Mock()
+                        WorkflowRunner()._run_steps_list(steps, ctx2, WorkflowSettings(default_delay_ms=0), None, lambda *a: None, workflow_id="wf_empty_demo")
+                        self.assertEqual(len(searched), 1)
+                        self.assertIn("有结果的车型B", searched[0])
+                finally:
+                    clear_empty_query_cache()
+                    test_db.close_pooled_connections()
+
+    def test_token_budget_circuit_breaker_and_native_dedupe_ledger_and_diagnose_tool(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from app import database
+        from app.core.ai_bridge import AIBridge
+        from app.core.ai_tools import ArchitectToolkit
+        from app.core.runner import WorkflowRunner
+        from app.core.script_sdk import ExecutionContext
+        from app.models import DataPoolCreate, WorkflowSettings
+
+        # 1) Token budget hard circuit breaker prevents runaway LLM spend
+        bridge = AIBridge(base_url="http://127.0.0.1:9999/v1", api_key="k", model="m", token_budget=500)
+        bridge.reported_tokens = 520
+        with self.assertRaisesRegex(RuntimeError, "Token 预算熔断"):
+            bridge._check_token_budget()
+
+        # 2) Native cross-day deduplication ledger (`dedupe_pool` + `dedupe_field`) on `loop_list`
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            with (
+                patch.object(database, "DB_PATH", tmp / "ledger.db"),
+                patch.object(database, "SECRET_KEY_PATH", tmp / "key"),
+            ):
+                test_db = database.Database()
+                try:
+                    test_db.create_pool(DataPoolCreate(name="已触达台账", mode="consume_once", initial_items=[]))
+                    with (
+                        patch("app.core.script_sdk.db", test_db),
+                        patch("app.core.ai_tools.db", test_db),
+                    ):
+                        page = Mock(url="https://www.douyin.com/search/demo")
+                        page.is_closed.return_value = False
+                        page.frames = []
+                        page.main_frame = Mock()
+                        w = WebSession(stealth_level="off", human_level="off")
+                        w._page = page
+                        w._context = Mock(pages=[page])
+                        w.park_mouse_neutral = Mock()
+
+                        clicked_ids: list[str] = []
+                        batch = {
+                            "items": [
+                                {"index": 0, "dom_index": 0, "uid": "u0", "text": "视频A", "href": "", "did": "vid_A", "attrs": {}, "visible": True, "left": 10, "top": 10, "width": 100, "height": 100, "fingerprint": "fp_A"},
+                                {"index": 1, "dom_index": 1, "uid": "u1", "text": "视频B", "href": "", "did": "vid_B", "attrs": {}, "visible": True, "left": 120, "top": 10, "width": 100, "height": 100, "fingerprint": "fp_B"},
+                            ]
+                        }
+                        w.query_list_items = Mock(side_effect=lambda _s: list(batch["items"]))
+                        w.click_nth = Mock(side_effect=lambda _s, idx, **_k: clicked_ids.append(batch["items"][idx]["did"]) or {"index": idx})
+
+                        ll_step = WorkflowStep(
+                            type="loop_list",
+                            params={
+                                "source_mode": "web_cards",
+                                "selector": ".card",
+                                "max_items": 5,
+                                "auto_scroll": False,
+                                "dedupe_pool": "已触达台账",
+                                "dedupe_field": "item_key",
+                            },
+                            children=[],
+                        )
+                        # Run 1: processes vid_A and vid_B and records both in ledger
+                        ctx1 = ExecutionContext("run_l1", {}, {}, Mock(), Mock(), Mock(), w, Mock(), lambda *a: None, lambda: None)
+                        ctx1.sleep = Mock()
+                        WorkflowRunner()._run_steps_list([ll_step], ctx1, WorkflowSettings(default_delay_ms=0), None, lambda *a: None)
+                        self.assertEqual(clicked_ids, ["vid_A", "vid_B"])
+
+                        # Run 2 (next day): vid_A & vid_B skipped via ledger; ONLY new vid_C is clicked!
+                        clicked_ids.clear()
+                        batch["items"].append(
+                            {"index": 2, "dom_index": 2, "uid": "u2", "text": "视频C", "href": "", "did": "vid_C", "attrs": {}, "visible": True, "left": 230, "top": 10, "width": 100, "height": 100, "fingerprint": "fp_C"}
+                        )
+                        ctx2 = ExecutionContext("run_l2", {}, {}, Mock(), Mock(), Mock(), w, Mock(), lambda *a: None, lambda: None)
+                        ctx2.sleep = Mock()
+                        WorkflowRunner()._run_steps_list([ll_step], ctx2, WorkflowSettings(default_delay_ms=0), None, lambda *a: None)
+                        self.assertEqual(clicked_ids, ["vid_C"])
+
+                        # 3) `diagnose_failed_run` classifies failure root cause & returns actionable hints
+                        rid = test_db.create_run("wf_missing", "测试流程", "manual", 3, {})
+                        test_db.update_run(rid, status="failed", error_message="前置条件未满足（web_url: /user/MS4w 超时）")
+                        kit = ArchitectToolkit(allow_mutations=False, draft_mode=True)
+                        diag = kit.execute("diagnose_failed_run", {"run_id": rid})
+                        self.assertTrue(diag["ok"])
+                        self.assertTrue(any("前置页面/URL" in h for h in diag["diagnosis_hints"]))
+                finally:
+                    test_db.close_pooled_connections()

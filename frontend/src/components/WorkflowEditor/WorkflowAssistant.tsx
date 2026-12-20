@@ -1,4 +1,5 @@
-import { AssistantText } from '../ui/AssistantText'
+import { ChatHistory, useChatHistory } from '../ui/ChatHistory'
+import { useChatScroll } from '../ui/useChatScroll'
 import { LiveReply, useReplyProgress } from '../ui/LiveReply'
 import { t as tr } from '../../locale'
 import { useEffect, useRef, useState } from 'react'
@@ -9,9 +10,7 @@ import { api, type ArchitectResult, type WorkflowPlan } from '../../api/client'
 import { editorContext, prepareEdit, resolveStepNames, type EditorChange } from './editorCommands'
 import type { WorkflowStep } from '../../types'
 import { Button } from '../ui/button'
-import { LiveVoiceBanner, LiveVoiceButton } from '../ui/LiveVoiceControls'
-import { VoiceMicButton } from '../ui/VoiceMicButton'
-import { useLiveVoice } from '../../hooks/useLiveVoice'
+import { VoiceMicButton, type VoiceState } from '../ui/VoiceMicButton'
 import { PopoverAnchor } from '@radix-ui/react-popover'
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover'
 
@@ -83,11 +82,11 @@ export function WorkflowAssistant({
 }: Props) {
   const [pending, setPending] = useState<EditorChange>()
   const stream = useReplyProgress()
-  const [reply, setReply] = useState('')
-  const [source, setSource] = useState<'local' | 'ai'>('local')
-  const [prior, setPrior] = useState<{ prompt: string; answer: string }[]>([])
+  const scope = !mobile && workflowId ? 'workflow/' + workflowId : undefined
+  const history = useChatHistory(scope)
+  const { turns, id } = history.current
+  const [voice, setVoice] = useState<VoiceState>('idle')
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const transcript = useRef<HTMLDivElement>(null)
   const [localOpen, setLocalOpen] = useState(false)
   const open = launcher?.open ?? localOpen
   const setOpen = launcher?.setOpen ?? setLocalOpen
@@ -97,39 +96,9 @@ export function WorkflowAssistant({
   const [architectRes, setArchitectRes] = useState<ArchitectResult>()
   const [busy, setBusy] = useState<'planning' | 'saving'>()
   const controller = useRef<AbortController>()
-  const liveVoice = useLiveVoice({
-    context: {
-      existing_workflow_id: workflowId || '',
-      existing_workflow_name: workflowName || '',
-      existing_script_code: scriptCode || '',
-      selected_step_hint: target || '',
-      allow_mutations: true,
-    },
-    onControl: evt => {
-      setError('')
-      setRequest(`[${tr('语音控制', 'Voice control')}]`)
-      setSource('local')
-      setReply(evt.reply || tr('已执行打断控制。', 'Voice control applied.'))
-    },
-    onResult: (res, userText) => {
-      setError('')
-      setPending(undefined)
-      if (reply) setPrior(items => [...items.slice(-3), { prompt: request, answer: reply }])
-      setRequest(userText || `[${tr('持续语音', 'Live voice')}]`)
-      setSource(res.source === 'local' ? 'local' : 'ai')
-      setReply(res.reply)
-      setArchitectRes(res)
-      if (res.artifacts?.created_workflows?.length && onRefreshWorkflows) {
-        void onRefreshWorkflows()
-      }
-    },
-    onError: msg => setError(msg),
-  })
+  const scroll = useChatScroll(open, id, busy === 'planning')
+  const locked = !!busy || voice !== 'idle'
   useEffect(() => () => controller.current?.abort(), [])
-
-  useEffect(() => {
-    if (transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
-  }, [pending, request, reply, open, architectRes])
 
   useEffect(() => {
     if (open && !busy && !pending) inputRef.current?.focus()
@@ -139,7 +108,7 @@ export function WorkflowAssistant({
     if (busy === 'saving') return
     if (!value) {
       if (busy === 'planning') cancelPlanning()
-      liveVoice.stop()
+      setVoice('idle')
     }
     setOpen(value)
   }
@@ -150,11 +119,10 @@ export function WorkflowAssistant({
     setBusy(undefined)
   }
 
-  function reset() {
+  function reset(newChat = true) {
+    if (newChat) history.select()
     setPending(undefined)
-    setReply('')
     stream.clear()
-    setPrior([])
     controller.current?.abort()
     setArchitectRes(undefined)
     setRequest('')
@@ -163,17 +131,17 @@ export function WorkflowAssistant({
     setBusy(undefined)
   }
 
-  function commit(change: EditorChange) {
+  function commit(change: EditorChange, user: string) {
     if (!editor || change.base !== editor.steps) throw new Error('流程已更新，请重新描述操作')
     editor.apply(change)
-    setReply(change.summary.join('；'))
+    history.append(user, change.summary.join('；'))
     setPending(undefined)
   }
 
   function confirmEdit() {
     if (!pending) return
     try {
-      commit(pending)
+      commit(pending, request)
       setError('')
     } catch (e) {
       setError((e as Error).message)
@@ -192,14 +160,9 @@ export function WorkflowAssistant({
     setBusy('planning')
     setError('')
     try {
-      const history = [
-        ...prior,
-        ...(request && reply ? [{ prompt: request, answer: reply }] : []),
-      ].slice(-4).map(p => ({ user: p.prompt, assistant: p.answer }))
-
       const res = await api.architectWorkspace(
         prompt,
-        history,
+        turns,
         abort.signal,
         true,
         {
@@ -213,27 +176,20 @@ export function WorkflowAssistant({
       )
       if (abort.signal.aborted) return
 
-      if (reply) setPrior(items => [...items.slice(-3), { prompt: request, answer: reply }])
-      setRequest(raw)
-      setInput('')
-
       if (res.source === 'local' && res.commands && editor) {
         const change = prepareEdit(editor.steps, res.commands)
-        setSource('local')
         setArchitectRes(undefined)
-        setReply('')
-        if (change.steps === change.base && !change.history) commit(change)
-        else setPending(change)
-        return
+        if (change.steps === change.base && !change.history) commit(change, raw)
+        else { setRequest(raw); setPending(change) }
+      } else {
+        setPending(undefined)
+        history.append(raw, res.reply)
+        setArchitectRes(res)
+        if (res.artifacts.created_workflows.length && onRefreshWorkflows) {
+          void onRefreshWorkflows().catch(e => setError((e as Error).message))
+        }
       }
-
-      setSource(res.source === 'local' ? 'local' : 'ai')
-      setPending(undefined)
-      setReply(res.reply)
-      setArchitectRes(res)
-      if (res.artifacts.created_workflows.length && onRefreshWorkflows) {
-        await onRefreshWorkflows()
-      }
+      setInput('')
     } catch (e) {
       if (!abort.signal.aborted) setError((e as Error).message)
     } finally {
@@ -285,9 +241,13 @@ export function WorkflowAssistant({
           <strong className="text-sm truncate">
             {workflowName ? `${tr('AI 助手', 'AI')} · ${workflowName}` : tr('AI 助手', 'AI assistant')}
           </strong>
-          <button className="ml-auto text-slate-500 shrink-0" disabled={busy === 'saving'} onClick={busy === 'planning' ? cancelPlanning : reset}>
-            {busy === 'planning' ? tr('取消', 'Cancel') : tr('清空', 'Clear')}
-          </button>
+          <div className="ml-auto flex items-center gap-1 shrink-0">
+            {scope && <ChatHistory compact history={history} disabled={locked || !!pending} onSwitch={() => reset(false)}/>}
+            <button className="text-slate-600 hover:bg-slate-100 px-2 py-1.5 rounded-lg" disabled={busy === 'saving' || voice !== 'idle'}
+              onClick={busy === 'planning' ? cancelPlanning : () => reset()}>
+              {busy === 'planning' ? tr('取消', 'Cancel') : tr('新对话', 'New chat')}
+            </button>
+          </div>
           <button aria-label={tr('关闭', 'Close')} disabled={busy === 'saving'} onClick={() => changeOpen(false)}><X size={16} /></button>
         </div>
 
@@ -297,7 +257,7 @@ export function WorkflowAssistant({
             : mobile ? tr('工作站 · ', 'Workspace · ') + (target || '') : tr('描述任务，生成流程、子流程和数据表。', 'Describe a task to create workflows and tables.')}
         </p>
 
-        {!request && editor && (
+        {!turns.length && !pending && editor && busy !== 'planning' && (
           <div className="flex gap-1.5 flex-wrap">
             {[
               tr('预演当前流程', 'Preview current workflow'),
@@ -313,77 +273,77 @@ export function WorkflowAssistant({
           </div>
         )}
 
-        <div ref={transcript} data-transcript aria-live="polite" className="max-h-[36vh] overflow-auto space-y-2 break-words">
-          {prior.map((item, i) => (
-            <div key={i} className="text-slate-500 leading-5 space-y-1">
-              <p className="text-right text-slate-600">{item.prompt}</p>
-              <AssistantText value={item.answer}/>
-            </div>
-          ))}
-          {request && <p className="ml-6 bg-blue-50 text-blue-900 p-2 rounded-lg whitespace-pre-wrap">{request}</p>}
-          {reply && <AssistantText value={reply}/>}
-          {busy === 'planning' && <>
-            <p className="ml-6 bg-blue-50 text-blue-900 p-2 rounded-lg whitespace-pre-wrap">{input}</p>
-            <LiveReply progress={stream.progress}/>
-          </>}
-
-          {architectRes && (
-            <div className="space-y-1.5">
-              {architectRes.execution && (
-                <div className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700">
-                  {architectRes.execution.success ? '即时执行完成' : '即时执行未完成'} · {architectRes.execution.steps_used} 步
-                  （结构 {architectRes.execution.structure_only_steps} / 截图 {architectRes.execution.vision_frames_used}）
-                </div>
-              )}
-              {architectRes.artifacts.created_tables.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {architectRes.artifacts.created_tables.map(tb => (
-                    <span key={tb.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      <Database size={11} />已建多维表：{tb.name} ({tb.row_count}行)
-                    </span>
-                  ))}
-                </div>
-              )}
-              {architectRes.artifacts.created_workflows.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {architectRes.artifacts.created_workflows.map(sw => (
-                    <button key={sw.id} type="button" onClick={() => onOpenWorkflow?.(sw.id)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100">
-                      <GitBranch size={11} />已建子流程：{sw.name} ({sw.step_count}步)
-                    </button>
-                  ))}
-                </div>
-              )}
-              {architectRes.artifacts.planned_schedules.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {architectRes.artifacts.planned_schedules.map((sch, idx) => (
-                    <span key={idx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                      <Clock3 size={11} />定时：{sch.name} ({sch.cron_expr || `${sch.interval_seconds}s`})
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {pending && (
-            <>
-              <p className="text-slate-500">{source === 'local' ? tr('本地快速操作', 'Local') : 'AI 操作'} · 预览</p>
-              <ol className="space-y-1 text-slate-800">
-                {pending.summary.map((item, i) => <li key={i}>{item}</li>)}
-              </ol>
-            </>
-          )}
-
-          {wfDraft && (
-            <div className="space-y-2 pt-1">
-              <div className="text-slate-500 font-medium">
-                {applyMode === 'create_new' ? '新流程预览' : applyMode === 'append_current' ? '待追加步骤预览' : '流程更新预览'} · {wfDraft.name}
+        <div ref={scroll.panel} data-transcript data-follow aria-live="polite" className="max-h-[36vh] overflow-auto break-words">
+          <div ref={scroll.content} key={id} className="space-y-3">
+            {(busy === 'planning' ? [...turns, { user: input, assistant: '' }] : turns).map((item, i) => (
+              <div key={i} className="space-y-2">
+                <p className="ml-auto w-fit max-w-[92%] bg-blue-50 text-blue-950 px-3 py-2 rounded-xl whitespace-pre-wrap">{item.user}</p>
+                <LiveReply progress={i === turns.length ? stream.progress : undefined}
+                  answer={i === turns.length ? undefined : item.assistant}/>
               </div>
-              <Preview steps={wfDraft.steps} />
-            </div>
-          )}
+            ))}
+            {pending && <p className="ml-6 bg-blue-50 text-blue-900 p-2 rounded-lg whitespace-pre-wrap">{request}</p>}
+
+            {busy !== 'planning' && architectRes && (
+              <div className="space-y-1.5">
+                {architectRes.execution && (
+                  <div className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700">
+                    {architectRes.execution.success ? '即时执行完成' : '即时执行未完成'} · {architectRes.execution.steps_used} 步
+                    （结构 {architectRes.execution.structure_only_steps} / 截图 {architectRes.execution.vision_frames_used}）
+                  </div>
+                )}
+                {architectRes.artifacts.created_tables.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {architectRes.artifacts.created_tables.map(tb => (
+                      <span key={tb.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <Database size={11} />已建多维表：{tb.name} ({tb.row_count}行)
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {architectRes.artifacts.created_workflows.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {architectRes.artifacts.created_workflows.map(sw => (
+                      <button key={sw.id} type="button" onClick={() => onOpenWorkflow?.(sw.id)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100">
+                        <GitBranch size={11} />已建子流程：{sw.name} ({sw.step_count}步)
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {architectRes.artifacts.planned_schedules.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {architectRes.artifacts.planned_schedules.map((sch, idx) => (
+                      <span key={idx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                        <Clock3 size={11} />定时：{sch.name} ({sch.cron_expr || `${sch.interval_seconds}s`})
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {pending && (
+              <>
+                <p className="text-slate-500">{tr('本地快速操作 · 预览', 'Local edit preview')}</p>
+                <ol className="space-y-1 text-slate-800">
+                  {pending.summary.map((item, i) => <li key={i}>{item}</li>)}
+                </ol>
+              </>
+            )}
+
+            {busy !== 'planning' && wfDraft && (
+              <div className="space-y-2 pt-1">
+                <div className="text-slate-500 font-medium">
+                  {applyMode === 'create_new' ? '新流程预览' : applyMode === 'append_current' ? '待追加步骤预览' : '流程更新预览'} · {wfDraft.name}
+                </div>
+                <Preview steps={wfDraft.steps} />
+              </div>
+            )}
+          </div>
         </div>
+        {scroll.paused && <button className="text-blue-600" onClick={scroll.latest}>{tr('回到最新','Jump to latest')}</button>}
+        {history.failed && <p role="status">{tr('部分对话可能未保存，请检查浏览器存储。','Check browser storage. Some chats may be unsaved.')}</p>}
 
         {pending && (
           <div className="flex gap-2">
@@ -396,9 +356,9 @@ export function WorkflowAssistant({
           </div>
         )}
 
-        {wfDraft && !pending && (
+        {busy !== 'planning' && wfDraft && !pending && (
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="brand" disabled={!!busy} onClick={() => applyWorkflow(false)}>
+            <Button size="sm" variant="brand" disabled={locked} onClick={() => applyWorkflow(false)}>
               {mobile
                 ? tr('保存到工作站', 'Save workflow')
                 : applyMode === 'create_new'
@@ -408,7 +368,7 @@ export function WorkflowAssistant({
                     : '应用到当前流程'}
             </Button>
             {!mobile && editor && target && applyMode !== 'create_new' && (
-              <Button size="sm" variant="outline" disabled={!!busy} onClick={() => applyWorkflow(true)}>
+              <Button size="sm" variant="outline" disabled={locked} onClick={() => applyWorkflow(true)}>
                 {tr('替换选中步骤', 'Replace selection')}
               </Button>
             )}
@@ -418,8 +378,7 @@ export function WorkflowAssistant({
         {error && <p role="alert" className="text-rose-700">{error}</p>}
 
         {!pending && (
-          <form className="space-y-2" onSubmit={e => { e.preventDefault(); if (!busy && input.trim()) void generate() }}>
-            <LiveVoiceBanner live={liveVoice} compact />
+          <form className="space-y-2" onSubmit={e => { e.preventDefault(); if (!locked && input.trim()) void generate() }}>
             <textarea
               ref={inputRef}
               aria-label={tr('向 AI 助手描述需求', 'Describe your task')}
@@ -441,14 +400,17 @@ export function WorkflowAssistant({
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-500">{mobile ? tr('保存前可预览', 'Preview before saving') : tr('应用前可预览 · Ctrl+Z 撤销', 'Preview changes · Ctrl+Z to undo')}</span>
               <div className="flex items-center gap-1.5">
-                <LiveVoiceButton live={liveVoice} compact disabled={!!busy} />
                 <VoiceMicButton
                   compact
                   disabled={!!busy}
-                  onTranscript={text => setInput(prev => (prev.trim() ? `${prev} ${text}` : text))}
+                  onStateChange={setVoice}
+                  onTranscript={text => {
+                    setInput(prev => (prev.trim() ? `${prev} ${text}` : text).slice(0, 1800))
+                    inputRef.current?.focus()
+                  }}
                   onError={msg => setError(msg)}
                 />
-                <button className="send" type="submit" aria-label={tr('发送','Send')} title={tr('发送 (Enter)','Send (Enter)')} disabled={!!busy || !input.trim()}>
+                <button className="send" type="submit" aria-label={tr('发送','Send')} title={tr('发送 (Enter)','Send (Enter)')} disabled={locked || !input.trim()}>
                   {busy === 'planning' ? <Loader2 size={16} className="animate-spin" /> : <FoldGlyph/>}
                 </button>
               </div>
