@@ -76,6 +76,20 @@ class AgentRuntimeTests(unittest.TestCase):
         self.ctx.web.click.assert_not_called()
         self.ctx.approval.request.assert_not_called()
 
+    def test_fast_model_depends_on_current_observation_and_progress(self):
+        self.ctx.ai.fast_model = "fast"
+        self.model.side_effect = [
+            call("web_click", element_id=1),
+            call("web_click", element_id=1),
+            call("finish", success=True, summary="ok"),
+        ]
+        self.observe.side_effect = [self.frame, self.frame, {**self.done, "data_url": "data:image/jpeg;base64,AA=="}]
+        self.run_agent(vision_mode="structure_first", use_skill_cache=False)
+        self.assertEqual(
+            [(c.kwargs["model"], c.kwargs["use_vision"]) for c in self.model.call_args_list],
+            [("fast", False), ("", False), ("", True)],
+        )
+
     def test_stop_during_model_call_prevents_dispatch(self):
         def stop(*a, **kw):
             self.ctx._stop_checker.side_effect = StopRequestedError("stop")
