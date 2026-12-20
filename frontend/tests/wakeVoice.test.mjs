@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'vite'
 
 globalThis.window = {}
-globalThis.location = new URL('http://localhost/?runo=1')
+globalThis.location = new URL('http://localhost/?runo=1&lang=zh-CN')
 globalThis.document = { documentElement: {} }
 
 const server = await createServer({
