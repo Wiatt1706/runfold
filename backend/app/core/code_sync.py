@@ -264,7 +264,7 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         on_rej = str(p.get("on_reject") or "").strip()
         extra_rej = f", on_reject={on_rej!r}" if on_rej and on_rej != "fail" else ""
         extra = "".join(f", {key}={p[key]!r}" for key in ("window_title", "region", "timeout_sec", "takeover_plan", "image_file", "auto_approve")
-                        if key in p and p[key] not in (None, "", False))
+                        if key in p and p[key] not in (None, "") and (key != "auto_approve" or p[key]))
         return [
             f"ctx.vars[{var_name!r}] = ctx.approval.request("
             f"title={p.get('title', '请人工处理')!r}, "
