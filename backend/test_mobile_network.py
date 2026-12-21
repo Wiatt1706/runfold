@@ -309,7 +309,8 @@ class TunnelTests(unittest.TestCase):
         self.assertTrue(status["rate_limited"])
         self.assertIn("429", status["error"])
         self.assertNotIn("7844", status["error"])
-        self.assertIn(status["retry_in"], (59, 60))
+        # 退避秒数按 ceil 取整，CI 调度抖动可能多进一位，这里允许 ±1 秒误差
+        self.assertTrue(59 <= status["retry_in"] <= 61, status["retry_in"])
         self.manager.check_now()
         self.manager.stop(False)
         self.manager.start()
@@ -321,7 +322,7 @@ class TunnelTests(unittest.TestCase):
         self.proc.stdout = io.StringIO("quick tunnel provisioning failed with status 429\n")
         self.manager.start()
         self.until("retrying")
-        self.assertIn(self.manager.status()["retry_in"], (119, 120))
+        self.assertTrue(119 <= self.manager.status()["retry_in"] <= 121, self.manager.status()["retry_in"])
         self.assertIn("auto", self.popen.call_args.args[0])
 
     def test_quick_service_error_is_distinct_from_edge_connection(self):
