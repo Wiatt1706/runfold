@@ -1420,16 +1420,30 @@ class WebSession:
         except Exception:
             pass
 
-        # 富文本 / contenteditable（如抖音私信框、Slate/Draft.js 编辑器）：
-        # Playwright 的 fill() 直接改写 DOM textContent 而不触发 beforeinput/keydown，会导致 React 编辑器内部状态为空、发送按钮置灰！
+        # 富文本 / contenteditable（如抖音私信框、评论框、Slate/Draft.js 编辑器）：
+        # 点击占位提示（如「留下你的精彩评论吧」）后，真实焦点会落到 document.activeElement 的 contenteditable 节点上；
+        # 此时若再对原占位节点调用 fill() 或 press_sequentially() 会失效，改走 page.keyboard 向当前焦点真实键入！
         is_contenteditable = False
+        use_active_keyboard = False
         try:
-            ce_flag = loc.evaluate(
-                "el => Boolean(el && el.isContentEditable && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')"
+            ce_info = loc.evaluate(
+                """el => {
+                    const a = document.activeElement;
+                    const elCe = Boolean(el && el.isContentEditable && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA');
+                    const actCe = Boolean(a && a.isContentEditable && a.tagName !== 'INPUT' && a.tagName !== 'TEXTAREA');
+                    const elEditable = Boolean(el && (el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'));
+                    const actEditable = Boolean(a && (a.isContentEditable || a.tagName === 'INPUT' || a.tagName === 'TEXTAREA'));
+                    return { isCe: elCe || actCe, useActiveKb: !elEditable && actEditable };
+                }"""
             )
-            is_contenteditable = ce_flag is True
+            if isinstance(ce_info, dict):
+                is_contenteditable = ce_info.get("isCe") is True
+                use_active_keyboard = ce_info.get("useActiveKb") is True
+            elif ce_info is True:
+                is_contenteditable = True
         except Exception:
             is_contenteditable = False
+            use_active_keyboard = False
 
         # fill() 只产生一次 input 事件、没有 keydown 序列，风控站点能直接看出来；
         # 严格档统一改走真实键入（短文本；长文本仍走 fill 以免拖垮流程）
@@ -1492,7 +1506,7 @@ class WebSession:
             if clear_before:
                 page.keyboard.press("Control+A")
                 page.keyboard.press("Backspace")
-            self._human_type(loc, text, max(5, int(delay_ms)), timeout_ms)
+            self._human_type(loc, text, max(5, int(delay_ms)), timeout_ms, page=page, use_keyboard=use_active_keyboard)
 
         if press_enter:
             url_before = ""
@@ -1519,12 +1533,34 @@ class WebSession:
             "stealth_level": self.stealth_level,
         }
 
-    def _human_type(self, loc: Any, text: str, delay_ms: int, timeout_ms: int) -> None:
-        """分块逐字输入：块间隔带抖动，偶尔插入一次思考停顿，避免固定节奏被判定。"""
+    def _human_type(
+        self,
+        loc: Any,
+        text: str,
+        delay_ms: int,
+        timeout_ms: int,
+        *,
+        page: Any = None,
+        use_keyboard: bool = False,
+    ) -> None:
+        """分块逐字输入：块间隔带抖动，偶尔插入一次思考停顿；占位节点点击后焦点转移到 activeElement 时改走 page.keyboard。"""
         profile = self.human_profile
         chunk = int(profile.get("type_chunk") or 0)
+
+        def _send_piece(piece: str, delay: int, budget: int) -> None:
+            if use_keyboard and page is not None:
+                page.keyboard.type(piece, delay=delay)
+                return
+            try:
+                loc.press_sequentially(piece, delay=delay, timeout=budget)
+            except Exception:
+                if page is not None:
+                    page.keyboard.type(piece, delay=delay)
+                else:
+                    raise
+
         if not profile.get("enabled") or chunk <= 0 or len(text) <= 1:
-            loc.press_sequentially(text, delay=delay_ms, timeout=max(timeout_ms, len(text) * max(10, delay_ms) + 5000))
+            _send_piece(text, delay_ms, max(timeout_ms, len(text) * max(10, delay_ms) + 5000))
             return
 
         jitter = float(profile.get("type_jitter") or 0.0)
@@ -1533,10 +1569,10 @@ class WebSession:
         while i < len(text):
             size = random.randint(1, max(1, chunk))
             piece = text[i:i + size]
-            loc.press_sequentially(
+            _send_piece(
                 piece,
-                delay=max(5, int(delay_ms * random.uniform(1 - jitter, 1 + jitter))),
-                timeout=budget,
+                max(5, int(delay_ms * random.uniform(1 - jitter, 1 + jitter))),
+                budget,
             )
             i += size
             if profile.get("settle_pause") and random.random() < 0.12:

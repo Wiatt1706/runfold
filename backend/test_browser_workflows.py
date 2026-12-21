@@ -1237,3 +1237,35 @@ class BrowserFlowTests(unittest.TestCase):
         )
         WorkflowRunner()._run_steps_list([step], ctx, WorkflowSettings(default_delay_ms=0), None, lambda *a: None)
         self.assertTrue(ctx.vars["dm_ok_approved"])
+
+    def test_input_text_on_placeholder_routes_typing_to_focused_active_element_keyboard(self):
+        w = WebSession(stealth_level="balanced", human_level="off")
+        page = Mock(url="https://www.douyin.com/jingxuan/search/demo?modal_id=123")
+        page.is_closed.return_value = False
+        page.frames = []
+        page.main_frame = Mock()
+        page.keyboard = Mock()
+
+        placeholder_node = Mock()
+        # 1st evaluate: focused check -> True; 2nd evaluate: placeholder is not editable, activeElement IS contenteditable!
+        placeholder_node.evaluate.side_effect = [True, {"isCe": True, "useActiveKb": True}]
+        loc = Mock()
+        loc.count.return_value = 1
+        loc.evaluate_all.return_value = {"idx": 0, "status": "top"}
+        loc.nth.return_value = placeholder_node
+        page.locator.return_value = loc
+
+        w._context = Mock(pages=[page])
+        w._page = page
+        w._settle_after_action = Mock(return_value=False)
+
+        w.input_text(
+            ':text("留下你的精彩评论吧")',
+            "私聊了",
+            input_mode="type",
+            clear_before=False,
+            press_enter=True,
+        )
+        placeholder_node.press_sequentially.assert_not_called()
+        page.keyboard.type.assert_called_once_with("私聊了", delay=35)
+        page.keyboard.press.assert_called_with("Enter")
