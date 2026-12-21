@@ -1269,3 +1269,58 @@ class BrowserFlowTests(unittest.TestCase):
         placeholder_node.press_sequentially.assert_not_called()
         page.keyboard.type.assert_called_once_with("私聊了", delay=35)
         page.keyboard.press.assert_called_with("Enter")
+
+    def test_input_text_self_heals_swallowed_keystrokes_and_click_recovers_from_detached_dom(self):
+        # 1) Input self-heal: if editor swallowed keystrokes (landed == ""), re-focus & insert_text before Enter!
+        w = WebSession(stealth_level="balanced", human_level="off")
+        page = Mock(url="https://www.douyin.com/jingxuan/search/demo?modal_id=123")
+        page.is_closed.return_value = False
+        page.frames = []
+        page.main_frame = Mock()
+        page.keyboard = Mock()
+        page.evaluate.return_value = ""  # editor is still empty after typing!
+
+        editor_node = Mock()
+        editor_node.evaluate.side_effect = [True, {"isCe": True, "useActiveKb": False}]
+        loc = Mock()
+        loc.count.return_value = 1
+        loc.evaluate_all.return_value = {"idx": 0, "status": "top"}
+        loc.nth.return_value = editor_node
+        page.locator.return_value = loc
+
+        w._context = Mock(pages=[page])
+        w._page = page
+        w._settle_after_action = Mock(return_value=False)
+
+        w.input_text('div[contenteditable="true"]', "私聊了", input_mode="type", clear_before=False, press_enter=True)
+        page.keyboard.insert_text.assert_called_once_with("私聊了")
+        page.keyboard.press.assert_called_with("Enter")
+
+        # 1b) Partial first-char drop ("私聊了" -> "聊了"): clears garbled partial text, atomically inserts full text!
+        page.keyboard.reset_mock()
+        page.evaluate.return_value = "聊了"
+        editor_node.evaluate.side_effect = [True, {"isCe": True, "useActiveKb": False}]
+        w.input_text('div[contenteditable="true"]', "私聊了", input_mode="type", clear_before=False, press_enter=True)
+        press_keys = [c.args[0] for c in page.keyboard.press.call_args_list]
+        self.assertEqual(press_keys, ["Control+A", "Backspace", "Enter"])
+        page.keyboard.insert_text.assert_called_once_with("私聊了")
+
+        # 2) Click detached-DOM recovery: 1st click throws "not attached", auto re-resolves & clicks fresh node!
+        stale_node = Mock(name="stale_btn")
+        fresh_node = Mock(name="fresh_btn")
+        call_seq = {"n": 0}
+
+        def fake_click_locator(t, *_a, **_k):
+            call_seq["n"] += 1
+            if call_seq["n"] == 1:
+                raise RuntimeError("Element is not attached to the DOM")
+            return "click"
+
+        w._click_locator = Mock(side_effect=fake_click_locator)
+        w._verify_hit = Mock(return_value={"ok": True, "box": {"x": 10, "y": 10, "width": 50, "height": 20}})
+        loc.nth.side_effect = [stale_node, fresh_node]
+
+        res = w.click('button:has-text("评论")')
+        self.assertEqual(res["click_method"], "click")
+        self.assertEqual(w._click_locator.call_count, 2)
+        self.assertIs(w._click_locator.call_args_list[1][0][0], fresh_node)

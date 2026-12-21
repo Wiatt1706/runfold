@@ -1094,8 +1094,9 @@ else:
         "requires_real_network": True,
         "usage_tips": [
             "全程无需配置任何大模型 API Key，100% 依靠确定性 DOM 与状态收敛引擎执行",
+            "在流程顶部「变量」里可直接修改：time_filter（一天内/一周内）、card_keywords（筛选词，逗号分隔，留空则不筛选）、comment_text（评论内容），无需逐个改步骤",
             "可在「审批与数据池 → 案例_车型配置清单」中自由维护搜索车型与对应车型话术（循环复用模式）",
-            "默认在填入私信话术后弹出手机/桌面审批确认再发送；若仅测试不发送，可禁用最后一步「回车发送私信」",
+            "默认在发送前推送当前视频页截图与文本供审批；后续无需确认时，在审批步骤开启「自动放行」即可全自动运行",
         ],
         "companion_pool": {
             "name": "案例_车型配置清单",
@@ -1120,6 +1121,9 @@ else:
             "mode": "steps",
             "variables": {
                 "douyin_home": "https://www.douyin.com/",
+                "time_filter": "一天内",
+                "card_keywords": "精品,原版原漆",
+                "comment_text": "私聊了",
             },
             "settings": {
                 **_DEFAULT_SETTINGS,
@@ -1232,25 +1236,25 @@ else:
                         _step(
                             "bp10_c4",
                             "web_click",
-                            "悬停展开「筛选」面板（直至「一天内」可见）",
+                            "悬停展开「筛选」面板（直至「{{time_filter}}」可见）",
                             {
                                 "selector": 'span:text-is("筛选")',
                                 "selector_candidates": ['[data-e2e="search-filter-btn"]', 'div:has-text("筛选") >> nth=-1'],
                                 "action": "hover",
-                                "until_selector": 'span:text-is("一天内")',
+                                "until_selector": 'span:text-is("{{time_filter}}")',
                                 "until_state": "visible",
                                 "until_timeout_ms": 1800,
                                 "until_attempts": 3,
                                 "timeout_ms": 10000,
                             },
-                            comment="采用悬停展开避免点击二次收起，并轮询确认「一天内」选项已渲染可见",
+                            comment="采用悬停展开避免点击二次收起，并轮询确认筛选选项已渲染可见；修改变量 time_filter 即可切换一周内/半年内",
                         ),
                         _step(
                             "bp10_c5",
                             "web_click",
-                            "点击筛选「一天内」今日数据",
+                            "点击筛选「{{time_filter}}」数据",
                             {
-                                "selector": 'span:text-is("一天内")',
+                                "selector": 'span:text-is("{{time_filter}}")',
                                 "timeout_ms": 8000,
                             },
                         ),
@@ -1274,10 +1278,9 @@ else:
                                 "save_snapshot_to": "video_snapshot",
                                 "filter": {
                                     "enabled": True,
-                                    "logic": "any",
+                                    "logic": "all",
                                     "conditions": [
-                                        {"field": "text", "op": "contains", "value": "精品"},
-                                        {"field": "text", "op": "contains", "value": "原版原漆"},
+                                        {"field": "text", "op": "contains_any", "value": "{{card_keywords}}"},
                                     ],
                                 },
                                 "dedupe": True,
@@ -1450,7 +1453,7 @@ else:
                                 _step(
                                     "bp10_v9",
                                     "web_input",
-                                    "在当前视频评论区发送「私聊了」",
+                                    "在当前视频评论区发送「{{comment_text}}」",
                                     {
                                         "selector": '[data-e2e="comment-input"] [contenteditable="true"]',
                                         "selector_candidates": [
@@ -1459,14 +1462,14 @@ else:
                                             ':text("留下你的精彩评论吧")',
                                             'div[contenteditable="true"]',
                                         ],
-                                        "text": "私聊了",
+                                        "text": "{{comment_text}}",
                                         "input_mode": "type",
                                         "clear_before": False,
                                         "press_enter": True,
                                         "delay_ms": 35,
                                         "timeout_ms": 10000,
                                     },
-                                    comment="点击评论输入框/占位提示后自动向当前焦点富文本编辑器真实键入「私聊了」并回车发送",
+                                    comment="点击评论输入框/占位提示后自动向当前焦点富文本编辑器真实键入评论并回车发送；修改变量 comment_text 即可自定义话术",
                                 ),
                                 _step(
                                     "bp10_v10",

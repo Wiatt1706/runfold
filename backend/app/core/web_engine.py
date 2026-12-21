@@ -1196,16 +1196,45 @@ class WebSession:
                     errors.append(f"拟人点击失败：{str(e)[:120]}")
             if method == "click":
                 # 3) 降级链：真实点击 → 强制点击 → DOM 派发（严格反检测下禁用未受信事件）
-                method = self._click_locator(
-                    target,
-                    remaining_ms,
-                    button=button,
-                    clicks=clicks,
-                    force=False,
-                    allow_dispatch=self.stealth_level != "strict",
-                    use_human=False,
-                    pre_scrolled=bool(hit.get("ok")),
-                )
+                # 若 React/Vue 重渲染导致节点刚解析就脱离 DOM，在剩余预算内自动重解析补点一次
+                try:
+                    method = self._click_locator(
+                        target,
+                        remaining_ms,
+                        button=button,
+                        clicks=clicks,
+                        force=False,
+                        allow_dispatch=self.stealth_level != "strict",
+                        use_human=False,
+                        pre_scrolled=bool(hit.get("ok")),
+                    )
+                except Exception as click_err:
+                    err_low = str(click_err).lower()
+                    if any(k in err_low for k in ("not attached", "detached", "stale")) and time.monotonic() < deadline:
+                        fresh_target, _, _, _ = self._resolve_target(
+                            page,
+                            [sel] + candidates,
+                            parent_selector=parent_selector,
+                            parent_index=parent_index,
+                            deadline=deadline,
+                            parent_uid=parent_uid,
+                        )
+                        if fresh_target is not None:
+                            rem2 = max(1200, int((deadline - time.monotonic()) * 1000))
+                            method = self._click_locator(
+                                fresh_target,
+                                rem2,
+                                button=button,
+                                clicks=clicks,
+                                force=False,
+                                allow_dispatch=self.stealth_level != "strict",
+                                use_human=False,
+                                pre_scrolled=False,
+                            )
+                        else:
+                            raise
+                    else:
+                        raise
 
         opened_new_tab = self._settle_after_action(
             page, url_before, pages_before, events_before, req_seq_before, remaining_ms
@@ -1456,6 +1485,10 @@ class WebSession:
             # 粘贴的 inputType=insertFromPaste 且无按键序列，同样是好判据
             effective_mode = "type"
 
+        # 富文本/占位节点激活后留出极短落焦窗口，避免 Draft.js/Slate 尚未完成挂载就吞掉首字（如「私聊了」变成「聊了」）
+        if text and (is_contenteditable or use_active_keyboard):
+            time.sleep(0.14)
+
         if not text:
             # 空文本场景（如仅聚焦输入框并回车发送）：除非显式 clear_before，否则不做多余输入/覆盖
             if clear_before:
@@ -1507,6 +1540,37 @@ class WebSession:
                 page.keyboard.press("Control+A")
                 page.keyboard.press("Backspace")
             self._human_type(loc, text, max(5, int(delay_ms)), timeout_ms, page=page, use_keyboard=use_active_keyboard)
+
+        # 输入落盘完整性自检：若富文本/延迟挂载输入框吞掉全部或部分字符（如「私聊了」只落了「聊了」），
+        # 自动清空残缺内容并用 insert_text 原子补写完整文本后再回车！
+        if text and effective_mode in ("type", "insert_text"):
+            try:
+                landed = page.evaluate(
+                    """() => {
+                        const a = document.activeElement;
+                        if (!a) return '';
+                        if (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') return String(a.value || '');
+                        if (a.isContentEditable) return String(a.innerText || a.textContent || '');
+                        return '__non_editable__';
+                    }"""
+                )
+                if isinstance(landed, str) and landed != "__non_editable__":
+                    norm_expected = " ".join(text.split())
+                    norm_landed = " ".join(landed.split())
+                    if norm_expected and norm_expected not in norm_landed:
+                        try:
+                            if not norm_landed:
+                                loc.click(timeout=min(2000, timeout_ms))
+                        except Exception:
+                            pass
+                        time.sleep(0.10)
+                        if norm_landed:
+                            page.keyboard.press("Control+A")
+                            page.keyboard.press("Backspace")
+                            time.sleep(0.05)
+                        page.keyboard.insert_text(text)
+            except Exception:
+                pass
 
         if press_enter:
             url_before = ""

@@ -594,6 +594,10 @@ def execute_list_items(
                     ctx.web.click_nth(selector, live.get("dom_index", live["index"]), uid=live.get("uid", ""), inner=click_inner)
                     if after_click_wait_ms > 0:
                         ctx.sleep(after_click_wait_ms / 1000.0)
+                    try:
+                        ctx.web.wait_for_settled(ctx.web._ensure_page(), timeout_ms=2000)
+                    except Exception:
+                        pass
                     ctx.web.check_access(flush=True, stop_text=settings.web_stop_text)
                     if save_snapshot_to:
                         try:
