@@ -332,6 +332,8 @@
 
 /* Data pools */
 .pools-view { grid-template-columns: clamp(226px,24%,322px) minmax(0,1fr); }
+.pools-view[data-collapsed=true] { grid-template-columns: minmax(0,1fr); }
+.pools-view[data-collapsed=true] > .ops-list { display: none; }
 .ops-ui .pool-row { gap: 10px; }
 .ops-ui .pool-row .row-text { gap: 7px; }
 .pool-row .pool-row-icon {
@@ -391,7 +393,7 @@
   position: sticky;
   top: 0;
   z-index: 2;
-  height: 38px;
+  height: 34px;
   padding-inline: 8px;
   color: var(--muted);
   font-weight: 560;
@@ -400,7 +402,7 @@
   border-bottom: 1px solid #e1e7f2;
 }
 .schedule-heading { position: sticky; top: 0; z-index: 1; background: #f5f8fd; }
-.pool-table tbody td { height: 40px; border-bottom: 1px solid #edf1f7; }
+.pool-table tbody td { height: 36px; border-bottom: 1px solid #edf1f7; }
 .pool-table tbody tr { background: #fff; transition: background .12s; }
 .pool-table tbody tr:nth-child(even) { background: #fbfcff; }
 .pool-table tbody tr:hover, .pool-table tbody tr[data-checked=true], .schedule-row:not(.schedule-heading):hover { background: #f1f6ff; }
@@ -408,22 +410,23 @@
 .pool-table .pool-seq { padding-inline: 8px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .pool-table .pool-status-cell { padding-inline: 6px; }
 .pool-table .pool-status-cell button { min-height: 24px; padding: 0; }
-.pool-table .pool-used-cell { padding-inline: 6px; }
-.pool-table .pool-used-cell small { display: block; overflow: hidden; font-size: 10.5px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
+.pool-table .pool-status-cell small { display: block; overflow: hidden; font-size: 10px; line-height: 1.3; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 .pool-table .pool-actions { padding-inline: 6px; text-align: right; white-space: nowrap; }
 .pool-table .pool-actions button { width: 26px; min-height: 26px; opacity: .5; transition: opacity .12s; }
 .pool-table tr:hover .pool-actions button,
 .pool-table tr[data-checked=true] .pool-actions button,
 .pool-table .pool-actions button:focus-visible { opacity: 1; }
 .pool-table .pool-actions button.danger { color: #b32d48; }
-.pool-table .pool-tail { padding-inline: 0; text-align: center; }
+.pool-table .pool-tail { padding-inline: 0; text-align: center; white-space: nowrap; }
+.pool-table .pool-tail-btn { width: 26px; min-height: 26px; margin-inline: 1px; padding: 0; }
+.pool-table .pool-tail-btn svg { width: 14px; height: 14px; }
 .pool-table button.cell-value {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   justify-content: center;
   width: 100%;
-  min-height: 39px;
+  min-height: 35px;
   padding: 5px 8px;
   border: none;
   border-radius: 0;
@@ -441,6 +444,92 @@
 .pool-table .record-fields[data-compact=true] { grid-template-columns: minmax(0,1fr) !important; gap: 2px; }
 .pool-table .record-fields[data-compact=true] > * + * { padding-left: 0; color: var(--muted); font-size: 11px; }
 .pool-table .record-fields[data-compact=true] > :nth-child(2)::before { content: attr(data-field) ' · '; }
+
+/* 单元格即编辑器 */
+.pool-table .record-fields > .pool-cell { display: flex; align-items: center; }
+.pool-table .pool-cell .cell-value {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  overflow: hidden;
+}
+.pool-table .pool-cell .cell-value:enabled:hover { background: #eef4ff; border-color: #d6e2ff; }
+.pool-table .pool-cell .cell-value[data-readonly=true] { cursor: default; }
+.pool-table .pool-cell .cell-value[data-readonly=true]:enabled:hover { background: transparent; border-color: transparent; }
+.pool-table .pool-bool {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border: 1px solid #c5d2ea;
+  border-radius: 5px;
+  background: #fff;
+  color: #2f57d6;
+  font-size: 10px;
+  line-height: 1;
+}
+.pool-table .pool-bool.on { border-color: #3567ef; background: #eaf1ff; }
+.pool-table .pool-cell-editor { display: flex; width: 100%; min-width: 0; }
+.pool-table .pool-cell-input,
+.pool-table .pool-cell-editor select {
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 6px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.pool-table textarea.pool-cell-input { min-height: 56px; padding: 4px 6px; line-height: 1.45; white-space: pre-wrap; }
+.pool-table .pool-cell-input.bad { border-color: #e5484d; }
+.pool-table .seq-btn {
+  min-height: 24px;
+  padding: 0 4px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.pool-table .seq-btn:enabled:hover { color: #2349c5; background: #eaf1ff; }
+.pool-table .pool-draft-row { background: #fbfdff; }
+.pool-table .pool-draft-row td { height: 38px; border-bottom: 1px dashed #dbe4f5; }
+.pool-table .pool-draft-row .pool-check,
+.pool-table .pool-draft-row .pool-seq { color: #8fa0c0; }
+.pool-table .pool-draft-row input:not([type=checkbox]),
+.pool-table .pool-draft-row select {
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 6px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: #fff;
+}
+.pool-table .pool-draft-row .pool-draft-check { width: 15px; height: 15px; margin-inline: 6px; }
+.pool-table .pool-draft-na { padding-inline: 6px; color: #b3bfd6; }
+.pool-cell-menu { min-width: 220px; max-height: 300px; overflow: auto; padding: 6px; }
+
+/* 记录详情抽屉 */
+.ops-dialog.pool-drawer {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: auto;
+  transform: none;
+  width: min(460px,100vw);
+  max-height: none;
+  height: 100dvh;
+  border: none;
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: -24px 0 60px -28px #10224466;
+  animation: pool-drawer-in .16s ease-out;
+}
+@keyframes pool-drawer-in { from { opacity: .4; transform: translateX(18px); } to { opacity: 1; transform: none; } }
 .pool-table .pool-head-compact { display: block; overflow: hidden; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
 .pool-table .pool-col { position: relative; display: flex; align-items: center; min-width: 0; height: 100%; }
 .pool-table .pool-col-head {

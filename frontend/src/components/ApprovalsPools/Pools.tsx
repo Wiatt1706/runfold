@@ -4,7 +4,7 @@ import { UsageBadge } from '../ui/UsageBadge'
 import { useEffect, useRef, useState } from 'react'
 import * as Popover from '@radix-ui/react-popover'
 import {
-  ChevronLeft, ChevronRight, Columns3, Copy, Database, DatabaseZap, Download, Ellipsis, FileUp,
+  ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Database, DatabaseZap, Download, Ellipsis, FileUp,
   Kanban, ListFilter, ListRestart, Pencil, Plus, Search, Sparkles, Table2, Trash2, Upload,
 } from 'lucide-react'
 import { t } from '../../locale'
@@ -14,7 +14,7 @@ import { hasLockedPoolRows, isPoolRowLocked, poolStates, reviewActions } from '.
 import { Back, Empty, Operations, OpsDialog, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
 import type { Props } from './ApprovalsPoolsView'
 import { ImportRecords } from './ImportRecords'
-import { PoolRecords, RecordDialog } from './PoolRecords'
+import { PoolRecords, RecordDrawer } from './PoolRecords'
 import { FieldDialog, KanbanBoard, ViewDialog } from './TableModals'
 
 const modes = {
@@ -66,6 +66,7 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
   }
   const [busy, setBusy] = useState(false)
   const [revision, refresh] = useState(0)
+  const [collapsed, fold] = useState(false)
   const list = pools.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(search.trim().toLowerCase()))
   const active = list.find(p => p.id === id) || list[0]
   // Pin the visible pool when background runs reorder the list by update time.
@@ -138,7 +139,7 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
           <button onClick={() => installTemplate('account_proxy')}><Sparkles />{t('生成账号+代理关联示例', 'Account + Proxy template')}</button>
         </div>
       </Empty>
-    </div> : <div className="ops-panel ops-split pools-view" data-detail={detail && !!active}>
+    </div> : <div className="ops-panel ops-split pools-view" data-detail={detail && !!active} data-collapsed={collapsed}>
       <div className="ops-list">
         <div className="stack p-3">
           <div className="bar"><strong>{t('我的数据池', 'My pools')} · {list.length}</strong>
@@ -178,7 +179,8 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
         </div>
       </div>
       {active && <PoolDetail key={active.id} pool={active} allPools={pools} revision={revision} busy={busy}
-        act={act} edit={() => edit(active)} notify={onNotify} back={() => show(false)} />}
+        act={act} edit={() => edit(active)} notify={onNotify} back={() => show(false)}
+        collapsed={collapsed} fold={fold} reload={onRefresh} />}
     </div>}
     {form !== undefined && <PoolForm value={form} busy={busy} close={() => edit(undefined)}
       save={payload => act(async () => {
@@ -309,9 +311,12 @@ type DetailProps = {
   edit: () => void
   notify: Props['onNotify']
   back: () => void
+  collapsed: boolean
+  fold: (value: boolean) => void
+  reload: Props['onRefresh']
 }
 
-function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }: DetailProps) {
+function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, collapsed, fold, reload }: DetailProps) {
   const [data, setData] = useState<Awaited<ReturnType<typeof api.poolPage>>>()
   const [error, report] = useState('')
   const [query, search] = useState('')
@@ -321,6 +326,8 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }:
   const [selected, select] = useState<string[]>([])
   const [importing, toggle] = useState(false)
   const [record, inspect] = useState<DataPoolItem>()
+  const [addTick, setAddTick] = useState(0)
+  const [tick, bump] = useState(0)
   const [fieldModal, setFieldModal] = useState<DataField | null | undefined>(undefined)
   const [viewModal, setViewModal] = useState<DataView | null | undefined>(undefined)
   const [result, setResult] = useState('')
@@ -347,7 +354,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }:
       }
     }, query ? 180 : 0)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [id, updated_at, total_count, available_count, claimed_count, review_count, revision, page, status, query, viewId])
+  }, [id, updated_at, total_count, available_count, claimed_count, review_count, revision, tick, page, status, query, viewId])
 
   function changePage(next: number, value = query, state = status, nextView = viewId) {
     if (next === page && value === query && state === status && nextView === viewId) return
@@ -419,6 +426,47 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }:
   const copyLabel = t('复制', 'Copy')
   const clearLabel = t('清除筛选', 'Clear filters')
   const more = t('取用与维护', 'Use and maintain')
+  const listToggle = collapsed ? t('展开数据池列表', 'Show pool list') : t('收起数据池列表', 'Hide pool list')
+
+  function addRow() {
+    if (activeView?.view_type === 'kanban' || !(currentPool.fields?.length)) {
+      inspect(EMPTY_NEW_RECORD(currentPool))
+      return
+    }
+    setAddTick(n => n + 1)
+  }
+  async function createRow(cells: Record<string, any>) {
+    try {
+      await api.createPoolRow(id, cells)
+      bump(n => n + 1)
+      await reload()
+      notify(t('已新增记录', 'Row added'), 'success')
+      return true
+    } catch (e) {
+      notify(String(e), 'error')
+      return false
+    }
+  }
+  async function createRows(cells: Record<string, any>[]) {
+    try {
+      const result = await api.pushPoolItems(id, { items: cells }, { summary: true })
+      bump(n => n + 1)
+      await reload()
+      notify(t('已新增 ', 'Added ') + result.added + t(' 条记录', ' records'), 'success')
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }
+  // 内联编辑不锁 busy，连续回车录入时不能丢改动。
+  async function patchRow(itemId: string, patch: { cells?: Record<string, any>; status?: 'available' | 'consumed' }) {
+    try {
+      await api.patchPoolRow(id, itemId, patch)
+      bump(n => n + 1)
+      await reload()
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }
 
   return <div className="ops-detail">
     <Back label={t('返回数据池', 'Back to pools')} onClick={back} />
@@ -432,17 +480,20 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }:
           {pool.description && <p className="line-clamp-2 mt-1" title={pool.description}>{pool.description}</p>}
         </div>
         <div className="tools">
-          {(currentPool.fields?.length || 0) > 0 && (
-            <button className="primary" disabled={busy} onClick={() => inspect(EMPTY_NEW_RECORD(currentPool))}><Plus />{t('新增行', 'Add row')}</button>
-          )}
+          <button className="icon-btn ghost" title={listToggle} aria-label={listToggle} onClick={() => fold(!collapsed)}>
+            {collapsed ? <ChevronsRight /> : <ChevronsLeft />}
+          </button>
+          <button className="primary" disabled={busy} onClick={addRow}><Plus />{t('新增行', 'Add row')}</button>
           <button disabled={busy} onClick={() => toggle(true)}><Upload />{importLabel}</button>
-          <button disabled={busy} onClick={() => setFieldModal(null)}><Columns3 />{t('添加列', 'Add field')}</button>
-          <button disabled={busy} onClick={edit}><Pencil />{t('编辑', 'Edit')}</button>
           <Popover.Root open={menu} onOpenChange={setMenu}>
             <Popover.Trigger className="icon-btn" aria-label={more} title={more} disabled={busy}><Ellipsis /></Popover.Trigger>
             <Popover.Portal>
               <Popover.Content className="ops-ui pool-menu" sideOffset={5} align="end">
                 <small className="px-2 py-1">{more}</small>
+                <button className="ghost" disabled={busy} onClick={() => { setMenu(false); edit() }}>
+                  <Pencil />{t('编辑数据池', 'Edit pool')}
+                </button>
+                <span className="pool-menu-sep" />
                 {actions.map(({ label, icon: Icon, disabled, warning, danger, run }) =>
                   <button key={label} className={danger ? 'ghost danger' : 'ghost'} disabled={disabled || busy}
                     onClick={() => { setMenu(false); ask(label, pool.name + ' · ' + warning, () => act(run), !!danger) }}>
@@ -520,7 +571,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }:
             rows={rows}
             busy={busy}
             onInspect={inspect}
-            onPatchRow={(itemId, patch) => act(() => api.patchPoolRow(id, itemId, patch))}
+            onPatchRow={patchRow}
           />
         ) : (
           <PoolRecords
@@ -531,18 +582,19 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }:
             selected={selected}
             select={select}
             inspect={inspect}
-            copy={copy}
             remove={remove}
             onAddField={() => setFieldModal(null)}
             onEditField={f => setFieldModal(f)}
-            onPatchRow={(itemId, patch) => act(() => api.patchPoolRow(id, itemId, patch))}
-            onQuickAddRow={() => inspect(EMPTY_NEW_RECORD(currentPool))}
+            onPatchRow={patchRow}
+            onCreateRow={createRow}
+            onCreateRows={createRows}
+            addSignal={addTick}
           />
         )}
     </div>
     {data && !error && <div className="ops-bottom bar">
       <small>{t('共 ', 'Total ')}{data.matches}{t(' 条', data.matches === 1 ? ' record' : ' records')}
-        {!!rows.length && <span className="record-hint">{t(' · 点击内容查看或编辑', ' · Click a record to view or edit')}</span>}
+        {!!rows.length && <span className="record-hint">{t(' · 单击单元格直接编辑，回车保存；可直接粘贴多行数据', ' · Click a cell to edit, Enter to save, paste rows to bulk add')}</span>}
       </small>
       <div className="tools">
         <button className="icon-btn" aria-label={t('上一页', 'Previous page')} disabled={busy || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft /></button>
@@ -551,12 +603,13 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back }:
       </div>
     </div>}
     {record && (
-      <RecordDialog
+      <RecordDrawer
         pool={currentPool}
         record={record}
         busy={busy}
         close={() => inspect(undefined)}
         copy={() => copy([record])}
+        remove={() => remove([record])}
         resolveReview={resolveReview}
         save={value => act(async () => {
           await api.editPoolItem(id, record.id, record.raw_text, value)

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import * as Popover from '@radix-ui/react-popover'
-import { Check, Columns3, Copy, Database, Eye, KeyRound, Link2, Pencil, Plus, RotateCcw, Sigma, Trash2 } from 'lucide-react'
+import { Check, Columns3, Copy, Database, Eye, KeyRound, Link2, Plus, RotateCcw, Sigma, Trash2 } from 'lucide-react'
 import { t } from '../../locale'
 import type { DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision, SelectOption } from '../../types'
 import { isPoolRowLocked, poolStates, reviewActions } from '../../utils/poolRows'
@@ -16,6 +16,10 @@ function sharedFields(items: DataPoolItem[]) {
   if (!keys.length || keys.length > 6 || keys.some(key => !key.trim())) return []
   return items.every(item => keysOf(item.value).length === keys.length
     && keys.every(key => Object.prototype.hasOwnProperty.call(item.value, key))) ? keys : []
+}
+
+function objectValue(item: DataPoolItem): Record<string, any> | null {
+  return item.value && typeof item.value === 'object' && !Array.isArray(item.value) ? item.value : null
 }
 
 type ColumnLayout = { widths: Record<string, number>; hidden: string[] }
@@ -36,6 +40,10 @@ const DEFAULT_COLUMN_WIDTH: Record<DataFieldType, number> = {
   rollup: 108,
   json: 210,
 }
+
+// 计算列与草稿行可录入的类型；其余类型在表格里只读，交给详情抽屉维护。
+const READONLY_TYPES: DataFieldType[] = ['lookup', 'rollup']
+const DRAFT_TYPES: DataFieldType[] = ['text', 'number', 'boolean', 'select', 'secret_ref']
 
 function readColumnLayout(poolId: string): ColumnLayout {
   try {
@@ -63,6 +71,55 @@ function useElementWidth<T extends HTMLElement>() {
   return [ref, width] as const
 }
 
+function emptyCell(field: DataField) {
+  if (field.field_type === 'boolean') return false
+  if (field.field_type === 'link' || field.field_type === 'multi_select') return []
+  return ''
+}
+
+function isEditableField(field?: DataField) {
+  return !!field && !READONLY_TYPES.includes(field.field_type)
+}
+
+function cellText(field: DataField, value: any) {
+  if (value === undefined || value === null) return ''
+  if (field.field_type === 'json' || typeof value === 'object') {
+    return typeof value === 'string' ? value : JSON.stringify(value)
+  }
+  return String(value)
+}
+
+function parseCell(field: DataField, text: string) {
+  if (field.field_type === 'number') {
+    const trimmed = text.trim()
+    return trimmed === '' ? '' : Number(trimmed)
+  }
+  if (field.field_type === 'json') {
+    const trimmed = text.trim()
+    return trimmed === '' ? '' : JSON.parse(trimmed)
+  }
+  return text
+}
+
+function sameCell(a: unknown, b: unknown) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+}
+
+function importCell(field: DataField, raw: string) {
+  const text = raw.trim()
+  if (!text) return undefined
+  if (field.field_type === 'number') {
+    const n = Number(text)
+    return Number.isNaN(n) ? undefined : n
+  }
+  if (field.field_type === 'boolean') return /^(1|true|yes|y|on|是|✓)$/i.test(text)
+  if (field.field_type === 'multi_select') return text.split(/[,;、]/).map(s => s.trim()).filter(Boolean)
+  if (field.field_type === 'json') {
+    try { return JSON.parse(text) } catch { return text }
+  }
+  return text
+}
+
 type TableProps = {
   pool: DataPool
   view?: DataView
@@ -71,16 +128,17 @@ type TableProps = {
   selected: string[]
   select: (ids: string[]) => void
   inspect: (item: DataPoolItem) => void
-  copy: (items: DataPoolItem[]) => void
   remove: (items: DataPoolItem[]) => void
   onAddField: () => void
   onEditField: (field: DataField) => void
   onPatchRow: (itemId: string, patch: { cells?: Record<string, any>; status?: 'available' | 'consumed' }) => void
-  onQuickAddRow?: () => void
+  onCreateRow: (cells: Record<string, any>) => Promise<boolean>
+  onCreateRows: (cells: Record<string, any>[]) => void
+  addSignal: number
 }
 
 function renderCellContent(item: DataPoolItem, field: DataField | undefined, fallbackKey: string) {
-  const valObj = item.value && typeof item.value === 'object' && !Array.isArray(item.value) ? item.value : null
+  const valObj = objectValue(item)
   if (!valObj) return '—'
   const key = field?.field_key || fallbackKey
   const rawVal = valObj[key]
@@ -131,7 +189,7 @@ function renderCellContent(item: DataPoolItem, field: DataField | undefined, fal
   }
 
   if (field?.field_type === 'boolean') {
-    return rawVal ? '✓' : '—'
+    return <span className={'pool-bool' + (rawVal ? ' on' : '')}>{rawVal ? '✓' : ''}</span>
   }
 
   if (field?.field_type === 'select' && rawVal) {
@@ -159,19 +217,203 @@ function renderCellContent(item: DataPoolItem, field: DataField | undefined, fal
   return typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal)
 }
 
+function TextEditor({ field, initial, commit, cancel, step }: {
+  field: DataField
+  initial: any
+  commit: (next: any) => void
+  cancel: () => void
+  step: (row: number, col: number) => void
+}) {
+  const ref = useRef<HTMLInputElement & HTMLTextAreaElement>(null)
+  const done = useRef(false)
+  const [text, setText] = useState(() => cellText(field, initial))
+  const [bad, setBad] = useState('')
+  const multiline = field.field_type === 'json'
+  useEffect(() => {
+    ref.current?.focus()
+    ref.current?.select()
+  }, [])
+  function submit(row: number, col: number) {
+    if (done.current) return
+    let next: any
+    try {
+      next = parseCell(field, text)
+    } catch {
+      setBad(t('JSON 格式不正确', 'Invalid JSON'))
+      return
+    }
+    if (field.field_type === 'number' && typeof next === 'number' && Number.isNaN(next)) {
+      setBad(t('请输入数字', 'Enter a number'))
+      return
+    }
+    done.current = true
+    commit(next)
+    step(row, col)
+  }
+  function onKeyDown(event: React.KeyboardEvent) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (done.current) return
+      done.current = true
+      cancel()
+      return
+    }
+    if (event.key === 'Tab') {
+      event.preventDefault()
+      submit(0, event.shiftKey ? -1 : 1)
+      return
+    }
+    if (event.key === 'Enter' && !(multiline && event.shiftKey)) {
+      event.preventDefault()
+      submit(1, 0)
+    }
+  }
+  const shared = {
+    ref,
+    value: text,
+    autoFocus: true,
+    'aria-invalid': !!bad,
+    title: bad || undefined,
+    className: 'pool-cell-input' + (bad ? ' bad' : ''),
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      setText(event.target.value)
+      setBad('')
+    },
+    onKeyDown,
+    onBlur: () => submit(0, 0),
+  }
+  return multiline ? <textarea rows={3} {...shared} /> : <input type={field.field_type === 'number' ? 'number' : 'text'} step="any" {...shared} />
+}
+
+function SelectEditor({ field, initial, commit, cancel }: {
+  field: DataField
+  initial: any
+  commit: (next: any) => void
+  cancel: () => void
+}) {
+  const options = (field.config?.options || []) as SelectOption[]
+  return (
+    <span className="pool-cell-editor">
+      <select
+        autoFocus
+        value={String(initial ?? '')}
+        onChange={event => commit(event.target.value)}
+        onBlur={cancel}
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            cancel()
+          }
+        }}
+      >
+        <option value="">{t('-- 未选择 --', '-- None --')}</option>
+        {options.map(option => <option key={option.id} value={option.label}>{option.label}</option>)}
+      </select>
+    </span>
+  )
+}
+
+function SecretEditor({ initial, commit, cancel }: {
+  initial: any
+  commit: (next: any) => void
+  cancel: () => void
+}) {
+  const ref = useRef<HTMLSpanElement>(null)
+  useEffect(() => { ref.current?.querySelector('select')?.focus() }, [])
+  return (
+    <span
+      ref={ref}
+      className="pool-cell-editor"
+      onKeyDown={event => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          cancel()
+        }
+      }}
+    >
+      <SecretPicker value={String(initial || '')} onChange={commit} />
+    </span>
+  )
+}
+
+function MultiSelectEditor({ field, initial, save, close }: {
+  field: DataField
+  initial: any
+  save: (next: string[]) => void
+  close: () => void
+}) {
+  const options = (field.config?.options || []) as SelectOption[]
+  const values: string[] = Array.isArray(initial) ? initial : []
+  const toggle = (label: string) => save(values.includes(label) ? values.filter(v => v !== label) : [...values, label])
+  return (
+    <Popover.Root open onOpenChange={open => { if (!open) close() }}>
+      <Popover.Trigger asChild>
+        <button type="button" className="cell-value" autoFocus>{renderCellContent({ value: { [field.field_key]: values } } as DataPoolItem, field, field.field_key)}</button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content className="ops-ui pool-menu pool-cell-menu" sideOffset={4} align="start">
+          {options.length ? options.map(option => (
+            <button key={option.id} type="button" className="ghost" aria-pressed={values.includes(option.label)} onClick={() => toggle(option.label)}>
+              <span className="pool-col-check">{values.includes(option.label) && <Check />}</span>
+              <span>{option.label}</span>
+            </button>
+          )) : <small className="px-2 py-1">{t('该字段还没有选项', 'No options configured')}</small>}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  )
+}
+
+function LinkEditor({ field, initial, save, close }: {
+  field: DataField
+  initial: any
+  save: (next: string[]) => void
+  close: () => void
+}) {
+  const ids: string[] = Array.isArray(initial) ? initial : initial ? [String(initial)] : []
+  const multiple = !!field.config?.allow_multiple
+  return (
+    <Popover.Root open onOpenChange={open => { if (!open) close() }}>
+      <Popover.Trigger asChild>
+        <button type="button" className="cell-value" autoFocus>{renderCellContent({ value: { [field.field_key]: ids } } as DataPoolItem, field, field.field_key)}</button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content className="ops-ui pool-menu pool-cell-menu" sideOffset={4} align="start">
+          <LinkCellPicker
+            targetPoolId={String(field.config?.target_pool_id || '')}
+            allowMultiple={multiple}
+            valueIds={ids}
+            onChange={next => {
+              save(next)
+              if (!multiple) close()
+            }}
+          />
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  )
+}
+
 export function PoolRecords({
-  pool, view, rows, busy, selected, select, inspect, copy, remove,
-  onAddField, onEditField, onPatchRow, onQuickAddRow,
+  pool, view, rows, busy, selected, select, inspect, remove,
+  onAddField, onEditField, onPatchRow, onCreateRow, onCreateRows, addSignal,
 }: TableProps) {
   const [wrapRef, width] = useElementWidth<HTMLDivElement>()
   const [layout, setLayout] = useState<ColumnLayout>(() => readColumnLayout(pool.id))
   const [colsOpen, setColsOpen] = useState(false)
+  const [editing, setEditing] = useState<{ itemId: string; colId: string } | null>(null)
+  const [draft, setDraft] = useState<Record<string, any>>({})
 
   useEffect(() => {
     try {
       localStorage.setItem(COLUMN_LAYOUT_PREFIX + pool.id, JSON.stringify(layout))
     } catch { /* storage may be unavailable */ }
   }, [pool.id, layout])
+
+  useEffect(() => {
+    setEditing(null)
+    setDraft({})
+  }, [pool.id, view?.id])
 
   const schemaFields = (pool.fields || []).filter(f => !(view?.hidden_fields || []).includes(f.id))
   const hasSchema = schemaFields.length > 0
@@ -194,12 +436,33 @@ export function PoolRecords({
       : colDefs.map(col => `minmax(0,${widthOf(col)}px)`).join(' ') + ' minmax(0,1fr)',
   }
 
-  const used = rows.some(i => i.status === 'consumed' || isPoolRowLocked(i))
-  const showUsed = used && !compact
-  const showSeq = !tight
-  const showActions = !tight
   const all = rows.length > 0 && rows.every(i => selected.includes(i.id))
-  const label = t('复制', 'Copy')
+  const draftCols = colDefs.filter(col => col.field && DRAFT_TYPES.includes(col.field.field_type))
+  const activeEdit = editing && rows.some(row => row.id === editing.itemId) && colDefs.some(col => col.id === editing.colId)
+    ? editing
+    : null
+  const editingField = activeEdit ? colDefs.find(col => col.id === activeEdit.colId)?.field : undefined
+
+  function focusDraft(colId?: string) {
+    requestAnimationFrame(() => {
+      const scope = wrapRef.current
+      if (!scope) return
+      const first = () => scope.querySelector<HTMLElement>('.pool-draft-row input:not([type=checkbox]), .pool-draft-row select')
+      const target = (colId ? scope.querySelector<HTMLElement>('[data-draft-col="' + colId + '"]') : null) ?? first()
+      if (!target) return
+      if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement) {
+        target.focus()
+        return
+      }
+      const inner = target.querySelector<HTMLElement>('input,select,textarea')
+      if (inner) inner.focus()
+    })
+  }
+
+  useEffect(() => {
+    if (addSignal) focusDraft()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addSignal])
 
   function toggleField(fieldId: string) {
     setLayout(current => {
@@ -229,17 +492,215 @@ export function PoolRecords({
     window.addEventListener('pointerup', stop)
   }
 
+  function patchCell(item: DataPoolItem, col: ColumnDef, next: any) {
+    if (!col.field) return
+    const current = objectValue(item)?.[col.key]
+    if (!sameCell(current, next)) onPatchRow(item.id, { cells: { [col.key]: next } })
+  }
+
+  // 提交后移动焦点：回车下移、Tab 右移；越界时停在草稿行继续录入。
+  function step(from: { itemId: string; colId: string }, dRow: number, dCol: number) {
+    const rowIndex = rows.findIndex(row => row.id === from.itemId)
+    const colIndex = colDefs.findIndex(col => col.id === from.colId)
+    if (!dRow && !dCol) {
+      setEditing(null)
+      return
+    }
+    if (rowIndex < 0 || colIndex < 0) {
+      setEditing(null)
+      return
+    }
+    const nextRow = rowIndex + dRow
+    const nextCol = colIndex + dCol
+    if (nextCol < 0 || nextCol >= colDefs.length) {
+      setEditing(null)
+      return
+    }
+    if (nextRow >= rows.length) {
+      setEditing(null)
+      focusDraft(colDefs[nextCol].id)
+      return
+    }
+    if (nextRow < 0) {
+      setEditing(null)
+      return
+    }
+    setEditing({ itemId: rows[nextRow].id, colId: colDefs[nextCol].id })
+  }
+
+  function renderCell(item: DataPoolItem, col: ColumnDef) {
+    const field = col.field
+    const locked = isPoolRowLocked(item)
+    const editable = !!field && isEditableField(field) && !locked && !compact && !!objectValue(item)
+    const value = objectValue(item)?.[col.key]
+    if (activeEdit && activeEdit.itemId === item.id && activeEdit.colId === col.id && field) {
+      const from = { itemId: item.id, colId: col.id }
+      const close = () => setEditing(null)
+      if (field.field_type === 'select') {
+        return <SelectEditor field={field} initial={value} commit={next => { patchCell(item, col, next); close() }} cancel={close} />
+      }
+      if (field.field_type === 'secret_ref') {
+        return <SecretEditor initial={value} commit={next => { patchCell(item, col, next); close() }} cancel={close} />
+      }
+      if (field.field_type === 'multi_select') {
+        return <MultiSelectEditor field={field} initial={value} save={next => patchCell(item, col, next)} close={close} />
+      }
+      if (field.field_type === 'link') {
+        return <LinkEditor field={field} initial={value} save={next => patchCell(item, col, next)} close={close} />
+      }
+      return (
+        <TextEditor
+          field={field}
+          initial={value}
+          commit={next => patchCell(item, col, next)}
+          cancel={close}
+          step={(dRow, dCol) => step(from, dRow, dCol)}
+        />
+      )
+    }
+    return (
+      <button
+        type="button"
+        className="cell-value"
+        data-readonly={!editable}
+        title={editable ? t('点击直接编辑', 'Click to edit') : col.name}
+        onClick={() => {
+          if (!editable) {
+            inspect(item)
+            return
+          }
+          if (field!.field_type === 'boolean') {
+            patchCell(item, col, !value)
+            return
+          }
+          setEditing({ itemId: item.id, colId: col.id })
+        }}
+        onDoubleClick={() => inspect(item)}
+      >
+        {renderCellContent(item, field, col.key)}
+      </button>
+    )
+  }
+
+  function draftCell(col: ColumnDef) {
+    const field = col.field
+    if (!field || !DRAFT_TYPES.includes(field.field_type)) return <span className="pool-draft-na">—</span>
+    const value = draft[field.field_key]
+    const onKeyDown = (event: React.KeyboardEvent) => {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        void submitDraft(col.id)
+      }
+    }
+    if (field.field_type === 'boolean') {
+      return (
+        <input
+          type="checkbox"
+          className="pool-draft-check"
+          data-draft-col={col.id}
+          aria-label={field.name}
+          checked={!!value}
+          onChange={event => setDraft({ ...draft, [field.field_key]: event.target.checked })}
+        />
+      )
+    }
+    if (field.field_type === 'select') {
+      const options = (field.config?.options || []) as SelectOption[]
+      return (
+        <select
+          data-draft-col={col.id}
+          aria-label={field.name}
+          value={String(value ?? '')}
+          onKeyDown={onKeyDown}
+          onChange={event => setDraft({ ...draft, [field.field_key]: event.target.value })}
+        >
+          <option value="" />
+          {options.map(option => <option key={option.id} value={option.label}>{option.label}</option>)}
+        </select>
+      )
+    }
+    if (field.field_type === 'secret_ref') {
+      return (
+        <span className="pool-cell-editor" data-draft-col={col.id}>
+          <SecretPicker value={String(value || '')} onChange={key => setDraft({ ...draft, [field.field_key]: key })} />
+        </span>
+      )
+    }
+    const first = draftCols[0]?.id === col.id
+    return (
+      <input
+        type={field.field_type === 'number' ? 'number' : 'text'}
+        step="any"
+        data-draft-col={col.id}
+        aria-label={field.name}
+        placeholder={first ? t('输入后回车新增，可直接粘贴多行', 'Type and press Enter, or paste rows') : ''}
+        value={value ?? ''}
+        onKeyDown={onKeyDown}
+        onChange={event => setDraft({ ...draft, [field.field_key]: event.target.value })}
+      />
+    )
+  }
+
+  async function submitDraft(colId?: string) {
+    const cells: Record<string, any> = {}
+    for (const col of draftCols) {
+      const field = col.field!
+      const raw = draft[field.field_key]
+      if (field.field_type === 'boolean') {
+        if (raw === true) cells[field.field_key] = true
+        continue
+      }
+      if (raw === undefined || raw === null || String(raw).trim() === '') continue
+      if (field.field_type === 'number') {
+        const parsed = Number(raw)
+        if (!Number.isNaN(parsed)) cells[field.field_key] = parsed
+        continue
+      }
+      cells[field.field_key] = raw
+    }
+    if (!Object.keys(cells).length) return
+    if (await onCreateRow(cells)) {
+      setDraft({})
+      focusDraft(colId)
+    }
+  }
+
+  // 表格内直接粘贴多行（Tab 分列）即可批量追加，等同本地表格软件。
+  function onPaste(event: React.ClipboardEvent) {
+    if (!hasSchema || compact || editingField?.field_type === 'json') return
+    const text = event.clipboardData.getData('text/plain')
+    if (!text || !/[\n\t]/.test(text) || !draftCols.length) return
+    event.preventDefault()
+    const cells = text.split(/\r?\n/).map(line => line.replace(/\r$/, '')).filter(line => line.trim())
+      .map(line => {
+        const parts = line.includes('\t') ? line.split('\t') : [line]
+        const row: Record<string, any> = {}
+        parts.forEach((part, index) => {
+          const field = draftCols[index]?.field
+          if (!field) return
+          const value = importCell(field, part)
+          if (value !== undefined) row[field.field_key] = value
+        })
+        return row
+      })
+      .filter(row => Object.keys(row).length)
+    if (cells.length) onCreateRows(cells)
+  }
+
+  const showSeq = !tight
+  const showActions = !tight
+  const addLabel = t('添加字段', 'Add field')
+
   return (
-    <div className="pool-table-wrap" ref={wrapRef}>
+    <div className="pool-table-wrap" ref={wrapRef} onPaste={onPaste}>
       <table className="pool-table">
         <colgroup>
           <col style={{ width: 38 }} />
           {showSeq && <col style={{ width: 52 }} />}
           <col />
-          <col style={{ width: compact ? 76 : 96 }} />
-          {showUsed && <col style={{ width: 150 }} />}
-          {showActions && <col style={{ width: 82 }} />}
-          {hasSchema && <col style={{ width: 42 }} />}
+          <col style={{ width: compact ? 76 : 112 }} />
+          {showActions && <col style={{ width: 46 }} />}
+          {hasSchema && <col style={{ width: 72 }} />}
         </colgroup>
         <thead><tr>
           <th className="pool-check"><input type="checkbox" ref={el => { if (el) el.indeterminate = !!selected.length && !all }}
@@ -251,7 +712,7 @@ export function PoolRecords({
                 <span className="raw-cell">{t('数据内容', 'Content')}</span>
                 <button type="button" onClick={onAddField}
                   className="ghost !px-1.5 !py-0.5 !min-h-0 text-[11px] text-blue-600"
-                  title={t('添加多维字段', 'Add field')}>
+                  title={addLabel}>
                   <Plus className="w-3 h-3" />{t('添加列', 'Add field')}
                 </button>
               </div>
@@ -283,11 +744,13 @@ export function PoolRecords({
             )}
           </th>
           <th className="pool-status-cell">{t('状态', 'Status')}</th>
-          {showUsed && <th className="pool-used-cell">{t('取用时间 / 运行 ID', 'Used / Run ID')}</th>}
-          {showActions && <th className="pool-actions">{t('操作', 'Actions')}</th>}
+          {showActions && <th className="pool-actions" aria-label={t('操作', 'Actions')} />}
           {hasSchema && <th className="pool-tail">
+            <button type="button" className="ghost icon-btn pool-tail-btn" title={addLabel} aria-label={addLabel} onClick={onAddField}>
+              <Plus />
+            </button>
             <Popover.Root open={colsOpen} onOpenChange={setColsOpen}>
-              <Popover.Trigger className="ghost icon-btn !w-7 !h-7 !min-h-0" title={t('列设置', 'Columns')} aria-label={t('列设置', 'Columns')}>
+              <Popover.Trigger className="ghost icon-btn pool-tail-btn" title={t('列设置', 'Columns')} aria-label={t('列设置', 'Columns')}>
                 <Columns3 />
               </Popover.Trigger>
               <Popover.Portal>
@@ -304,9 +767,6 @@ export function PoolRecords({
                     )
                   })}
                   <span className="pool-menu-sep" />
-                  <button type="button" className="ghost" onClick={() => { setColsOpen(false); onAddField() }}>
-                    <Plus />{t('添加字段', 'Add field')}
-                  </button>
                   <button type="button" className="ghost" onClick={() => setLayout(current => ({ ...current, widths: {} }))}>
                     <RotateCcw />{t('重置列宽', 'Reset widths')}
                   </button>
@@ -316,25 +776,32 @@ export function PoolRecords({
           </th>}
         </tr></thead>
         <tbody>{rows.map(item => {
-          const isObj = item.value && typeof item.value === 'object' && !Array.isArray(item.value)
+          const valObj = objectValue(item)
           const locked = isPoolRowLocked(item)
           const runId = item.claim_run_id || item.consumed_by_run_id
           return (
             <tr key={item.id} data-checked={selected.includes(item.id)}>
               <td className="pool-check"><input type="checkbox" aria-label={t('选择记录 ', 'Select record ') + item.seq} checked={selected.includes(item.id)}
                 onChange={e => select(e.target.checked ? [...selected, item.id] : selected.filter(k => k !== item.id))} /></td>
-              {showSeq && <td className="pool-seq">{item.seq}</td>}
-              <td className="pool-data-cell"><button className="cell-value" title={item.status === 'available' ? t('查看或编辑记录', 'View or edit record') : t('查看记录', 'View record')}
-                onClick={() => inspect(item)}>
-                {!!colDefs.length && isObj && <span className="record-fields" style={columns} data-compact={compact}>
-                  {renderedCols.map(col => (
-                    <span key={col.id} data-field={col.name}>
-                      {renderCellContent(item, col.field, col.key)}
-                    </span>
-                  ))}
-                </span>}
-                <pre className="raw-cell">{item.raw_text}</pre>
-              </button></td>
+              {showSeq && <td className="pool-seq">
+                <button type="button" className="ghost seq-btn" title={t('查看记录详情', 'View record details')}
+                  aria-label={t('记录详情 ', 'Record details ') + item.seq} onClick={() => inspect(item)}>{item.seq}</button>
+              </td>}
+              <td className="pool-data-cell">
+                {colDefs.length && valObj ? (
+                  <div className="record-fields" style={columns} data-compact={compact}>
+                    {renderedCols.map(col => (
+                      <span key={col.id} className="pool-cell" data-field={col.name}>
+                        {renderCell(item, col)}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <button className="cell-value raw" title={t('查看记录', 'View record')} onClick={() => inspect(item)}>
+                    <pre className="raw-cell">{item.raw_text}</pre>
+                  </button>
+                )}
+              </td>
               <td className="pool-status-cell">
                 <button
                   type="button"
@@ -347,12 +814,9 @@ export function PoolRecords({
                     {poolStates[item.status]}
                   </span>
                 </button>
+                {runId && <small title={item.consumed_at || runId}>{runId}</small>}
               </td>
-              {showUsed && <td className="pool-used-cell"><small>{item.consumed_at || '—'}</small>
-                <small title={runId || ''}>{runId}</small>
-              </td>}
               {showActions && <td className="pool-actions">
-                <button className="ghost icon-btn" title={label} aria-label={label + ' ' + item.seq} onClick={() => copy([item])}><Copy /></button>
                 {item.status === 'review' ? (
                   <button disabled={busy} className="ghost icon-btn" aria-label={t('核对记录 ', 'Review record ') + item.seq}
                     title={t('核对记录', 'Review record')} onClick={() => inspect(item)}><Eye /></button>
@@ -364,63 +828,74 @@ export function PoolRecords({
               {hasSchema && <td />}
             </tr>
           )
-        })}</tbody>
+        })}
+        </tbody>
+        {hasSchema && !compact && (
+          <tfoot>
+            <tr className="pool-draft-row">
+              <td className="pool-check"><Plus className="w-3.5 h-3.5" /></td>
+              {showSeq && <td className="pool-seq">+</td>}
+              <td className="pool-data-cell">
+                <div className="record-fields" style={columns}>
+                  {colDefs.map(col => (
+                    <span key={col.id} className="pool-cell" data-field={col.name}>
+                      {draftCell(col)}
+                    </span>
+                  ))}
+                </div>
+              </td>
+              <td className="pool-status-cell"><small>{t('新增', 'New')}</small></td>
+              {showActions && <td className="pool-actions" />}
+              <td />
+            </tr>
+          </tfoot>
+        )}
       </table>
-      {!!schemaFields.length && onQuickAddRow && (
-        <div className="px-4 py-2 border-b border-slate-100">
-          <button type="button" disabled={busy} className="ghost text-blue-600 !min-h-7 !px-2" onClick={onQuickAddRow}>
-            <Plus />{t('新增一行', 'Add row')}
-          </button>
-        </div>
-      )}
     </div>
   )
 }
 
-export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, resolveReview }: {
-  pool?: DataPool
+export function RecordDrawer({ pool, record, busy, close, copy, remove, save, patchRow, resolveReview }: {
+  pool: DataPool
   record: DataPoolItem
   busy: boolean
   close: () => void
   copy: () => void
+  remove: () => void
   save: (value: unknown) => void
-  patchRow?: (cells: Record<string, any>, status?: 'available' | 'consumed') => void
+  patchRow: (cells: Record<string, any>, status?: 'available' | 'consumed') => void
   resolveReview: (decision: PoolReviewDecision) => void
 }) {
-  const [editing, edit] = useState(record.id === '__new__')
-  const [error, report] = useState('')
   const isNew = record.id === '__new__'
-  const schemaFields = pool?.fields || []
-  const text = typeof record.value === 'string'
-  const initial = text ? record.raw_text : JSON.stringify(record.value, null, 2)
-  const [source, setSource] = useState<string>(initial)
-
+  const fields = pool.fields || []
+  const locked = isPoolRowLocked(record)
+  const valObj = objectValue(record)
+  const useSchema = fields.length > 0 && (isNew || !!valObj)
   const keys = keysOf(record.value)
-  const useSchemaForm = (schemaFields.length > 0 && (isNew || (typeof record.value === 'object' && record.value !== null && !Array.isArray(record.value))))
-  const simpleFields = !useSchemaForm && !!keys.length && keys.every(key => typeof record.value[key] === 'string')
-
-  const [values, setValues] = useState<Record<string, any>>(() => {
-    if (useSchemaForm) {
-      const base: Record<string, any> = typeof record.value === 'object' && record.value ? { ...record.value } : {}
-      for (const f of schemaFields) {
-        if (!(f.field_key in base)) {
-          base[f.field_key] = f.field_type === 'boolean' ? false : f.field_type === 'link' || f.field_type === 'multi_select' ? [] : ''
-        }
-      }
+  const simpleFields = !useSchema && keys.length > 0 && keys.every(key => typeof record.value[key] === 'string')
+  const rawSource = typeof record.value === 'string' ? record.raw_text : JSON.stringify(record.value, null, 2)
+  const [source, setSource] = useState(rawSource)
+  const [error, report] = useState('')
+  const [baseline] = useState<Record<string, any>>(() => {
+    if (useSchema) {
+      const base: Record<string, any> = valObj ? { ...valObj } : {}
+      for (const f of fields) if (!(f.field_key in base)) base[f.field_key] = emptyCell(f)
       return base
     }
-    return simpleFields ? record.value : {}
+    return simpleFields ? { ...record.value } : {}
   })
+  const [values, setValues] = useState(baseline)
+  const dirty = useSchema || simpleFields ? !sameCell(values, baseline) : source !== rawSource
 
   function submit() {
-    if (useSchemaForm && patchRow) {
+    if (useSchema) {
       const cleaned: Record<string, any> = {}
-      for (const f of schemaFields) {
-        if (f.field_type === 'lookup' || f.field_type === 'rollup') continue
+      for (const f of fields) {
+        if (READONLY_TYPES.includes(f.field_type)) continue
         let v = values[f.field_key]
         if (f.field_type === 'number') {
           v = v === '' || v === null || v === undefined ? '' : Number(v)
-          if (Number.isNaN(v)) {
+          if (typeof v === 'number' && Number.isNaN(v)) {
             report(t(`字段「${f.name}」必须是有效数字`, `${f.name} must be a number`))
             return
           }
@@ -433,7 +908,7 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
     }
     let value: unknown
     try {
-      value = simpleFields ? values : text ? source : JSON.parse(source)
+      value = simpleFields ? values : typeof record.value === 'string' ? source : JSON.parse(source)
     } catch {
       report(t('请检查 JSON 格式。', 'Check the JSON syntax.'))
       return
@@ -447,11 +922,11 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
   }
 
   return (
-    <OpsDialog title={isNew ? t('新增记录', 'New record') : t('数据详情', 'Record') + ' #' + record.seq} icon={Database} busy={busy} close={close}>
+    <OpsDialog title={isNew ? t('新增记录', 'New record') : '#' + record.seq + ' · ' + poolStates[record.status]} icon={Database} busy={busy} close={close} variant="pool-drawer">
       <div className="ops-body stack scroll">
         {!isNew && <small>{poolStates[record.status]} · {record.created_at}</small>}
         {record.consumed_at && <p>{record.consumed_at} · {record.consumed_by_run_id}</p>}
-        {isPoolRowLocked(record) && (
+        {locked && (
           <div className={'note break-all ' + (record.status === 'review' ? 'warn' : 'info')}>
             <strong>{record.status === 'review'
               ? t('本轮未确认完成，请先检查实际操作结果。', 'Completion was not confirmed. Check the actual result first.')
@@ -462,11 +937,11 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
           </div>
         )}
 
-        {useSchemaForm ? (
-          schemaFields.map(f => {
+        {useSchema ? (
+          fields.map(f => {
             const val = values[f.field_key]
             const resolved = record.resolved?.[f.field_key]
-            if (f.field_type === 'lookup' || f.field_type === 'rollup') {
+            if (READONLY_TYPES.includes(f.field_type)) {
               const display = Array.isArray(resolved) ? resolved.join(', ') : (resolved ?? '—')
               return (
                 <div key={f.id} className="field">
@@ -481,19 +956,19 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
               return (
                 <div key={f.id} className="field">
                   <span>{f.name} <small>({t('跨表关联', 'Link')})</small></span>
-                  {editing ? (
+                  {locked ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {resolvedList.length ? resolvedList.map((entry: any) => (
+                        <span key={entry.id} className="badge info">{entry.label}</span>
+                      )) : <small>{t('未关联', 'Unlinked')}</small>}
+                    </div>
+                  ) : (
                     <LinkCellPicker
                       targetPoolId={String(f.config?.target_pool_id || '')}
                       allowMultiple={!!f.config?.allow_multiple}
                       valueIds={ids}
                       onChange={nextIds => setValues({ ...values, [f.field_key]: nextIds })}
                     />
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {resolvedList.length ? resolvedList.map((entry: any) => (
-                        <span key={entry.id} className="badge info">{entry.label}</span>
-                      )) : <small>{t('未关联', 'Unlinked')}</small>}
-                    </div>
                   )}
                 </div>
               )
@@ -502,10 +977,10 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
               return (
                 <label key={f.id} className="field">
                   <span>{f.name} <small>({t('凭据引用', 'Secret')})</small></span>
-                  {editing ? (
-                    <SecretPicker value={String(val || '')} onChange={k => setValues({ ...values, [f.field_key]: k })} />
-                  ) : (
+                  {locked ? (
                     <span className="badge warn">{val ? `🔑 ${val}` : t('未绑定', 'Unbound')}</span>
+                  ) : (
+                    <SecretPicker value={String(val || '')} onChange={k => setValues({ ...values, [f.field_key]: k })} />
                   )}
                 </label>
               )
@@ -513,7 +988,7 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
             if (f.field_type === 'boolean') {
               return (
                 <label key={f.id} className="tools">
-                  <input type="checkbox" disabled={!editing} checked={!!val} onChange={e => setValues({ ...values, [f.field_key]: e.target.checked })} />
+                  <input type="checkbox" disabled={locked} checked={!!val} onChange={e => setValues({ ...values, [f.field_key]: e.target.checked })} />
                   <span>{f.name}</span>
                 </label>
               )
@@ -523,7 +998,7 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
               return (
                 <label key={f.id} className="field">
                   {f.name}
-                  <select disabled={!editing} value={String(val ?? '')} onChange={e => setValues({ ...values, [f.field_key]: e.target.value })}>
+                  <select disabled={locked} value={String(val ?? '')} onChange={e => setValues({ ...values, [f.field_key]: e.target.value })}>
                     <option value="">{t('-- 未选择 --', '-- None --')}</option>
                     {opts.map(o => <option key={o.id} value={o.label}>{o.label}</option>)}
                   </select>
@@ -534,57 +1009,68 @@ export function RecordDialog({ pool, record, busy, close, copy, save, patchRow, 
               return (
                 <label key={f.id} className="field">
                   {f.name}
-                  <input type="number" step="any" readOnly={!editing} value={val ?? ''} onChange={e => setValues({ ...values, [f.field_key]: e.target.value })} />
+                  <input type="number" step="any" readOnly={locked} value={val ?? ''} onChange={e => setValues({ ...values, [f.field_key]: e.target.value })} />
                 </label>
+              )
+            }
+            if (f.field_type === 'multi_select') {
+              const opts = (f.config?.options || []) as SelectOption[]
+              const list: string[] = Array.isArray(val) ? val : []
+              return (
+                <div key={f.id} className="field">
+                  {f.name}
+                  <div className="flex flex-wrap gap-1.5">
+                    {opts.map(o => (
+                      <button key={o.id} type="button" disabled={locked} aria-pressed={list.includes(o.label)}
+                        className={'!min-h-7 !px-2 !py-1 text-xs ' + (list.includes(o.label) ? 'primary' : '')}
+                        onClick={() => setValues({ ...values, [f.field_key]: list.includes(o.label) ? list.filter(v => v !== o.label) : [...list, o.label] })}>
+                        {o.label}
+                      </button>
+                    ))}
+                    {!opts.length && <small>{t('该字段还没有选项', 'No options configured')}</small>}
+                  </div>
+                </div>
               )
             }
             const strVal = typeof val === 'string' ? val : val == null ? '' : JSON.stringify(val)
             return (
               <label key={f.id} className="field">
                 {f.name}
-                <textarea rows={strVal.includes('\n') ? 3 : 1} readOnly={!editing} value={strVal}
-                  onChange={e => setValues({ ...values, [f.field_key]: e.target.value })} />
+                <textarea className={f.field_type === 'json' ? 'font-mono' : undefined} rows={strVal.includes('\n') || f.field_type === 'json' ? 3 : 1}
+                  readOnly={locked} value={strVal} onChange={e => setValues({ ...values, [f.field_key]: e.target.value })} />
               </label>
             )
           })
         ) : simpleFields ? (
           keys.map(key => (
             <label key={key} className="field">{key}
-              <textarea rows={String(values[key]).includes('\n') ? 3 : 1} readOnly={!editing} value={values[key]}
+              <textarea rows={String(values[key]).includes('\n') ? 3 : 1} readOnly={locked} value={values[key]}
                 onChange={e => setValues({ ...values, [key]: e.target.value })} />
             </label>
           ))
-        ) : editing ? (
-          <label className="field">{text ? t('数据内容', 'Content') : 'JSON'}
-            <textarea className="font-mono" rows={8} value={source} onChange={e => setSource(e.target.value)} />
-          </label>
         ) : (
-          <pre className="code-block">{initial}</pre>
+          <label className="field">{typeof record.value === 'string' ? t('数据内容', 'Content') : 'JSON'}
+            <textarea className="font-mono" rows={10} readOnly={locked} value={source} onChange={e => setSource(e.target.value)} />
+          </label>
         )}
         {error && <p role="alert" className="note bad">{error}</p>}
       </div>
-      <div className="ops-bottom tools justify-end">
-        {editing ? <>
-          <button disabled={busy} onClick={() => {
-            if (isNew) { close(); return }
-            edit(false)
-            setSource(initial)
-            if (simpleFields || useSchemaForm) setValues(record.value)
-            report('')
-          }}>{t('取消', 'Cancel')}</button>
-          <button className="primary" disabled={busy} onClick={submit}>{t('保存修改', 'Save changes')}</button>
-        </> : <>
+      <div className="ops-bottom bar">
+        <div className="tools">
           {!isNew && <button onClick={copy}><Copy />{t('复制', 'Copy')}</button>}
+          {!isNew && !locked && <button className="danger" disabled={busy} onClick={remove}><Trash2 />{t('删除', 'Delete')}</button>}
+        </div>
+        <div className="tools">
           {record.status === 'review' && <>
             <button disabled={busy || !record.review_id} onClick={() => resolveReview('release')}>{reviewActions.release.label}</button>
             <button className="primary" disabled={busy || !record.review_id} onClick={() => resolveReview('complete')}>{reviewActions.complete.label}</button>
           </>}
-          {(record.status === 'available' || (record.status === 'consumed' && useSchemaForm)) && (
-            <button className="primary" disabled={busy} onClick={() => edit(true)}>
-              <Pencil />{t('编辑记录', 'Edit record')}
+          {!locked && (
+            <button className="primary" disabled={busy || !dirty} onClick={submit}>
+              {isNew ? t('新增', 'Add') : t('保存', 'Save')}
             </button>
           )}
-        </>}
+        </div>
       </div>
     </OpsDialog>
   )

@@ -149,10 +149,11 @@ def check_workspace(db):
         click("Confirm import")
         page.locator(".pool-table .record-fields").get_by_text("Paris, FR", exact=True).click()
         assert db.get_pool("Orders")["available_count"] == 1
-        click("Edit record")
+        cell = page.locator(".pool-table .pool-cell-input")
+        cell.wait_for()
         preview("record-edit")
-        page.get_by_role("textbox", name="city", exact=True).fill("Paris, France")
-        click("Save changes")
+        cell.fill("Paris, France")
+        cell.press("Enter")
         page.locator(".pool-table .record-fields").get_by_text("Paris, France", exact=True).wait_for()
         item = db.get_pool("Orders")["items"][0]
         assert item["seq"] == 1 and item["value"] == {"order": "001", "city": "Paris, France"}

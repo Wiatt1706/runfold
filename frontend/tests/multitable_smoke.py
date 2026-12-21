@@ -76,11 +76,12 @@ def check():
         page.get_by_role("button", name="Save", exact=True).click()
         page.locator("span", has_text="Uncategorized").first.wait_for()
 
-        # 4. Switch back to All rows and add a row via structured RecordDialog
+        # 4. Switch back to All rows and add a row inline from the draft row
         page.get_by_role("button", name="All rows", exact=True).click()
         page.get_by_role("button", name="Add row", exact=True).first.click()
-        page.get_by_role("textbox", name="账号名称", exact=True).fill("gamma_shop_03")
-        page.get_by_role("button", name="Save changes", exact=True).click()
+        draft = page.get_by_role("textbox", name="账号名称", exact=True)
+        draft.fill("gamma_shop_03")
+        draft.press("Enter")
         page.locator(".pool-table .record-fields").get_by_text("gamma_shop_03", exact=True).wait_for()
 
         assert not errors, errors
