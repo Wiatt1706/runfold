@@ -2,17 +2,16 @@ import { useLayoutEffect, useMemo, useRef } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import type { FlowRow } from './stepTree'
 
-export const FLOW_GUTTER_W = 48
-const TRACK_PITCH = 18
-const STROKE = 2
-const TRUNK = '#c5cede'
+export const FLOW_GUTTER_W = 44
+const TRUNK = '#bdcadc'
 
 function getRailX(track: number) {
-  return 10 + track * TRACK_PITCH
+  // Leave room for the title even inside deeply nested groups.
+  return 10 + Math.min(4, track) * 16 + Math.round(16 * Math.log2(1 + Math.max(0, track - 4)))
 }
 
 export function getRailIndent(depth: number) {
-  return getRailX(depth) + 12
+  return getRailX(depth) + 13
 }
 
 type Span = { header: Extract<FlowRow, { kind: 'branch_header' }>; start: number; end: number }
@@ -36,13 +35,25 @@ function branchSpans(rows: FlowRow[]) {
 }
 
 function branchPath(parent: number, child: number, fork: number, merge: number) {
-  // Equal run and rise keep both diagonals at 45° even when step heights change.
-  const half = (child - parent) / 2
-  return `M${parent} ${fork - half} L${child} ${fork + half} V${merge - half} L${parent} ${merge + half}`
+  // Vertical tangents at both ends keep the return smooth across adjacent branches.
+  const bend = Math.min(8, (merge - fork) / 3)
+  return `M${parent} ${fork - bend} C${parent} ${fork + 2} ${child} ${fork - 2} ${child} ${fork + bend} ` +
+    `V${merge - bend} C${child} ${merge + 2} ${parent} ${merge - 2} ${parent} ${merge + bend}`
+}
+
+export function branchTrail(rows: FlowRow[], id?: string | null) {
+  const stack: string[] = []
+  if (!id) return new Set<string>()
+  for (const row of rows) {
+    if (row.kind === 'step' && row.key === id) break
+    if (row.kind === 'branch_header') stack.push(row.key)
+    if (row.kind === 'branch_footer') stack.pop()
+  }
+  return new Set(stack)
 }
 
 /** One SVG path per branch. Resizing a card moves its joins without restarting any dashes. */
-export function FlowRails({ rows }: { rows: FlowRow[] }) {
+export function FlowRails({ rows, trail }: { rows: FlowRow[]; trail: Set<string> }) {
   const svgRef = useRef<SVGSVGElement>(null)
   const spans = useMemo(() => branchSpans(rows), [rows])
   const trunk = getRailX(0)
@@ -70,28 +81,31 @@ export function FlowRails({ rows }: { rows: FlowRow[] }) {
 
   return <svg ref={svgRef} aria-hidden="true" className="af-flow-rails absolute top-0 pointer-events-none overflow-visible"
     style={{ left: FLOW_GUTTER_W, height: 'calc(100% - 20px)' }} width={getRailIndent(depth)} fill="none"
-    strokeWidth={STROKE} strokeLinecap="butt" strokeLinejoin="miter">
+    strokeWidth={1.6} strokeLinecap="round">
     <line x1={trunk} x2={trunk} y1="14" y2="100%" stroke={TRUNK}/>
     {spans.map(({header}) => <path key={header.key} data-branch={header.branch}
-      stroke={header.railColor} strokeDasharray={header.isDashed ? '4 5' : undefined}/>)}
+      data-current={trail.has(header.key)} stroke={header.railColor} strokeDasharray={header.isDashed ? '3 5' : undefined}/>)}
     <circle cx={trunk} cy="100%" r={4} fill="#fff" stroke={TRUNK}/>
     <circle cx={trunk} cy={14} r={5} fill="#fff" stroke="#496bdf"/>
     <circle cx={trunk} cy={14} r={2} fill="#496bdf"/>
   </svg>
 }
 
-export function StepRailCell({ track, expanded, onToggle }: {
+export function StepRailCell({ track, color, active, expanded, onToggle }: {
   track: number
+  color: string
+  active: boolean
   expanded?: boolean
   onToggle?: () => void
 }) {
   const label = expanded ? '折叠嵌套步骤' : '展开嵌套步骤'
-  return <div data-rail-cell className="relative shrink-0 select-none" style={{ width: getRailIndent(track) }}>
-    {onToggle && <button type="button" aria-expanded={expanded} aria-label={label} title={label}
-      className="absolute top-1/2 -translate-y-1/2 grid place-items-center size-[18px] rounded-[5px] border border-slate-200 bg-white text-slate-600 hover:border-blue-300 hover:text-blue-700 focus-visible:ring-2"
-      style={{ left: getRailX(track) - 9 }}
+  return <div data-rail-cell data-current={active} className="relative shrink-0 select-none"
+    style={{ width: getRailIndent(track), color }}>
+    {onToggle ? <button type="button" aria-expanded={expanded} aria-label={label} title={label}
+      className="af-rail-toggle"
+      style={{ left: getRailX(track) }}
       onClick={event => { event.stopPropagation(); onToggle() }}>
       {expanded ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}
-    </button>}
+    </button> : <span aria-hidden className="af-rail-pin" style={{ left: getRailX(track) }}/>}
   </div>
 }

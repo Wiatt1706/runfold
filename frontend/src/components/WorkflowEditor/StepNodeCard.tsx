@@ -12,6 +12,7 @@ import {
   Code2,
   Copy,
   Crosshair,
+  Ellipsis,
   GripVertical,
   Loader2,
   MessageSquare,
@@ -68,6 +69,7 @@ interface FlatStepRowProps {
   index: number
   siblingCount: number
   track: number
+  railColor: string
   lineNumber?: number
   parentId: string | null
   branch: BranchKey | null
@@ -319,6 +321,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
   index,
   siblingCount,
   track,
+  railColor,
   lineNumber,
   parentId,
   branch,
@@ -425,7 +428,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
     </button>
   )
   const rail = (
-    <StepRailCell track={track}
+    <StepRailCell track={track} color={railColor} active={isSelected || isPacked || stName === 'running' || isSearchActive}
       expanded={hasChildrenOpen}
       onToggle={isContainer ? () => callbacks.onToggleCollapse(isReadOnlySubWf ? rowKey : step.id)
         : targetSubWf ? () => callbacks.onToggleExpandSubWorkflow?.(step.id) : undefined} />
@@ -437,16 +440,17 @@ export const StepNodeCard = React.memo(function StepNodeCard({
       data-no-drag="1"
       onClick={(e) => e.stopPropagation()}
       className={cn(
-        'absolute top-0.5 right-1 z-30 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-white/95 backdrop-blur-md border border-[#dfe3ec] shadow-sm transition-all duration-150',
+        'af-step-dock absolute top-1/2 -translate-y-1/2 right-1 z-30 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-white/95 border border-[#dfe3ec] shadow-sm transition-opacity duration-150',
         isHoveredSelf
-          ? 'opacity-100 translate-y-0 pointer-events-auto'
-          : 'opacity-0 translate-y-0.5 pointer-events-none focus-within:opacity-100 focus-within:translate-y-0 focus-within:pointer-events-auto'
+          ? 'opacity-100 pointer-events-auto'
+          : 'opacity-0 pointer-events-none focus-within:opacity-100 focus-within:pointer-events-auto'
       )}
     >
       <Tooltip>
         <TooltipTrigger asChild>
           <button
             type="button"
+            aria-label={tr('上移', 'Move up')}
             disabled={index === 0}
             onClick={() => callbacks.onMoveStep(step.id, -1)}
             className="p-1 rounded-md text-[#64748b] hover:bg-[#f4f5f7] hover:text-[#18181b] disabled:opacity-30 transition"
@@ -460,6 +464,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
         <TooltipTrigger asChild>
           <button
             type="button"
+            aria-label={tr('下移', 'Move down')}
             disabled={isLast}
             onClick={() => callbacks.onMoveStep(step.id, 1)}
             className="p-1 rounded-md text-[#64748b] hover:bg-[#f4f5f7] hover:text-[#18181b] disabled:opacity-30 transition"
@@ -473,6 +478,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
         <TooltipTrigger asChild>
           <button
             type="button"
+            aria-label={tr('复制步骤', 'Duplicate step')}
             onClick={() => callbacks.onDuplicateStep(step.id)}
             className="p-1 rounded-md text-[#64748b] hover:bg-[#f4f5f7] hover:text-[#18181b] transition"
           >
@@ -485,6 +491,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
         <TooltipTrigger asChild>
           <button
             type="button"
+            aria-label={step.enabled ? tr('禁用此步', 'Disable step') : tr('启用此步', 'Enable step')}
             onClick={() => callbacks.onToggleEnabled(step.id)}
             className={cn('p-1 rounded-md hover:bg-[#f4f5f7] transition', step.enabled ? 'text-[#16a34a]' : 'text-[#a1a1aa]')}
           >
@@ -497,6 +504,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
         <TooltipTrigger asChild>
           <button
             type="button"
+            aria-label={tr('删除步骤', 'Delete step')}
             onClick={() => callbacks.onDeleteStep(step.id)}
             className="p-1 rounded-md text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] transition"
           >
@@ -505,6 +513,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
         </TooltipTrigger>
         <TooltipContent>删除 (Del)</TooltipContent>
       </Tooltip>
+      <Ellipsis aria-hidden className="af-dock-more" size={16} />
     </div>
   )
 
@@ -661,7 +670,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
       >
         {unifiedGutter}
         {rail}
-        <div className="flex-1 min-w-0 pl-[5px] py-1.5 flex items-center gap-1.5" data-drop-body>
+        <div className="flex-1 min-w-0 pl-[5px] py-1 flex items-center gap-1.5" data-drop-body>
           <div
             onClick={selectThis}
             className={cn(
@@ -717,6 +726,8 @@ export const StepNodeCard = React.memo(function StepNodeCard({
             )}
           </div>
 
+          {!/^(等待|wait)$/i.test(step.name) && <button type="button" onClick={selectThis}
+            title={step.name} className="truncate text-xs text-slate-600">{step.name}</button>}
           {!isReadOnlySubWf && !packMode && (
             <div className={cn('inline-flex items-center gap-0.5 transition-opacity', isHoveredSelf || isSelected ? 'opacity-100' : 'opacity-0')}>
               {callbacks.onOpenCodeForStep && (
@@ -772,12 +783,12 @@ export const StepNodeCard = React.memo(function StepNodeCard({
       {unifiedGutter}
       {rail}
 
-      <div className={cn('flex-1 min-w-0 relative', compact ? 'py-[3px]' : 'py-[5px]')} data-drop-body>
+      <div className={cn('flex-1 min-w-0 relative', compact ? 'py-0.5' : 'py-[5px]')} data-drop-body>
         <div
           onClick={selectThis}
           className={cn(
             'af-step-body relative w-full rounded-lg border cursor-pointer transition-colors',
-            compact ? 'pl-1 pr-2 py-[5px]' : 'px-3 py-2',
+            compact ? 'pl-1 pr-2 py-1' : 'px-3 py-2',
             isReadOnlySubWf
               ? 'bg-[#fafbff] border-dashed border-[#c7d2fe] hover:border-[#818cf8]'
               : stName === 'running'
@@ -789,7 +800,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
               : stName === 'waiting_approval'
               ? 'bg-[#fdf7ff] border-[#c084fc]'
               : isSelected
-              ? 'bg-[#f1f5ff] border-[#c8d7fa]'
+              ? 'bg-[#eff5ff] border-[#b4cffb]'
               : isCodeHovered
               ? 'bg-[#f8faff] border-[#6366f1]/55 ring-1 ring-[#6366f1]/20'
               : isSearchActive
@@ -797,6 +808,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
               : isSearchMatch
               ? 'bg-[#fffef5] border-[#f59e0b]/70 ring-1 ring-[#fde68a]'
               : 'border-transparent hover:bg-slate-50 hover:border-slate-200/70',
+            (isContainer || isCallWorkflow) && 'af-container-step',
             !step.enabled && 'opacity-45 grayscale-[35%]',
             isDraggingSelf && 'opacity-40 saturate-50 scale-[0.99]'
           )}
@@ -859,7 +871,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
                     </>
                   )}
 
-                  {!compact && step.comment && (
+                  {step.comment && (
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <span className="text-[#a1a1aa] hover:text-[#52525b]">

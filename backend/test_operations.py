@@ -24,6 +24,21 @@ class TemporaryDB(Database):
 
 
 class OperationsTests(TestCase):
+    def test_grid_sort_precedes_paging_without_changing_consumption_order(self):
+        with TemporaryDirectory() as tmp, patch('app.database.DB_PATH', Path(tmp)/'test.db'):
+            db = TemporaryDB()
+            rows = [{"数量": n, "customer.city": "Paris" if n % 2 else "Bern"} for n in range(55)]
+            pool = db.create_pool(DataPoolCreate(name="orders", initial_items=rows + ["extra"]))
+            qty, city = pool["fields"]
+            pid = pool["id"]
+            second = db.get_pool(pid, page=2, sort_field=qty["id"], direction="desc")
+            self.assertEqual([r["seq"] for r in second["items"]], [5, 4, 3, 2, 1, 56])
+            first = db.get_pool(pid, page=1, sort_field=city["id"], direction="desc")
+            self.assertEqual(first["items"][0]["seq"], 2)
+            matches = db.get_pool(pid, page=1, query="Paris", sort_field=qty["id"], direction="desc")
+            self.assertEqual(matches["items"][0]["seq"], 54)
+            self.assertEqual(db.pop_pool_item(pid, "job")["id"], pool["items"][0]["id"])
+
     def test_pool_pages_and_scoped_delete(self):
         with TemporaryDirectory() as tmp, patch('app.database.DB_PATH', Path(tmp)/'test.db'):
             db = TemporaryDB()

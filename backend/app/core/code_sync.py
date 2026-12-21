@@ -263,8 +263,8 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         var_name = p.get("save_to") or "client_feedback"
         on_rej = str(p.get("on_reject") or "").strip()
         extra_rej = f", on_reject={on_rej!r}" if on_rej and on_rej != "fail" else ""
-        extra = "".join(f", {key}={p[key]!r}" for key in ("window_title", "region", "timeout_sec", "takeover_plan")
-                        if key in p and p[key] is not None)
+        extra = "".join(f", {key}={p[key]!r}" for key in ("window_title", "region", "timeout_sec", "takeover_plan", "image_file", "auto_approve")
+                        if key in p and p[key] not in (None, "", False))
         return [
             f"ctx.vars[{var_name!r}] = ctx.approval.request("
             f"title={p.get('title', '请人工处理')!r}, "
@@ -625,7 +625,7 @@ def steps_to_python(steps: list[WorkflowStep], indent: int = 0, *, _numbers: dic
                 kw_parts.append("click_before_children=False")
             for key in ("after_click_mode", "after_click_wait_ms", "initial_wait_sec", "scroll_wait_ms",
                         "ready_text", "ready_region", "ready_window_title", "ready_exact", "max_wait_ms",
-                        "on_item_error", "dedupe_pool", "dedupe_field"):
+                        "on_item_error", "dedupe_pool", "dedupe_field", "save_snapshot_to"):
                 if p.get(key) not in (None, ""):
                     kw_parts.append(f"{key}={p[key]!r}")
             kw_parts.append(f"dedupe={bool(p.get('dedupe', True))}")
@@ -1089,7 +1089,7 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         return "human_approval", f"远程协助「{title[:16]}」", {
             "title": title, "prompt": prompt, "approval_type": atype,
             "capture_mode": cmode, "web_selector": wsel, "save_to": var,
-            **{key: kw[key][1] for key in ("window_title", "region", "timeout_sec", "takeover_plan") if key in kw},
+            **{key: kw[key][1] for key in ("window_title", "region", "timeout_sec", "takeover_plan", "image_file", "auto_approve") if key in kw},
             **({"allow_takeover": bool(kw["allow_takeover"][1])} if "allow_takeover" in kw else {}),
             **({"on_reject": str(kw["on_reject"][1])} if "on_reject" in kw and str(kw["on_reject"][1] or "").strip() else {}),
         }

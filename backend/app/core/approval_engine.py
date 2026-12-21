@@ -109,10 +109,11 @@ class ApprovalManager:
         prompt: str = "",
         approval_type: str = "text_input",  # text_input | confirm | choice | click_point
         options: Optional[list[str]] = None,
-        capture_mode: str = "full_screen",  # full_screen | window | region | web_selector | none
+        capture_mode: str = "full_screen",  # full_screen | window | region | web_selector | saved_image | none
         window_title: str = "",
         region: Optional[dict[str, int]] = None,
         web_selector: str = "",
+        image_file: str = "",
         web_session: Any = None,
         step_id: str = "",
         step_name: str = "",
@@ -129,7 +130,28 @@ class ApprovalManager:
         if capture_mode != "none":
             fname = f"apr_{int(time.time() * 1000)}.png"
             try:
-                if capture_mode == "web_selector":
+                if capture_mode == "saved_image":
+                    cand_name = str(image_file or "").strip()
+                    if cand_name:
+                        from pathlib import Path
+                        src = Path(cand_name)
+                        if not src.is_absolute():
+                            src = APPROVALS_DIR / src.name
+                        if src.exists() and src.is_file():
+                            shot_file = src.name
+                            image_meta = {"capture_mode": "saved_image", "source_file": src.name}
+                    if not shot_file:
+                        # 兜底：若前置截图不存在则退回全屏截图
+                        cap = capture_to_file(filename=fname, region=None, window_title="", save_dir=APPROVALS_DIR)
+                        shot_file = cap["filename"]
+                        image_meta = {
+                            "orig_width": cap["width"],
+                            "orig_height": cap["height"],
+                            "offset_x": cap["left"],
+                            "offset_y": cap["top"],
+                            "capture_mode": "full_screen",
+                        }
+                elif capture_mode == "web_selector":
                     if not web_selector or not web_session:
                         raise ValueError("未设置网页截图目标")
                     page = web_session._ensure_page()

@@ -1198,3 +1198,42 @@ class BrowserFlowTests(unittest.TestCase):
                         self.assertTrue(any("前置页面/URL" in h for h in diag["diagnosis_hints"]))
                 finally:
                     test_db.close_pooled_connections()
+
+    def test_list_filter_any_or_keywords_ignores_blank_rows_and_approval_auto_approve_and_saved_image(self):
+        from app.core.list_filter import split_items
+        from app.core.runner import WorkflowRunner
+        from app.core.script_sdk import ExecutionContext
+        from app.models import WorkflowSettings
+
+        # 1) Filter: "精品" OR "原版原漆", even if user left a blank 3rd condition row in UI!
+        spec = {
+            "enabled": True,
+            "logic": "any",
+            "conditions": [
+                {"field": "text", "op": "contains", "value": "精品"},
+                {"field": "text", "op": "contains", "value": "原版原漆"},
+                {"field": "text", "op": "contains", "value": "   "},  # unfinished blank row must NOT match everything!
+            ],
+        }
+        cards = [
+            {"index": 0, "text": "22款思域 个人一手 精品车况", "fingerprint": "c1"},
+            {"index": 1, "text": "22款思域 事故特价车 便宜出", "fingerprint": "c2"},
+            {"index": 2, "text": "23年迈腾330\n全车原版原漆 无换件", "fingerprint": "c3"},
+            {"index": 3, "text": "普通二手车 练手代步", "fingerprint": "c4"},
+        ]
+        passed, rejected = split_items(cards, spec)
+        self.assertEqual([c["fingerprint"] for c in passed], ["c1", "c3"])
+        self.assertEqual([c["fingerprint"] for c in rejected], ["c2", "c4"])
+
+        # 2) `contains_any` supports Chinese顿号 / pipe / comma separators
+        passed2, _ = split_items(cards, {"enabled": True, "logic": "all", "conditions": [{"field": "text", "op": "contains_any", "value": "精品、原版原漆"}]})
+        self.assertEqual([c["fingerprint"] for c in passed2], ["c1", "c3"])
+
+        # 3) `human_approval` with `auto_approve=True` passes immediately without blocking
+        ctx = ExecutionContext("run_auto_apr", {}, {}, Mock(), Mock(), Mock(), WebSession(stealth_level="off", human_level="off"), Mock(), lambda *a: None, lambda: None)
+        step = WorkflowStep(
+            type="human_approval",
+            params={"title": "确认发送", "approval_type": "confirm", "auto_approve": True, "save_to": "dm_ok"},
+        )
+        WorkflowRunner()._run_steps_list([step], ctx, WorkflowSettings(default_delay_ms=0), None, lambda *a: None)
+        self.assertTrue(ctx.vars["dm_ok_approved"])

@@ -377,6 +377,8 @@ def execute_list_items(
         nodupe_keys: set[str] = set()
         dedupe_pool = str(p.get("dedupe_pool") or "").strip()
         dedupe_field = str(p.get("dedupe_field") or "item_key").strip() or "item_key"
+        save_snapshot_to = str(p.get("save_snapshot_to") or "").strip()
+        max_empty_scrolls = 5 if filter_spec["enabled"] else 2
         skipped_ledger = 0
 
         def _card_ledger_key(it: dict[str, Any]) -> str:
@@ -472,6 +474,13 @@ def execute_list_items(
                 if fk not in filtered_keys:
                     filtered_keys.add(fk)
                     filtered_out += 1
+            if filter_spec["enabled"] and (processed + failed_items == 0 or empty_scrolls > 0):
+                log_fn(
+                    f"🔍 卡片筛选（{describe_filter(filter_spec)}）：本屏扫描 {len(items)} 项，命中 {len(passed_items)} 项，过滤 {len(rejected_items)} 项",
+                    "info",
+                    step.id,
+                    step.name,
+                )
             if dedupe:
                 for it in passed_items:
                     fp = it["fingerprint"]
@@ -501,17 +510,22 @@ def execute_list_items(
                     break
 
             if target is None:
-                if auto_scroll and empty_scrolls < 2:
+                if auto_scroll and empty_scrolls < max_empty_scrolls:
                     empty_scrolls += 1
                     epoch += 1
-                    log_fn(f"当前屏卡片已全部处理，对齐滚动加载更多（第 {empty_scrolls}/2 次）...", "info", step.id, step.name)
+                    log_fn(
+                        f"当前屏卡片已全部处理，对齐滚动加载更多（第 {empty_scrolls}/{max_empty_scrolls} 次）...",
+                        "info",
+                        step.id,
+                        step.name,
+                    )
                     runner._reserve_web_action(ctx, settings)
                     moved = ctx.web.scroll_list_aligned(selector=selector, delta_y=scroll_delta_y)
                     wait_s = scroll_wait_ms / 1000.0
                     if getattr(ctx.web, "human_level", "off") != "off":
                         wait_s *= random.uniform(0.92, 1.18)
                     ctx.sleep(wait_s)
-                    if not moved and empty_scrolls >= 2:
+                    if not moved:
                         break
                     continue
                 break
@@ -581,6 +595,16 @@ def execute_list_items(
                     if after_click_wait_ms > 0:
                         ctx.sleep(after_click_wait_ms / 1000.0)
                     ctx.web.check_access(flush=True, stop_text=settings.web_stop_text)
+                    if save_snapshot_to:
+                        try:
+                            from app.config import APPROVALS_DIR
+                            snap_name = f"card_{int(time.time() * 1000)}.png"
+                            APPROVALS_DIR.mkdir(parents=True, exist_ok=True)
+                            cur_pg = ctx.web._ensure_page()
+                            cur_pg.screenshot(path=str(APPROVALS_DIR / snap_name))
+                            ctx.vars[save_snapshot_to] = snap_name
+                        except Exception:
+                            ctx.vars[save_snapshot_to] = ""
                 else:
                     # In-card mode: center card cleanly in viewport without opening detail page!
                     fresh_r = ctx.web.center_nth(selector, live.get("dom_index", live["index"]), uid=live.get("uid", ""))

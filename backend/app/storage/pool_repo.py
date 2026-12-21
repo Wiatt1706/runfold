@@ -149,7 +149,8 @@ class PoolRepositoryMixin:
 
     def get_pool(self, pool_id_or_name: str, include_items: bool = True, *,
                  mobile_page: int | None = None, page: int | None = None,
-                 query: str = "", status: str = "", view_id: str = "") -> Optional[dict[str, Any]]:
+                 query: str = "", status: str = "", view_id: str = "",
+                 sort_field: str = "", direction: str = "asc") -> Optional[dict[str, Any]]:
         with self._tx() as conn:  # type: ignore[attr-defined]
             # Keep counts, page rows and their claim metadata on one WAL snapshot.
             if not conn.in_transaction:
@@ -236,7 +237,23 @@ class PoolRepositoryMixin:
                         args.append(needle)
                     where += ")"
 
-                has_view_logic = bool(active_view and (active_view.get("filters") or active_view.get("sorts")))
+                # A temporary column sort changes only this read. Apply it before pagination.
+                order = " ORDER BY status, seq"
+                sort = next((f for f in fields if f["id"] == sort_field), None)
+                sorts = active_view.get("sorts") if active_view else None
+                order_args = []
+                if sort and sort["field_type"] in ("lookup", "rollup", "link"):
+                    sorts = [{"field": sort["id"], "direction": direction}]
+                elif sort:
+                    sorts = None
+                    expr = "nullif(coalesce(json_extract(value_json, ?), json_extract(value_json, ?)), '')"
+                    order_args = ["$." + json.dumps(sort[key], ensure_ascii=False) for key in ("field_key", "name")]
+                    if sort["field_type"] == "number":
+                        expr = f"CAST({expr} AS REAL)"
+                    else:
+                        expr += " COLLATE NOCASE"
+                    order = f" ORDER BY {expr} " + ("DESC" if direction == "desc" else "ASC") + " NULLS LAST, seq"
+                has_view_logic = bool(sorts or (active_view and active_view.get("filters")))
                 if page is not None and not has_view_logic:
                     size = 50
                     if query.strip():
@@ -247,20 +264,19 @@ class PoolRepositoryMixin:
                     page = max(1, min(page, pages))
                     d.update(page=page, pages=pages, matches=matches)
                     limit = " LIMIT ? OFFSET ?"
-                    args.extend([size, (page - 1) * size])
-                    rows = conn.execute("SELECT * FROM data_pool_items" + where + " ORDER BY status, seq" + limit, args).fetchall()
+                    rows = conn.execute("SELECT * FROM data_pool_items" + where + order + limit,
+                                        [*args, *order_args, size, (page - 1) * size]).fetchall()
                     d["items"] = resolve_pool_rows(conn, d, [self._row_to_item_dict(it) for it in rows], fields)
                 else:
-                    rows = conn.execute("SELECT * FROM data_pool_items" + where + " ORDER BY status, seq", args).fetchall()
+                    rows = conn.execute("SELECT * FROM data_pool_items" + where + order, args + order_args).fetchall()
                     resolved_items = resolve_pool_rows(conn, d, [self._row_to_item_dict(it) for it in rows], fields)
-                    if active_view:
-                        if active_view.get("filters"):
-                            resolved_items = [
-                                it for it in resolved_items
-                                if match_row_filters(it, active_view["filters"], fields)
-                            ]
-                        if active_view.get("sorts"):
-                            resolved_items = sort_resolved_rows(resolved_items, active_view["sorts"], fields)
+                    if active_view and active_view.get("filters"):
+                        resolved_items = [
+                            it for it in resolved_items
+                            if match_row_filters(it, active_view["filters"], fields)
+                        ]
+                    if sorts:
+                        resolved_items = sort_resolved_rows(resolved_items, sorts, fields)
                     if page is not None:
                         size = 50
                         matches = len(resolved_items)

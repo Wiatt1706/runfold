@@ -63,6 +63,13 @@ export function AssistanceFields(fields: StepFields) {
           </div>
 
           {/* Core 1-2 Fields per Mode */}
+          <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#fafafa] border border-[#eceef2] text-xs text-[#27272a]">
+            <span>
+              <span className="font-medium block">自动放行（跳过人工确认）</span>
+              <span className="text-[10.5px] text-[#71717a]">开启后本步骤自动批准继续执行，无需在手机端点击确认</span>
+            </span>
+            <Switch checked={!!p.auto_approve} onCheckedChange={(v) => updateParam('auto_approve', v)} />
+          </label>
           {form.text('title', '给手机端显示的提示标题', '', {
             className: 'af-input',
             placeholder: '如：请输入验证码 / 确认是否继续',

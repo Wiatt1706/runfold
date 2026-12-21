@@ -732,13 +732,13 @@ export function buildFlattenedFlowRows({
 
         const isIf = step.type === 'condition_if'
         const isLoop = step.type === 'loop' || step.type === 'loop_list'
-        const primaryColor = isIf ? '#dba65e' : step.type === 'loop_list' ? '#55ae99' : '#9989d4'
+        const primaryColor = isIf ? '#108168' : isLoop ? '#7956c7' : '#4e71bf'
         const primaryLabel = step.type === 'random_choice' ? '随机选择'
           : step.type === 'step_group' ? '顺序执行'
           : isIf ? '满足条件'
           : step.type === 'loop_list' ? (step.params?.click_before_children === false ? '卡内操作' : '逐项执行')
           : step.params?.loop_mode === 'data_pool' ? '逐条执行'
-          : '循环体'
+          : '每轮执行'
 
         const thenSteps = step.children || []
         const elseSteps = step.else_children || []
@@ -800,7 +800,7 @@ export function buildFlattenedFlowRows({
 
         // Branch 2: ELSE (rendered cleanly when populated or dragging!)
         if (shouldRenderElse) {
-          const elseColor = primaryColor
+          const elseColor = '#b46717'
 
           rows.push({
             kind: 'branch_header',
@@ -858,7 +858,7 @@ export function buildFlattenedFlowRows({
       // Unfurl inline Sub-Workflow Peek along a crisp dashed indigo Git branch!
       if (isSubWfExpanded && targetSubWf) {
         const subTrack = trackForDepth(depth + 1)
-        const subColor = '#8997d8'
+        const subColor = '#526bc0'
         const subSteps = targetSubWf.steps || []
 
         rows.push({

@@ -577,9 +577,12 @@ export const api = {
       body: JSON.stringify({ prompt, stream: !!onUpdate }), signal,
     }, undefined, onUpdate),
   getPool: (id: string) => req<DataPool>(`/api/pools/${encodeURIComponent(id)}`),
-  poolPage: (id: string, page: number, query: string, status: string, signal: AbortSignal, viewId = '') =>
+  poolPage: (id: string, page: number, query: string, status: string, signal: AbortSignal, viewId = '', sort?: ViewSortRule) =>
     req<DataPool & { page: number; pages: number; matches: number }>(
-      `/api/pools/${encodeURIComponent(id)}?` + new URLSearchParams({ page: String(page), query, status, ...(viewId ? { view_id: viewId } : {}) }), { signal }),
+      `/api/pools/${encodeURIComponent(id)}?` + new URLSearchParams({
+        page: String(page), query, status, ...(viewId ? { view_id: viewId } : {}),
+        ...(sort ? { sort_field: sort.field, direction: sort.direction } : {}),
+      }), { signal }),
   editPoolItem: (id: string, itemId: string, previous: string, value: unknown) =>
     req<{ ok: boolean }>(`/api/pools/${encodeURIComponent(id)}/items/${encodeURIComponent(itemId)}`, {
       method: 'PUT', body: JSON.stringify({ previous, value }),

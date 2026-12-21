@@ -4,16 +4,17 @@ import { UsageBadge } from '../ui/UsageBadge'
 import { useEffect, useRef, useState } from 'react'
 import * as Popover from '@radix-ui/react-popover'
 import {
-  ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Database, DatabaseZap, Download, Ellipsis, FileUp,
+  Check, ChevronDown, ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen, Copy, Database, DatabaseZap, Download, Ellipsis, Link2,
   Kanban, ListFilter, ListRestart, Pencil, Plus, Search, Sparkles, Table2, Trash2, Upload,
 } from 'lucide-react'
 import { t } from '../../locale'
 import { api } from '../../api/client'
-import type { AIUsageSummary, DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision } from '../../types'
+import type { AIUsageSummary, DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision, ViewSortRule } from '../../types'
 import { hasLockedPoolRows, isPoolRowLocked, poolStates, reviewActions } from '../../utils/poolRows'
-import { Back, Empty, Operations, OpsDialog, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
+import { Back, Empty, OpsDialog, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
 import type { Props } from './ApprovalsPoolsView'
 import { ImportRecords } from './ImportRecords'
+import type { NewRows } from './PasteRecords'
 import { PoolRecords, RecordDrawer } from './PoolRecords'
 import { FieldDialog, KanbanBoard, ViewDialog } from './TableModals'
 
@@ -40,7 +41,7 @@ const EMPTY_NEW_RECORD = (pool: DataPool): DataPoolItem => {
   return {
     id: '__new__',
     seq: (pool.total_count || 0) + 1,
-    value: base,
+    value: pool.fields?.length ? base : '',
     raw_text: '',
     status: 'available',
     created_at: '',
@@ -52,6 +53,7 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
   const [detail, show] = useState(false)
   const [search, find] = useState('')
   const [form, edit] = useState<DataPool | null>()
+  const [templatesOpen, setTemplatesOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiReply, setAiReply] = useState('')
@@ -68,7 +70,7 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
   const [revision, refresh] = useState(0)
   const [collapsed, fold] = useState(false)
   const list = pools.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(search.trim().toLowerCase()))
-  const active = list.find(p => p.id === id) || list[0]
+  const active = pools.find(p => p.id === id) || pools[0]
   // Pin the visible pool when background runs reorder the list by update time.
   useEffect(() => {
     if (!busy && !search && active && !pools.some(p => p.id === id)) choose(active.id)
@@ -120,62 +122,56 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
     setAiReply(res.reply || t('AI 多维表已生成', 'Tables generated'))
   })
 
-  return <Operations title={t('数据池', 'Data pools')} icon={Database} actions={<>
-    <Refresh busy={busy} onClick={() => act(async () => {})} />
-    <button disabled={busy} onClick={() => setAiOpen(true)} title={t('用自然语言让 AI 自动设计表结构、关联列和示例行', 'Generate multidimensional tables with AI')}>
-      <Sparkles />{t('AI 建表', 'AI Table')}
-    </button>
-    <button disabled={busy} onClick={() => installTemplate('account_proxy')} title={t('一键创建「账号资产库 + 代理节点库」跨表关联示例', 'Create linked Account + Proxy starter tables')}>
-      <Sparkles />{t('关联示例', 'Starter link')}
-    </button>
-    <button className="primary" disabled={busy} onClick={() => edit(null)}><Plus />{createLabel}</button>
-  </>}>
+  const templates = <>
+    <button disabled={busy} onClick={() => setAiOpen(true)}><Sparkles />{t('AI 建表', 'AI Table')}</button>
+    <button disabled={busy} onClick={() => installTemplate('account_proxy')}><Link2 />{t('创建账号与代理关联示例', 'Create linked example')}</button>
+  </>
+  return <div className="ops ops-ui pool-workspace">
     {!pools.length ? <div className="ops-panel">
       <Empty icon={Database} title={t('还没有数据池', 'No pools yet')}>
         <p>{t('新建数据表后，可粘贴文本/CSV、添加跨表关联列与视图，供流程逐条取用与写回。', 'Create a table to paste records, import CSV/JSON, or link tables across workflows.')}</p>
         <div className="tools">
-          <button className="primary" onClick={() => edit(null)}><Plus />{t('创建第一个数据池', 'Create your first pool')}</button>
-          <button onClick={() => setAiOpen(true)}><Sparkles />{t('AI 智能建表', 'Create with AI')}</button>
-          <button onClick={() => installTemplate('account_proxy')}><Sparkles />{t('生成账号+代理关联示例', 'Account + Proxy template')}</button>
+          <button className="primary" onClick={() => edit(null)}><Plus />{createLabel}</button>
+          {templates}
+          <Refresh busy={busy} onClick={() => act(async () => {})} />
         </div>
       </Empty>
     </div> : <div className="ops-panel ops-split pools-view" data-detail={detail && !!active} data-collapsed={collapsed}>
       <div className="ops-list">
-        <div className="stack p-3">
-          <div className="bar"><strong>{t('我的数据池', 'My pools')} · {list.length}</strong>
-            <small>{t('可用 / 总数', 'Available / total')}</small>
+        <div className="pool-library">
+          <div className="bar">
+            <h2><Database />{t('数据池', 'Pools')} <small>{pools.length}</small></h2>
+            <div className="tools">
+              <button className="ghost" disabled={busy} title={createLabel} aria-label={createLabel}
+                onClick={() => edit(null)}><Plus />{t('新建', 'New')}</button>
+              <Popover.Root open={templatesOpen} onOpenChange={setTemplatesOpen}>
+                <Popover.Trigger className="ghost icon-btn" aria-label={t('更多建表方式', 'More ways to create tables')}><Ellipsis /></Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="ops-ui pool-menu" sideOffset={4} align="end"
+                    onClick={() => setTemplatesOpen(false)}>
+                    {templates}
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            </div>
           </div>
           <SearchBox label={t('搜索数据池', 'Find a pool')} value={search} change={find} />
+          <div className="bar"><small>{t('数据表', 'Tables')}</small><small>{t('可用 / 总数', 'Available / total')}</small></div>
         </div>
         <div className="scroll list-rows">
           {!list.length && <Empty icon={Search} title={t('没有匹配的数据池', 'No matching pools')}>
             <button onClick={() => find('')}>{t('清除搜索', 'Clear search')}</button>
           </Empty>}
-          {list.map(p => {
-            const colCount = p.fields?.length || 0
-            return <button key={p.id} aria-current={active.id === p.id} className="ops-row pool-row"
+          {list.map(p => (
+            <button key={p.id} aria-current={active.id === p.id} className="ops-row pool-row"
+              title={[p.name, modes[p.mode], p.description].filter(Boolean).join(' · ')}
               disabled={busy} onClick={() => { choose(p.id); show(true) }}>
-              <span className="pool-row-icon"><Database /></span>
-              <span className="row-text">
-                <span className="pool-row-title">
-                  <strong className="truncate" title={p.name}>{p.name}</strong>
-                  <span className="pool-row-count" title={`${t('可用', 'Available')} ${p.available_count} / ${t('总计', 'Total')} ${p.total_count}`}>
-                    {p.available_count}<small> / {p.total_count}</small>
-                  </span>
-                </span>
-                <span className="meter"><i style={{ width: (100 * p.available_count) / (p.total_count || 1) + '%' }} /></span>
-                <span className="pool-row-meta">
-                  <span className="pool-chip">{modes[p.mode]}</span>
-                  {colCount > 0 && <span className="pool-chip">{colCount}{t(' 列', ' cols')}</span>}
-                  {!!p.review_count && <span className="badge warn">{poolStates.review} {p.review_count}</span>}
-                  {!!p.claimed_count && <span className="badge info">{poolStates.claimed} {p.claimed_count}</span>}
-                  {!p.available_count && !hasLockedPoolRows(p) && <span className="badge warn">
-                    {p.total_count ? t('已用完', 'Depleted') : t('暂无数据', 'Empty')}
-                  </span>}
-                </span>
-              </span>
+              <Table2 />
+              <span className="truncate">{p.name}</span>
+              {!!p.review_count && <span className="pool-alert" title={poolStates.review + ' ' + p.review_count}>!</span>}
+              <span className="pool-row-count">{p.available_count}<span> / {p.total_count}</span></span>
             </button>
-          })}
+          ))}
         </div>
       </div>
       {active && <PoolDetail key={active.id} pool={active} allPools={pools} revision={revision} busy={busy}
@@ -224,7 +220,7 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
         </div>
       </form>}
     </OpsDialog>}
-  </Operations>
+  </div>
 }
 
 function PoolForm({ value, busy, save, close }: {
@@ -234,6 +230,9 @@ function PoolForm({ value, busy, save, close }: {
   close: () => void
 }) {
   const [mode, setMode] = useState<DataPool['mode']>(value?.mode || 'consume_once')
+  const [names, setNames] = useState('')
+  const columns = names.split(/[,，、\t]/).map(name => name.trim()).filter(Boolean)
+  const duplicate = new Set(columns).size !== columns.length
   const [preset, setPreset] = useState<'simple' | 'pipeline'>('simple')
   return <OpsDialog icon={Database} title={value ? t('编辑数据池', 'Edit pool') : createLabel} busy={busy} close={close}>
     <form onSubmit={e => {
@@ -259,13 +258,15 @@ function PoolForm({ value, busy, save, close }: {
             { name: '结果备注', field_type: 'text' },
           ],
         })
+      } else if (!value && columns.length) {
+        if (!duplicate) save({ ...base, fields: columns.map(name => ({ name, field_type: 'text' })) })
       } else {
         save(base)
       }
     }}>
       <div className="ops-body stack scroll">
         <label className="field">{t('名称', 'Name')}
-          <input name="name" required pattern=".*\S.*" defaultValue={value?.name} placeholder={t('例如，待处理订单', 'e.g. Incoming orders')} />
+          <input name="name" autoFocus required pattern=".*\S.*" defaultValue={value?.name} placeholder={t('例如，待处理订单', 'e.g. Incoming orders')} />
         </label>
         <label className="field">{t('说明', 'Description')}
           <input name="description" defaultValue={value?.description} placeholder={t('选填', 'Optional')} />
@@ -274,12 +275,18 @@ function PoolForm({ value, busy, save, close }: {
           <div className="field">{t('初始列结构', 'Initial structure')}
             <div className="segments">
               <button type="button" aria-pressed={preset === 'simple'} onClick={() => setPreset('simple')}>
-                {t('极简队列（导入自动建列）', 'Simple / Auto-infer')}
+                {t('空白表', 'Blank table')}
               </button>
               <button type="button" aria-pressed={preset === 'pipeline'} onClick={() => setPreset('pipeline')}>
-                {t('多维任务表（含状态与结果列）', 'Multi-column task table')}
+                {t('任务清单', 'Task list')}
               </button>
             </div>
+            {preset === 'simple' ? <label className="field">
+              {t('列名（选填，用逗号分隔）', 'Columns (optional, comma-separated)')}
+              <input value={names} onChange={e => setNames(e.target.value)} placeholder={t('订单号，客户，备注', 'Order, Customer, Notes')} />
+              {duplicate ? <span role="alert" className="text-red-600">{t('列名不能重复', 'Column names must be unique')}</span>
+                : <small>{t('留空可直接录入文本，也可从文件自动建列。', 'Leave blank to enter text or import columns from a file.')}</small>}
+            </label> : <small>{t('包含任务内容、阶段状态和结果备注。', 'Includes task, stage and result columns.')}</small>}
           </div>
         )}
         <div className="field">{t('取用方式', 'Selection mode')}
@@ -296,7 +303,7 @@ function PoolForm({ value, busy, save, close }: {
       </div>
       <div className="ops-bottom tools justify-end">
         <button type="button" disabled={busy} onClick={close}>{t('取消', 'Cancel')}</button>
-        <button disabled={busy} className="primary">{t('保存', 'Save')}</button>
+        <button disabled={busy || (preset === 'simple' && duplicate)} className="primary">{t('保存', 'Save')}</button>
       </div>
     </form>
   </OpsDialog>
@@ -326,7 +333,14 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
   const [selected, select] = useState<string[]>([])
   const [importing, toggle] = useState(false)
   const [record, inspect] = useState<DataPoolItem>()
-  const [addTick, setAddTick] = useState(0)
+  const [viewsOpen, setViewsOpen] = useState(false)
+  const [sort, setSort] = useState<ViewSortRule>()
+  const [saved, setSaved] = useState<{ message: string }>()
+  useEffect(() => {
+    if (!saved) return
+    const timeout = setTimeout(() => setSaved(undefined), 2400)
+    return () => clearTimeout(timeout)
+  }, [saved])
   const [tick, bump] = useState(0)
   const [fieldModal, setFieldModal] = useState<DataField | null | undefined>(undefined)
   const [viewModal, setViewModal] = useState<DataView | null | undefined>(undefined)
@@ -343,7 +357,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
     const controller = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const next = await api.poolPage(id, page, query.trim(), status, controller.signal, viewId)
+        const next = await api.poolPage(id, page, query.trim(), status, controller.signal, viewId, sort)
         if (controller.signal.aborted) return
         setData(next)
         report('')
@@ -354,12 +368,13 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
       }
     }, query ? 180 : 0)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [id, updated_at, total_count, available_count, claimed_count, review_count, revision, tick, page, status, query, viewId])
+  }, [id, updated_at, total_count, available_count, claimed_count, review_count, revision, tick, page, status, query, viewId, sort])
 
   function changePage(next: number, value = query, state = status, nextView = viewId) {
     if (next === page && value === query && state === status && nextView === viewId) return
     search(value)
     filter(state)
+    if (nextView !== viewId) setSort(undefined)
     setViewId(nextView)
     go(next)
     select([])
@@ -428,63 +443,49 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
   const more = t('取用与维护', 'Use and maintain')
   const listToggle = collapsed ? t('展开数据池列表', 'Show pool list') : t('收起数据池列表', 'Hide pool list')
 
-  function addRow() {
-    if (activeView?.view_type === 'kanban' || !(currentPool.fields?.length)) {
-      inspect(EMPTY_NEW_RECORD(currentPool))
-      return
-    }
-    setAddTick(n => n + 1)
-  }
-  async function createRow(cells: Record<string, any>) {
+  async function createRows(items: NewRows) {
     try {
-      await api.createPoolRow(id, cells)
+      const result = await api.pushPoolItems(id, { items }, { summary: true })
       bump(n => n + 1)
-      await reload()
-      notify(t('已新增记录', 'Row added'), 'success')
+      setSaved({ message: t('已新增 ', 'Added ') + result.added + t(' 条记录', ' records') })
+      void reload().catch(e => notify(String(e), 'error'))
       return true
     } catch (e) {
       notify(String(e), 'error')
       return false
     }
   }
-  async function createRows(cells: Record<string, any>[]) {
+  // A failed refresh must never make a successful write look like it needs resubmitting.
+  async function saveEdit(write: Promise<unknown>) {
     try {
-      const result = await api.pushPoolItems(id, { items: cells }, { summary: true })
-      bump(n => n + 1)
-      await reload()
-      notify(t('已新增 ', 'Added ') + result.added + t(' 条记录', ' records'), 'success')
+      await write
+      setSaved({ message: t('已保存', 'Saved') })
     } catch (e) {
+      setSaved(undefined)
       notify(String(e), 'error')
+    } finally {
+      bump(n => n + 1)
+      void reload().catch(e => notify(String(e), 'error'))
     }
   }
-  // 内联编辑不锁 busy，连续回车录入时不能丢改动。
-  async function patchRow(itemId: string, patch: { cells?: Record<string, any>; status?: 'available' | 'consumed' }) {
-    try {
-      await api.patchPoolRow(id, itemId, patch)
-      bump(n => n + 1)
-      await reload()
-    } catch (e) {
-      notify(String(e), 'error')
-    }
+  function patchRow(itemId: string, patch: { cells?: Record<string, any>; status?: 'available' | 'consumed' }) {
+    return saveEdit(api.patchPoolRow(id, itemId, patch))
   }
 
   return <div className="ops-detail">
-    <Back label={t('返回数据池', 'Back to pools')} onClick={back} />
-    <div className="ops-section pool-detail-head">
-      <div className="bar">
-        <div className="grow min-w-0">
-          <div className="pool-head-meta">
-            <h3 className="truncate" title={pool.name}>{pool.name}</h3>
-            <span className="badge" title={descriptions[pool.mode]}>{modes[pool.mode]}</span>
-          </div>
-          {pool.description && <p className="line-clamp-2 mt-1" title={pool.description}>{pool.description}</p>}
-        </div>
-        <div className="tools">
-          <button className="icon-btn ghost" title={listToggle} aria-label={listToggle} onClick={() => fold(!collapsed)}>
-            {collapsed ? <ChevronsRight /> : <ChevronsLeft />}
-          </button>
-          <button className="primary" disabled={busy} onClick={addRow}><Plus />{t('新增行', 'Add row')}</button>
-          <button disabled={busy} onClick={() => toggle(true)}><Upload />{importLabel}</button>
+    <div className="pool-detail-head">
+      <Back label={t('返回数据池', 'Back to pools')} onClick={back} />
+      <button className="icon-btn ghost pool-fold" title={listToggle} aria-label={listToggle} onClick={() => fold(!collapsed)}>
+        {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+      </button>
+      <div className="pool-head-meta">
+        <h3 className="truncate" title={[pool.name, pool.description].filter(Boolean).join(' · ')}>{pool.name}</h3>
+        <span className="badge" title={descriptions[pool.mode]}>{modes[pool.mode]}</span>
+      </div>
+      <div className="tools">
+          <Refresh busy={busy} onClick={() => act(async () => {})} />
+          <button disabled={busy} onClick={() => toggle(true)} title={importLabel} aria-label={importLabel}><Upload /><span>{importLabel}</span></button>
+          <button className="primary" disabled={busy} onClick={() => inspect(EMPTY_NEW_RECORD(currentPool))}><Plus />{t('新增行', 'Add row')}</button>
           <Popover.Root open={menu} onOpenChange={setMenu}>
             <Popover.Trigger className="icon-btn" aria-label={more} title={more} disabled={busy}><Ellipsis /></Popover.Trigger>
             <Popover.Portal>
@@ -502,31 +503,34 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
               </Popover.Content>
             </Popover.Portal>
           </Popover.Root>
-        </div>
       </div>
     </div>
 
-    <div className="pool-toolbar">
-      <div className="pool-views">
-        <button type="button" aria-pressed={!viewId} onClick={() => changePage(1, query, status, '')}>
-          <Table2 />{t('全部数据', 'All rows')}
-        </button>
-        {views.map(v => (
-          <span className="pool-view" key={v.id}>
-            <button type="button" aria-pressed={viewId === v.id} onClick={() => changePage(1, query, status, v.id)}>
-              {v.view_type === 'kanban' ? <Kanban /> : <ListFilter />}
-              <span className="truncate">{v.name}</span>
+    <div className="pool-toolbar" hidden={!!checked.length}>
+      <Popover.Root open={viewsOpen} onOpenChange={setViewsOpen}>
+        <Popover.Trigger className="pool-view-trigger ghost" title={t('切换或创建视图', 'Switch or create views')}>
+          {activeView?.view_type === 'kanban' ? <Kanban /> : activeView ? <ListFilter /> : <Table2 />}
+          <span className="truncate">{activeView?.name ?? t('全部数据', 'All rows')}</span><ChevronDown />
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content className="ops-ui pool-menu pool-view-menu" align="start" sideOffset={5}>
+            <button className="ghost" aria-pressed={!viewId} onClick={() => { changePage(1, query, status, ''); setViewsOpen(false) }}>
+              <Table2 />{t('全部数据', 'All rows')}{!viewId && <Check />}
             </button>
-            {viewId === v.id && (
-              <button type="button" className="ghost icon-btn pool-view-edit" aria-label={t('编辑视图', 'Edit view')}
-                title={t('编辑视图', 'Edit view')} onClick={() => setViewModal(v)}><Pencil /></button>
-            )}
-          </span>
-        ))}
-        <button type="button" className="ghost pool-view-new" onClick={() => setViewModal(null)}>
-          <Plus />{t('视图', 'View')}
-        </button>
-      </div>
+            {views.map(v => <div className="flex gap-1" key={v.id}>
+              <button type="button" className="ghost min-w-0 flex-1" aria-pressed={viewId === v.id}
+                onClick={() => { changePage(1, query, status, v.id); setViewsOpen(false) }}>
+                {v.view_type === 'kanban' ? <Kanban /> : <ListFilter />}
+                <span className="truncate">{v.name}</span>{viewId === v.id && <Check />}
+              </button>
+              <button className="ghost icon-btn" title={t('编辑视图', 'Edit view')} aria-label={t('编辑视图', 'Edit view') + ' ' + v.name}
+                onClick={() => { setViewsOpen(false); setViewModal(v) }}><Pencil /></button>
+            </div>)}
+            <span className="pool-menu-sep" />
+            <button className="ghost" onClick={() => { setViewsOpen(false); setViewModal(null) }}><Plus />{t('新建视图', 'New view')}</button>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
       <div className="segments pool-status">
         {[
           ['', t('全部', 'All'), currentPool.total_count],
@@ -542,7 +546,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
       <SearchBox value={query} change={value => changePage(1, value)} label={t('搜索内容或运行 ID', 'Search records or run ID')} />
     </div>
     {!!checked.length && <div className="bar ops-selection">
-      <strong>{t('已选择 ', 'Selected ')}{checked.length}</strong>
+      <button className="ghost" onClick={() => select([])}>{t('取消选择', 'Deselect')} · {checked.length}</button>
       <div className="tools">
         <button onClick={() => copy(checked)}><Copy />{copyLabel}</button>
         <button onClick={() => downloadText(JSON.stringify(checked.map(i => i.value), null, 2), pool.name + '.json')}>
@@ -551,20 +555,9 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
         <button className="danger" disabled={busy || checked.some(isPoolRowLocked)} onClick={() => remove(checked)}><Trash2 />{t('删除', 'Delete')}</button>
       </div>
     </div>}
-    <div className="scroll" key={page + status + query + viewId}>
-      {error ? <p role="alert" className="note bad">{error}</p>
-        : !data ? <p role="status" className="p-5">{t('加载中…', 'Loading…')}</p>
-        : !rows.length ? <Empty icon={total_count || viewId ? Search : FileUp}
-          title={total_count || viewId ? t('没有匹配的记录', 'No matches') : t('这个数据池还没有记录', 'No records yet')}>
-          {total_count || viewId ? <button onClick={() => changePage(1, '', '', '')}>{clearLabel}</button> :
-            <div className="tools">
-              <button onClick={() => toggle(true)}><FileUp />{t('粘贴数据或选择文件', 'Paste data or choose a file')}</button>
-              {(currentPool.fields?.length || 0) > 0 && (
-                <button className="primary" onClick={() => inspect(EMPTY_NEW_RECORD(currentPool))}><Plus />{t('直接新增一行', 'Add row')}</button>
-              )}
-            </div>}
-        </Empty>
-        : activeView?.view_type === 'kanban' ? (
+    {error ? <p role="alert" className="note bad">{error}</p>
+      : activeView?.view_type === 'kanban' && rows.length ? (
+        <div className="scroll">
           <KanbanBoard
             pool={currentPool}
             view={activeView}
@@ -573,6 +566,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
             onInspect={inspect}
             onPatchRow={patchRow}
           />
+        </div>
         ) : (
           <PoolRecords
             pool={currentPool}
@@ -586,15 +580,31 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
             onAddField={() => setFieldModal(null)}
             onEditField={f => setFieldModal(f)}
             onPatchRow={patchRow}
-            onCreateRow={createRow}
             onCreateRows={createRows}
-            addSignal={addTick}
+            sort={sort}
+            onSort={next => { setSort(next); go(1); select([]) }}
+            onEditText={(item, text) => {
+              if (!text.trim()) return notify(t('记录不能为空', 'Enter a non-empty value'), 'warn')
+              void saveEdit(api.editPoolItem(id, item.id, item.raw_text, text))
+            }}
+            loading={!data}
+            empty={total_count || query || status || viewId
+              ? <Empty icon={Search} title={t('没有匹配的记录', 'No matches')}>
+                  <button onClick={() => changePage(1, '', '', '')}>{clearLabel}</button>
+                </Empty>
+              : <Empty icon={Table2} title={t('从第一行开始', 'Enter your first row')}>
+                  <p>{t('在上方输入并按回车保存，或从表格粘贴多行。', 'Type above and press Enter, or paste rows from a spreadsheet.')}</p>
+                  <div className="tools">
+                    <button onClick={() => toggle(true)}><Upload />{t('导入文件', 'Import file')}</button>
+                    <button onClick={() => setFieldModal(null)}><Plus />{t('添加列', 'Add column')}</button>
+                  </div>
+                </Empty>}
           />
         )}
-    </div>
     {data && !error && <div className="ops-bottom bar">
       <small>{t('共 ', 'Total ')}{data.matches}{t(' 条', data.matches === 1 ? ' record' : ' records')}
-        {!!rows.length && <span className="record-hint">{t(' · 单击单元格直接编辑，回车保存；可直接粘贴多行数据', ' · Click a cell to edit, Enter to save, paste rows to bulk add')}</span>}
+        {saved ? <span className="pool-saved" role="status"><Check size={13}/>{saved.message}</span>
+          : !!rows.length && <span className="record-hint">{t(' · 单击编辑 · Tab 换列 · 回车保存', ' · Click to edit · Tab across · Enter to save')}</span>}
       </small>
       <div className="tools">
         <button className="icon-btn" aria-label={t('上一页', 'Previous page')} disabled={busy || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft /></button>
@@ -612,6 +622,12 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
         remove={() => remove([record])}
         resolveReview={resolveReview}
         save={value => act(async () => {
+          if (record.id === '__new__') {
+            await api.pushPoolItems(id, { items: [value] }, { summary: true })
+            inspect(undefined)
+            notify(t('已新增记录', 'Row added'), 'success')
+            return
+          }
           await api.editPoolItem(id, record.id, record.raw_text, value)
           inspect(undefined)
           notify(t('记录已更新', 'Record updated'), 'success')
@@ -647,6 +663,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
         })}
         onDelete={fieldModal ? () => ask(t('删除字段', 'Delete field'), t('确认删除字段「', 'Delete field "') + fieldModal.name + t('」？', '"?'), () => act(async () => {
           await api.deletePoolField(id, fieldModal.id)
+          if (sort?.field === fieldModal.id) setSort(undefined)
           setFieldModal(undefined)
           notify(t('字段已删除', 'Field deleted'), 'info')
         }), true) : undefined}
@@ -664,14 +681,14 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
             notify(t('视图已更新', 'View updated'), 'success')
           } else {
             const created = await api.createPoolView(id, payload)
-            setViewId(created.id)
+            changePage(1, query, status, created.id)
             notify(t('已创建视图', 'View created'), 'success')
           }
           setViewModal(undefined)
         })}
         onDelete={viewModal ? () => ask(t('删除视图', 'Delete view'), t('确认删除视图「', 'Delete view "') + viewModal.name + t('」？', '"?'), () => act(async () => {
           await api.deletePoolView(id, viewModal.id)
-          if (viewId === viewModal.id) setViewId('')
+          if (viewId === viewModal.id) changePage(1, query, status, '')
           setViewModal(undefined)
         }), true) : undefined}
       />

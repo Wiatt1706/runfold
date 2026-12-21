@@ -496,6 +496,13 @@ class StepExecutor(ABC):
 
         # ---- 6. Human Approval & Consumable Data Pools ----
         if t == "human_approval":
+            save_var = str(p.get("save_to") or "captcha_code")
+            if bool(p.get("auto_approve", False)):
+                ctx.vars[save_var] = str(p.get("auto_approve_text") or "")
+                ctx.vars[f"{save_var}_approved"] = True
+                log_fn(f"⚡ 审批「{p.get('title', step.name)}」已设为自动放行，跳过人工确认继续执行", "info", step.id, step.name)
+                return {"approved": True, "auto_approved": True, "text": ctx.vars[save_var], "save_to": save_var}
+
             apr_type = str(p.get("approval_type", "text_input"))
             log_fn(
                 f"📱 已发送{'远程接管屏幕' if apr_type == 'remote_takeover' else '审批/人工协助'}请求至手机端「{p.get('title', step.name)}」，挂起等待处理...",
@@ -520,6 +527,7 @@ class StepExecutor(ABC):
                 window_title=str(p.get("window_title", "")),
                 region=p.get("region"),
                 web_selector=str(p.get("web_selector", "")),
+                image_file=str(p.get("image_file", "")),
                 step_id=step.id,
                 step_name=step.name,
                 timeout_sec=int(p.get("timeout_sec", 300)),

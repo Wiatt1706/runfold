@@ -25,6 +25,73 @@ def check():
             db.close_pooled_connections()
 
 
+def check_grid(page, db, click, preview):
+    def paste(target, text):
+        target.evaluate("""(el, value) => {
+            const clipboardData = new DataTransfer()
+            clipboardData.setData('text/plain', value)
+            el.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}))
+        }""", text)
+
+    def create(name, columns=""):
+        click("New pool")
+        page.locator("[name=name]").fill(name)
+        if columns:
+            page.get_by_label("Columns (optional, comma-separated)").fill(columns)
+        page.get_by_role("dialog").get_by_role("button", name="Save").click()
+        page.get_by_role("table", name=name, exact=True).wait_for()
+
+    grid = page.locator(".pool-table")
+    create("Quick notes")
+    click("Add row")
+    page.get_by_role("dialog").locator("textarea").fill("First note")
+    click("Add")
+    grid.get_by_text("First note", exact=True).click()
+    grid.locator(".pool-cell-input").fill("Updated")
+    grid.locator(".pool-cell-input").press("Enter")
+    grid.get_by_text("Updated", exact=True).wait_for()
+    raw = page.get_by_label("New row content")
+    raw.fill("Second note")
+    raw.press("Enter")
+    grid.get_by_text("Second note", exact=True).wait_for()
+    assert [i["value"] for i in db.get_pool("Quick notes")["items"]] == ["Updated", "Second note"]
+
+    create("Paste test")
+    paste(raw, 'Name\tCity\nZara\t"New\nYork"\nAna\tParis')
+    page.get_by_label("Use first row as column names").check()
+    assert not db.get_pool("Paste test")["items"]
+    click("Append rows")
+    grid.get_by_text("Zara", exact=True).wait_for()
+    assert db.get_pool("Paste test")["items"][0]["value"] == {"Name": "Zara", "City": "New\nYork"}
+    click("Name · Sort ascending")
+    expect(grid.locator("tbody tr").first).to_contain_text("Ana")
+    click("Name · Sort descending")
+    expect(grid.locator("tbody tr").first).to_contain_text("Zara")
+    click("Name · Clear sort")
+
+    create("Tracking", "Order, City, Product, Priority, Warehouse, Owner, Notes")
+    draft = grid.locator("tfoot")
+    draft.get_by_label("Order", exact=True).fill("001")
+    draft.get_by_label("Order", exact=True).press("Tab")
+    page.keyboard.type("Shanghai")
+    page.keyboard.press("Enter")
+    grid.get_by_text("Shanghai", exact=True).wait_for()
+    paste(draft.get_by_label("City"), 'London\tTea\nBerlin\tCoffee')
+    click("Append rows")
+    grid.get_by_text("Coffee", exact=True).wait_for()
+    assert db.get_pool("Tracking")["items"][1]["value"] == {"City": "London", "Product": "Tea"}
+    page.set_viewport_size({"width": 390, "height": 720})
+    assert grid.locator("thead .pool-heading").count() == 7
+    grid.locator('tbody [data-field="Notes"] button').first.click()
+    cell = grid.locator(".pool-cell-input")
+    cell.fill("Verified")
+    cell.press("Tab")
+    grid.get_by_text("Verified", exact=True).wait_for()
+    preview("pool-last-column")
+    assert page.locator(".pool-table-wrap").evaluate("el => el.scrollLeft > 0")
+    page.set_viewport_size({"width": 1320, "height": 800})
+
+
 def check_workspace(db):
     from app.api import approvals, blueprints, pools, schedules, versions, workflows
     from app.core.workflow_proposals import AIBridge, MissingModelConfig
@@ -237,6 +304,7 @@ def check_workspace(db):
         page.get_by_text("No matches").wait_for()
         assert len(resolutions) == 3 and resolutions[-1][0]["decision"] == "release" and resolutions[-1][1] == 200
         assert db.get_pool(pool_id, status="available")["items"][0]["seq"] == 2
+        check_grid(page, db, click, preview)
         click("Approvals · 1")
         click("Yes")
         preview("approval")

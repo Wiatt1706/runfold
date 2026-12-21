@@ -142,6 +142,10 @@ def normalize_filter(spec: Any) -> dict[str, Any]:
             value = raw.get("value")
             if op in NO_VALUE_OPS:
                 value = ""
+            else:
+                if _to_text(value).strip() == "":
+                    # Ignore unfinished blank condition rows so they never corrupt `logic="any"` into matching everything
+                    continue
             conditions.append(
                 {
                     "field": field,
@@ -191,29 +195,31 @@ def eval_condition(item: dict[str, Any], cond: dict[str, Any], fallback_index: i
 
     sval = raw_val if case_sensitive else raw_val.lower()
     stgt = target if case_sensitive else target.lower()
+    sval_norm = re.sub(r"\s+", " ", sval).strip()
+    stgt_norm = re.sub(r"\s+", " ", stgt).strip()
 
     if op == "not_empty":
-        return bool(sval.strip())
+        return bool(sval_norm)
     if op == "is_empty":
-        return not bool(sval.strip())
+        return not bool(sval_norm)
     if op == "contains":
-        return stgt in sval
+        return bool(stgt_norm) and stgt_norm in sval_norm
     if op == "not_contains":
-        return stgt not in sval
+        return (not stgt_norm) or (stgt_norm not in sval_norm)
     if op == "equals":
-        return sval.strip() == stgt.strip()
+        return sval_norm == stgt_norm
     if op == "not_equals":
-        return sval.strip() != stgt.strip()
+        return sval_norm != stgt_norm
     if op == "starts_with":
-        return sval.strip().startswith(stgt.strip())
+        return bool(stgt_norm) and sval_norm.startswith(stgt_norm)
     if op == "ends_with":
-        return sval.strip().endswith(stgt.strip())
+        return bool(stgt_norm) and sval_norm.endswith(stgt_norm)
     if op in ("contains_any", "not_contains_any"):
-        words = [w.strip() for w in re.split(r"[,，]", target) if w.strip()]
+        words = [w.strip() for w in re.split(r"[,，、;|/\n]+", target) if w.strip()]
         if not words:
             return op == "not_contains_any"
         cmp_words = words if case_sensitive else [w.lower() for w in words]
-        hit = any(w in sval for w in cmp_words)
+        hit = any(w in sval_norm for w in cmp_words)
         return hit if op == "contains_any" else not hit
     if op == "regex":
         if not target:

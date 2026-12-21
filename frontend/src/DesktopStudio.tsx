@@ -137,27 +137,33 @@ export default function DesktopStudioApp() {
     [notify, openSettings]
   )
 
+  const poolRequest = useRef(0)
+  const refreshPools = useCallback(async () => {
+    const request = ++poolRequest.current
+    const latest = await api.listPools()
+    if (request === poolRequest.current) setPools(latest)
+  }, [])
+
   const refreshAll = useCallback(async () => {
     try {
-      const [wfs, schs, rns, st, aprs, pls] = await Promise.all([
+      const [wfs, schs, rns, st, aprs] = await Promise.all([
         api.listWorkflows(),
         api.listSchedules(),
         api.listRuns(60),
         api.getStats(),
         api.listApprovals(),
-        api.listPools(),
+        refreshPools(),
       ])
       setWorkflows(wfs)
       setSchedules(schs)
       setRuns(rns)
       setStats(st)
       setApprovals(aprs)
-      setPools(pls)
       if (!selectedWorkflowId && wfs.length > 0) setSelectedWorkflowId(wfs[0].id)
     } catch {
       // backend might be starting
     }
-  }, [selectedWorkflowId])
+  }, [selectedWorkflowId, refreshPools])
 
   useEffect(() => {
     refreshAll()
@@ -333,7 +339,9 @@ export default function DesktopStudioApp() {
         } else if (evt.type === 'approval_created') {
           refreshAll()
           notify(`新远程协助请求：「${evt.data.title}」，已推送至手机客户端`, 'warn')
-        } else if (evt.type === 'approval_resolved' || evt.type === 'pool_updated' || evt.type === 'queue_updated') {
+        } else if (evt.type === 'pool_updated') {
+          void refreshPools().catch(() => {})
+        } else if (evt.type === 'approval_resolved' || evt.type === 'queue_updated') {
           refreshAll()
         } else if (evt.type === 'toast') {
           notify(evt.data.message, evt.data.level || 'info')
@@ -354,7 +362,7 @@ export default function DesktopStudioApp() {
         ws.close()
       }
     }
-  }, [notify, refreshAll])
+  }, [notify, refreshAll, refreshPools])
 
   const activeRuns = stats?.active_runs || []
   const editorRun = activeRuns.find(run => run.workflow_id === selectedWorkflowId)
@@ -730,7 +738,7 @@ export default function DesktopStudioApp() {
                 approvals={approvals}
                 activeRuns={activeRuns}
                 pools={pools}
-                onRefresh={refreshAll}
+                onRefresh={activeTab === 'pools' ? refreshPools : refreshAll}
                 onOpenMobileModal={openMobileModal}
                 onNotify={notify}
               />

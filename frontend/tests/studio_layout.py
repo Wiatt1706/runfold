@@ -64,7 +64,7 @@ def check_chat(page, click, preview):
     emit({"type": "delta", "text": "核对中"})
     page.get_by_text("核对中", exact=True).wait_for()
     emit({"type": "tool", "name": "list_tables"})
-    page.get_by_text("读取数据表", exact=True).wait_for()
+    page.get_by_text("读取数据池列表", exact=True).wait_for()
     emit({"type": "reset"})
     page.get_by_text("正在回复…", exact=True).wait_for()
     assert page.get_by_text("核对中", exact=True).is_visible()
@@ -82,7 +82,7 @@ def check_chat(page, click, preview):
     emit({"type": "delta", "text": "\n\n**全部完成**"})
     page.get_by_text("全部完成", exact=True).wait_for()
     emit({"type": "result", "result": dict(reply=answer + "\n\n**全部完成**", workflow=None,
-          artifacts=dict(created_tables=[], created_schedules=[], created_workflows=[], planned_schedules=[]))})
+          artifacts=dict(created_tables=[], updated_tables=[], created_schedules=[], created_workflows=[], planned_schedules=[]))})
     page.get_by_role("button", name="复制回复", exact=True).wait_for()
     assert page.evaluate("window.firstHeading === document.querySelector('.rf-markdown h3')")
     assert panel.evaluate("el => el.scrollTop") == 50
@@ -180,17 +180,33 @@ def check_step_canvas(page, workflows, common, click, preview):
             return [...svg.querySelectorAll('path')].map((path, index) => {
                 const {start, end} = spans[index]
                 const d = path.getAttribute('d')
-                const [x, y, child, top, bottom, parent, last] = d.replace(/[MLV]/g, '').split(' ').map(Number)
-                return d.replace(/[^A-Z]/g, '') === 'MLVL' && parent === x && child > x && top < bottom
-                    && child - x === top - y && child - parent === last - bottom
+                const [x,y,a,,b,,child,top,bottom,c,,e,,parent,last] = d.replace(/[MCV]/g, '').split(' ').map(Number)
+                return d.replace(/[^A-Z]/g, '') === 'MCVC' && parent === x && child > x && top < bottom
+                    && a === x && b === child && c === child && e === parent
                     && (y + top) / 2 === start && (bottom + last) / 2 === end
-                    && getComputedStyle(path).strokeWidth === getComputedStyle(svg.querySelector('line')).strokeWidth
+                    && Number.isFinite(path.getTotalLength())
             })
         }""")
         assert len(geometry) == expected and all(geometry), geometry
 
     rails(4)
     preview("editor-branches")
+    paths = canvas.locator(".af-flow-rails path")
+    assert paths.nth(1).get_attribute("stroke") != paths.nth(3).get_attribute("stroke")
+    row("ship").locator(".af-step-body").click()
+    assert canvas.locator('.af-flow-rails path[data-current=true]').count() == 3
+    page.keyboard.press("ArrowLeft")
+    row("group").locator(".af-line.is-selected").wait_for()
+    page.keyboard.press("ArrowLeft")
+    assert not row("ship").count()
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowRight")
+    row("ship").locator(".af-line.is-selected").wait_for()
+    canvas.get_by_role("button", name="满足条件", exact=True).click()
+    assert row("check").locator(".af-line.is-selected").count() == 1
+    page.keyboard.press("Escape")
+    page.mouse.move(0, 0)
+    rails(4)
     params = canvas.locator(".af-step-chips").evaluate_all("nodes => nodes.map(n => n.getBoundingClientRect().left)")
     assert len(params) >= 4 and max(params) - min(params) < 1, params
     page.set_viewport_size({"width": 390, "height": 760})
@@ -354,7 +370,7 @@ def check():
                 "/api/tools/relay/status": relay,
                 "/api/workflows/plan": {"reply": "Welcome to Runfold"},
                 "/api/workflows/architect": {"reply":"Welcome to Runfold","workflow":None,
-                    "artifacts":{"created_tables":[],"created_workflows":[],"created_schedules":[],"planned_schedules":[]}},
+                    "artifacts":{"created_tables":[],"updated_tables":[],"created_workflows":[],"created_schedules":[],"planned_schedules":[]}},
                 "/api/vault/config": config,
                 "/api/tools/env-check": {"checks": []},
                 "/api/runs": [run], "/api/runs/test": run,

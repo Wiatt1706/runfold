@@ -195,7 +195,7 @@ _LIST_SCAN_JS = r"""([sel, uidPrefix]) => {
       index: idx,
       dom_index: i,
       uid: uid,
-      text: txt.slice(0, 180),
+      text: txt.slice(0, 600),
       href: href.slice(0, 180),
       did: did.slice(0, 80),
       attrs: attrs,

@@ -101,8 +101,10 @@ def list_pools():
 
 @router.get("/{pool_id}")
 def get_pool(pool_id: str, page: int | None = None, query: str = "",
-             status: Literal["", "available", "consumed", "claimed", "review"] = "", view_id: str = ""):
-    p = db.get_pool(pool_id, page=page, query=query, status=status, view_id=view_id)
+             status: Literal["", "available", "consumed", "claimed", "review"] = "", view_id: str = "",
+             sort_field: str = "", direction: Literal["asc", "desc"] = "asc"):
+    p = db.get_pool(pool_id, page=page, query=query, status=status, view_id=view_id,
+                    sort_field=sort_field, direction=direction)
     if not p:
         raise HTTPException(status_code=404, detail="配置数据池不存在")
     return p
