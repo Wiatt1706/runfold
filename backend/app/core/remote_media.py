@@ -659,6 +659,7 @@ class Session:
                     "shortcuts": self.pointer.shortcuts, "middle": True, "batch_text": True,
                     "smooth_scroll": True, "file_transfer": bool(self.clipboard),
                     "monitors": len(self.monitors), "monitor": self.monitor_index,
+                    "desktop_width": self.size[0], "desktop_height": self.size[1],
                     "local_busy": tick < self.local_until * 1000, "text_ack": self.text_ack,
                     "frame_ms": self.frame_ms if self.stream else 950,
                     "profile": self.track.profile, "local_pointer": True}

@@ -25,11 +25,14 @@ function Approval({item, actions, takeOverApproval}: {item: ApprovalItem; action
   const [shotTick, setShotTick] = useState(0)
   const key = 'approval:' + item.id
   const takeover = item.approval_type === 'remote_takeover'
+  const resume = item.image_meta?.takeover?.resume
   const pick = item.approval_type === 'click_point'
   const enter = item.approval_type === 'text_input'
   const valid = (!pick || point) && (!enter || text.trim())
   const resolve = (approved: boolean, choice = '') => {
     if (approved && !valid) return
+    if (approved && takeover && (!resume || resume === 'manual') &&
+        !window.confirm(t('已在电脑处理完毕？确认后流程将直接继续。','Finished on the PC? The workflow will resume immediately.'))) return
     void actions.submit(key, async signal => {
       await api.resolveApproval(item.id, {
         approved, text: approved ? (takeover ? 'remote_takeover_done' : text) : '', choice,
@@ -53,10 +56,11 @@ function Approval({item, actions, takeOverApproval}: {item: ApprovalItem; action
     <div className="mc-source">
       <b>{takeover ? t('远程接管屏幕','Screen takeover') : enter ? t('文字反馈','Text request') : pick ? t('点击截图选取位置','Pick a point') : t('人工审批','Approval')}</b>
       <div className="flex items-center gap-2">
+        {activeShot && ['region','full_screen'].includes(item.image_meta?.capture_mode || '') &&
         <button type="button" className="text-xs text-blue-700 inline-flex items-center gap-1"
           disabled={!actions.enabled || actions.sending.has('shot:' + item.id)} onClick={refreshShot} title={t('刷新最新屏幕截图','Refresh screenshot')}>
           <RefreshCw size={12} className={actions.sending.has('shot:' + item.id) ? 'animate-spin' : ''}/>{t('刷新图','Refresh')}
-        </button>
+        </button>}
         <time>{item.created_at.slice(11,16)}</time>
       </div>
     </div>
@@ -77,15 +81,16 @@ function Approval({item, actions, takeOverApproval}: {item: ApprovalItem; action
           alt={t('电脑端截图','Computer screenshot')} className="max-h-72 rounded-lg"/>
       </div>
     ))}
-    {takeover ? (
+    {takeover && item.image_meta?.local ? <p role="status">{t('电脑正在处理，暂时无需操作','Being handled on PC')}</p> : takeover ? (
       <div className="space-y-2">
-        <button type="button" className="af-btn-primary w-full" onClick={() => takeOverApproval(item)}>
-          <MonitorSmartphone size={16}/>{t('立即接管当前屏幕','Take over screen now')}
+        <button type="button" className="af-btn-primary w-full" disabled={item.image_meta?.allow_takeover===false} onClick={() => takeOverApproval(item)}>
+          <MonitorSmartphone size={16}/>{t('立即接管','Take over now')}
         </button>
+        {resume==='auto' && <p className="text-xs text-slate-500">{t('电脑检测通过后自动继续','Resumes automatically once verified')}</p>}
         <div className="flex gap-2">
-          <button type="button" className="af-btn-secondary flex-1 text-xs" onClick={() => resolve(true)}>
-            <CheckCircle2 size={14}/>{t('已处理，直接继续','Already done · Resume')}
-          </button>
+          {resume!=='auto' && <button type="button" className="af-btn-secondary flex-1 text-xs" onClick={() => resolve(true)}>
+            <CheckCircle2 size={14}/>{resume==='verify'?t('已在电脑处理，复查','Done on PC · Verify'):t('已处理，直接继续','Already done · Resume')}
+          </button>}
           <button type="button" className="af-btn-danger text-xs" onClick={() => resolve(false)}>
             <XCircle size={14}/>{t('拒绝','Reject')}
           </button>
@@ -104,7 +109,7 @@ function Approval({item, actions, takeOverApproval}: {item: ApprovalItem; action
             <span className="w-4" aria-hidden="true"><FoldGlyph/></span>{pick ? t('提交点击位置','Send location') : t('提交并继续','Approve and resume')}
           </button>
         </div>}
-        {item.run_id && item.run_id !== 'demo_run' && (
+        {item.run_id && item.run_id !== 'demo_run' && item.image_meta?.allow_takeover!==false && (
           <button type="button" className="af-btn-ghost w-full text-xs text-blue-700" onClick={() => takeOverApproval(item)}>
             <MonitorSmartphone size={14}/>{t('需要滑块或复杂操作？接管当前屏幕','Need to drag/verify? Take over screen')}
           </button>
@@ -153,7 +158,7 @@ export function MobileInbox({device, actions, focus, takeOver, takeOverApproval}
       <div className="mc-heading"><h2>{t('最近已处理','Recent decisions')}</h2></div>
       <div className="mc-card mc-list">
         {history.map(item => <div className="mc-row" key={item.id}>
-          <div className="mc-copy"><strong>{item.title}</strong><small>{item.response_text || item.status}</small></div>
+          <div className="mc-copy"><strong>{item.title}</strong><small>{item.response_text==='remote_takeover_done'?t('已处理','Done'):item.response_text || item.status}</small></div>
           <time>{item.resolved_at?.slice(11,16)}</time>
         </div>)}
       </div>

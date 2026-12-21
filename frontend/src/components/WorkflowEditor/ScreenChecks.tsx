@@ -11,7 +11,7 @@ const kinds = {
   screen_text: ['桌面文字识别', '填写屏幕上的文字'],
   screen_image: ['桌面图片', '填写模板文件名'],
 }
-function Rule({rule, change, cdp}: {rule:ScreenCondition; change:(next:ScreenCondition)=>void;cdp?:string}) {
+export function Rule({rule, change, cdp}: {rule:ScreenCondition; change:(next:ScreenCondition)=>void;cdp?:string}) {
   const [busy,setBusy]=useState(false)
   const [message,setMessage]=useState('')
   async function pick(){

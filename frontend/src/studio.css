@@ -16,7 +16,22 @@
 .studio-wordmark { width: 83px; flex: none; }
 .studio-label { white-space: nowrap; transition: opacity .14s .05s; }
 [data-small=true] .studio-label { opacity: 0; pointer-events: none; transition-delay: 0s; }
-.studio-nav section + section { margin-top: 23px; }
+.studio-nav section + section { margin-top: 16px; }
+.studio-tools-section { border-top: 1px solid #eef2f7; padding-top: 10px; }
+.studio-tools-toggle {
+  display: flex;
+  width: 100%;
+  height: 30px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--rf-muted);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color .14s, color .14s;
+}
+.studio-tools-toggle:hover { background: var(--rf-canvas); color: #384862; }
 .studio-group {
   position: relative;
   display: flex;

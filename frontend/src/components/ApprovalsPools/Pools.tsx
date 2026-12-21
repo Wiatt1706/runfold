@@ -1,5 +1,6 @@
 import { AssistantText } from '../ui/AssistantText'
 import { LiveReply, useReplyProgress } from '../ui/LiveReply'
+import { UsageBadge } from '../ui/UsageBadge'
 import { useEffect, useRef, useState } from 'react'
 import * as Popover from '@radix-ui/react-popover'
 import {
@@ -8,7 +9,7 @@ import {
 } from 'lucide-react'
 import { t } from '../../locale'
 import { api } from '../../api/client'
-import type { DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision } from '../../types'
+import type { AIUsageSummary, DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision } from '../../types'
 import { hasLockedPoolRows, isPoolRowLocked, poolStates, reviewActions } from '../../utils/poolRows'
 import { Back, Empty, Operations, OpsDialog, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
 import type { Props } from './ApprovalsPoolsView'
@@ -54,11 +55,13 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
   const [aiOpen, setAiOpen] = useState(false)
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiReply, setAiReply] = useState('')
+  const [aiUsage, setAiUsage] = useState<AIUsageSummary | null>(null)
   const aiRequest = useRef<AbortController>()
   const stream = useReplyProgress()
   useEffect(() => () => aiRequest.current?.abort(), [])
   function closeAI() {
     setAiReply('')
+    setAiUsage(null)
     setAiOpen(false)
   }
   const [busy, setBusy] = useState(false)
@@ -112,6 +115,7 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
       show(true)
     }
     setAiPrompt('')
+    setAiUsage(res.usage || null)
     setAiReply(res.reply || t('AI 多维表已生成', 'Tables generated'))
   })
 
@@ -186,7 +190,10 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
       })} />}
     {aiOpen && <OpsDialog icon={Sparkles} title={t('AI 智能建表', 'Generate Tables with AI')} busy={busy} close={closeAI}>
       {aiReply ? <>
-        <div className="ops-body scroll"><AssistantText value={aiReply}/></div>
+        <div className="ops-body scroll space-y-2">
+          <AssistantText value={aiReply}/>
+          {aiUsage && <UsageBadge usage={aiUsage} showZero />}
+        </div>
         <div className="ops-bottom tools justify-end"><button className="primary" onClick={closeAI}>{t('完成', 'Done')}</button></div>
       </> :
       <form onSubmit={e => { e.preventDefault(); void runAIGenerate() }}>

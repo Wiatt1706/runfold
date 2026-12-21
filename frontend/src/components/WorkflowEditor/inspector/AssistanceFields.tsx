@@ -3,6 +3,7 @@ import { Switch } from '../../ui/switch'
 import { SimpleSelect } from '../../ui/select'
 import { cn } from '../../../lib/utils'
 import type { StepFields } from './useStepFields'
+import { TakeoverFields, startTakeover } from './TakeoverFields'
 
 const ASSIST_MODES = [
   { id: 'remote_takeover', label: '手机接管屏幕', desc: '滑块 / 拼图 / 人工验证', icon: MonitorSmartphone },
@@ -11,11 +12,13 @@ const ASSIST_MODES = [
   { id: 'confirm', label: '确认 / 多选', desc: '人工放行或分支选择', icon: CheckSquare },
 ] as const
 
-export function AssistanceFields({
-  step, p, form, updateParam, updateParams, busyTool, handlePickPoint, handleCropTemplate,
-  handlePickWebElement, renderWindowPicker, loadAuxData, pools, breadcrumb,
-}: StepFields) {
+export function AssistanceFields(fields: StepFields) {
+  const { step, p, form, updateParam, updateParams, busyTool, handlePickPoint, handleCropTemplate,
+    handlePickWebElement, renderWindowPicker, loadAuxData, pools, breadcrumb } = fields
   const activeMode = p.approval_type === 'choice' ? 'confirm' : (p.approval_type || 'text_input')
+  if (step.type === 'human_approval' && activeMode === 'remote_takeover') {
+    return <TakeoverFields key={step.id} fields={fields} modes={ASSIST_MODES}/>
+  }
   return (
     <>
       {/* ---- Simplified Remote Human Assistance Inspector ---- */}
@@ -34,11 +37,7 @@ export function AssistanceFields({
                     type="button"
                     onClick={() => {
                       if (m.id === 'remote_takeover') {
-                        updateParams({
-                          approval_type: 'remote_takeover',
-                          capture_mode: p.capture_mode && p.capture_mode !== 'none' ? p.capture_mode : 'full_screen',
-                          title: p.title || '请接管屏幕完成滑块/人工验证',
-                        })
+                        updateParams(startTakeover(p))
                       } else if (m.id === 'confirm') {
                         updateParam('approval_type', p.approval_type === 'choice' ? 'choice' : 'confirm')
                       } else {
@@ -66,9 +65,7 @@ export function AssistanceFields({
           {/* Core 1-2 Fields per Mode */}
           {form.text('title', '给手机端显示的提示标题', '', {
             className: 'af-input',
-            placeholder: activeMode === 'remote_takeover'
-              ? '如：请拖动滑块完成验证'
-              : '如：请输入验证码 / 确认是否继续',
+            placeholder: '如：请输入验证码 / 确认是否继续',
           })}
 
           <div>
@@ -76,17 +73,11 @@ export function AssistanceFields({
             <textarea
               rows={2}
               className="af-input text-xs"
-              placeholder={activeMode === 'remote_takeover' ? '例如：滑块通过后点右上角「完成并继续」' : '补充给手机操作者的说明'}
+              placeholder="补充给手机操作者的说明"
               value={p.prompt ?? ''}
               onChange={(e) => updateParam('prompt', e.target.value)}
             />
           </div>
-
-          {activeMode === 'remote_takeover' && (
-            <div className="p-2.5 rounded-xl bg-[#eff6ff] border border-[#bfdbfe] text-[11.5px] text-[#1e40af] leading-relaxed">
-              运行到本步骤时会自动暂停并推送通知到手机；在手机点击<strong>「立即接管当前屏幕」</strong>即可直接单指滑屏操作，完成后点<strong>「完成并继续」</strong>恢复流程。
-            </div>
-          )}
 
           {activeMode === 'confirm' && (
             <div className="space-y-2">
@@ -152,7 +143,7 @@ export function AssistanceFields({
             <summary>
               截图范围、变量与超时（高级）· 超时 {p.timeout_sec ?? 300}秒
             </summary>
-            {form.select('capture_mode', '发给手机的预览截图范围', activeMode === 'remote_takeover' ? 'full_screen' : 'region', [
+            {form.select('capture_mode', '发给手机的预览截图范围', 'region', [
               { value: 'full_screen', label: '整个桌面屏幕' },
               { value: 'region', label: '框选区域' },
               { value: 'web_selector', label: '网页元素选择器（CDP）' },
@@ -183,12 +174,10 @@ export function AssistanceFields({
                 {form.text('auto_input_selector', '网页输入框选择器（可选）', '', { placeholder: '如 input.captcha' })}
               </div>
             )}
-            {activeMode !== 'remote_takeover' && (
               <label className="flex items-center justify-between text-xs text-[#3f3f46]">
                 <span>允许手机端临时切换为「接管屏幕」</span>
                 <Switch checked={p.allow_takeover !== false} onCheckedChange={(v) => updateParam('allow_takeover', v)} />
               </label>
-            )}
             <div className="grid grid-cols-2 gap-2">
               {form.number('timeout_sec', '等待超时(秒)', 300)}
               {form.select('on_reject', '拒绝时策略', 'fail', [

@@ -11,6 +11,7 @@ from app.storage.metrics_repo import MetricsRepositoryMixin
 from app.storage.pool_repo import PoolRepositoryMixin
 from app.storage.run_repo import RunRepositoryMixin
 from app.storage.schedule_repo import ScheduleRepositoryMixin
+from app.storage.trace_repo import TraceRepositoryMixin
 from app.storage.vault_repo import VaultRepositoryMixin
 from app.storage.workflow_repo import WorkflowRepositoryMixin
 from app.storage.workflow_versions import WorkflowVersionRepositoryMixin
@@ -34,6 +35,7 @@ class Database(
     PoolRepositoryMixin,
     VaultRepositoryMixin,
     MemoryRepositoryMixin,
+    TraceRepositoryMixin,
     StorageBackend,
 ):
     """Backward-compatible facade delegating to modular repositories in `app.storage`."""

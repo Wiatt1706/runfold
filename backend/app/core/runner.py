@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 import logging
+import re
 import secrets
 import threading
 import time
@@ -129,12 +130,18 @@ class ActiveRunHandle:
             )
 
     def step_progress(self) -> dict[str, Any]:
+        ticket = self.approval_takeover
+        phone = None
+        if ticket and ticket.get("approval_type") == "remote_takeover":
+            phone = {"id": ticket["id"], "resume": ticket.get("resume", "manual"),
+                     "connected": bool(ticket.get("connected")), "local": bool(ticket.get("local"))}
         return {
             "current_step_id": self.current_step_id, "current_step_name": self.current_step_name,
             "step_index": self.step_index, "step_total": self.step_total,
             "step_context": self.hud_context, "step_hint": self.step_hint, "waiting": self.waiting,
             "paused": bool(self.assistance) or not self.pause_event.is_set(), "paused_reason": self.paused_reason,
             "assistance": self.assistance,
+            "phone_task": phone,
             "last_error": self.last_error if self.paused_reason in ("error", "human_intervention") else "",
         }
 
@@ -481,9 +488,12 @@ class WorkflowRunner(StepExecutor):
             if run_id:
                 h = self._active_runs.get(run_id)
                 has_assist = bool(h and h.assistance and h.assistance["id"] == ticket and not h.assist_check.is_set())
-                has_apr = bool(h and h.approval_takeover and h.approval_takeover["id"] == ticket)
+                approval = h.approval_takeover if h else None
+                has_apr = bool(approval and approval["id"] == ticket)
                 if not h or (not has_assist and not has_apr) or h.stop_event.is_set():
                     raise RuntimeError("协助已结束或正在复查")
+                if has_apr and approval.get("local"):
+                    raise RuntimeError("本次操作已由电脑接手")
                 if has_assist and h.assistance.get("manual") and not direct:
                     raise RuntimeError("电脑未授权主动控制")
             if self._desktop_run_id and self._desktop_run_id != run_id:
@@ -494,7 +504,7 @@ class WorkflowRunner(StepExecutor):
             if has_assist:
                 h.assistance["expires_at"] = None
             if h.last_takeover_ticket == ticket:
-                return None  # A resumed session for the same parked request.
+                return None  # Reconnecting to the same request is not a new takeover.
 
         def record_takeover() -> None:
             with self._lock:
@@ -505,9 +515,51 @@ class WorkflowRunner(StepExecutor):
 
         return record_takeover
 
+    def phone_ready(self, run_id: str, ticket: str) -> None:
+        """The HUD tracks every usable connection, including a resumed phone."""
+        with self._lock:
+            handle = self._active_runs.get(run_id)
+            current = handle.approval_takeover if handle else None
+            if self._remote_run == run_id and current and current["id"] == ticket and not current.get("local"):
+                current["connected"] = True
+                handle.refresh_hud(detail="手机正在操作")
+
     def is_remote_connected_for(self, run_id: str) -> bool:
         with self._lock:
             return bool(run_id and self._remote_end and self._remote_run == run_id)
+
+    def route_takeover(self, run_id: str, ticket: str, local: bool) -> bool:
+        """Only the local studio can recall this exact ticket. Keep the workflow parked."""
+        with self._lock:
+            handle = self._active_runs.get(run_id)
+            current = handle.approval_takeover if handle else None
+            if (not current or current["id"] != ticket or current.get("approval_type") != "remote_takeover"
+                    or handle.stop_event.is_set()):
+                return False
+            current["local"] = local
+            if local and self._remote_run == run_id and self._remote_end:
+                self._remote_end()
+            handle.refresh_hud(detail="正在电脑上处理" if local else "等待手机处理")
+        broadcaster.emit("remote_changed", {"run_id": run_id})
+        return True
+
+    def finish_takeover(self, handle: ActiveRunHandle) -> bool:
+        """Prevent new claims while the workflow performs its final observation."""
+        from app.core.remote import access
+
+        with self._lock:
+            if not handle.approval_takeover or handle.stop_event.is_set():
+                return False
+            if self._remote_run == handle.run_id and not access.finish_takeover():
+                return False
+            handle.approval_takeover = None
+        deadline = time.monotonic() + 4
+        while self.is_remote_connected_for(handle.run_id):
+            handle.check_stop()
+            if time.monotonic() >= deadline:
+                raise StopRequestedError("手机控制尚未释放，已停止流程")
+            time.sleep(.04)
+        return True
 
     def disconnect_remote_for(self, run_id: str) -> None:
         end: Optional[Callable[[], None]] = None
@@ -525,7 +577,12 @@ class WorkflowRunner(StepExecutor):
             # Each lookup of access.disconnect creates a new bound method.
             # Equality matches the same function on the same receiver.
             if self._remote_end == end:
+                handle = self._active_runs.get(self._remote_run)
                 self._remote_end, self._remote_run = None, ""
+                ticket = handle.approval_takeover if handle else None
+                if ticket:
+                    ticket["connected"] = False
+                    handle.refresh_hud(detail="正在电脑上处理" if ticket.get("local") else "等待手机处理")
                 self._dispatch_next_locked()
 
     def request_recheck(self, run_id: str, ticket: str, retry: bool) -> bool:
@@ -1079,13 +1136,24 @@ class WorkflowRunner(StepExecutor):
         )
         try:
             clean_url = str(url or "").strip()
+            cdp_addr = cfg.default_cdp_url or "http://127.0.0.1:9222"
             if clean_url:
                 if scope_norm == "auto":
                     scope_norm = "web"
-                ctx.web.connect(mode="persistent" if headless else "cdp", cdp_url=cfg.default_cdp_url or "http://127.0.0.1:9222", headless=headless)
+                ctx.web.connect(mode="persistent" if headless else "cdp", cdp_url=cdp_addr, headless=headless)
                 ctx.web.goto(clean_url)
             elif scope_norm == "web" and getattr(ctx.web, "_page", None) is None:
-                ctx.web.connect(mode="persistent" if headless else "cdp", cdp_url=cfg.default_cdp_url or "http://127.0.0.1:9222", headless=headless)
+                ctx.web.connect(mode="persistent" if headless else "cdp", cdp_url=cdp_addr, headless=headless)
+            elif (
+                scope_norm == "auto"
+                and not window_title
+                and getattr(ctx.web, "_page", None) is None
+                and re.search(r"https?://|网页|浏览器|标签页|网站|当前页|chrome|edge", goal, re.IGNORECASE)
+            ):
+                from app.core.web_engine import check_cdp_status
+                if check_cdp_status(cdp_addr).get("connected"):
+                    scope_norm = "web"
+                    ctx.web.connect(mode="cdp", cdp_url=cdp_addr, headless=False)
 
             def _gate_cb(assessment: ContractAssessment) -> tuple[bool, str]:
                 return safety_gate_broker.request_confirmation(
@@ -1396,7 +1464,7 @@ class WorkflowRunner(StepExecutor):
 
         try:
             unified_steps = self._resolve_unified_steps(workflow)
-            if not unified_steps and (workflow.script_code or "").strip():
+            if not unified_steps and not step_ids and (workflow.script_code or "").strip():
                 handle.step_index = handle.step_total = 1
                 handle.current_step_name = "运行 Python 代码"
                 handle.refresh_hud(reason="running")
@@ -1408,6 +1476,12 @@ class WorkflowRunner(StepExecutor):
                 if step_ids:
                     id_set = set(step_ids)
                     target_steps = [s for s in target_steps if s.id in id_set]
+                    if not target_steps and len(step_ids) == 1:
+                        nested = _find_step_by_id(unified_steps, step_ids[0])
+                        if nested and nested.type == "human_approval" and nested.params.get("approval_type") == "remote_takeover":
+                            target_steps = [nested]
+                    if not target_steps:
+                        raise ValueError("未找到指定的试跑步骤")
                 if start_from_step_id:
                     idx = next((i for i, s in enumerate(target_steps) if s.id == start_from_step_id), 0)
                     target_steps = target_steps[idx:]
@@ -1534,6 +1608,8 @@ class WorkflowRunner(StepExecutor):
                     "workflow_id": workflow.id,
                     "status": status,
                     "duration_ms": dur_ms,
+                    "run_ai_tokens": reported_tokens if type(reported_tokens) is int else None,
+                    "ai_usage": ai.usage_summary(),
                     "error_message": err_msg,
                     "screenshot_path": shot_file,
                     "step_states": handle.step_states,
@@ -2059,6 +2135,9 @@ class WorkflowRunner(StepExecutor):
                             guarded,
                         )
                         url_before_step = self._current_web_url(ctx)
+                        ai_bridge_ref = getattr(getattr(ctx, "ai", None), "_bridge", None)
+                        raw_before = getattr(ai_bridge_ref, "_usage_total", 0) if ai_bridge_ref is not None else 0
+                        ai_tok_before = raw_before if type(raw_before) is int else 0
                         res = self._execute_step_core(
                             live_step,
                             ctx,
@@ -2069,6 +2148,9 @@ class WorkflowRunner(StepExecutor):
                             workflow_id=workflow_id,
                             next_step=next_enabled,
                         )
+                        raw_after = getattr(ai_bridge_ref, "_usage_total", 0) if ai_bridge_ref is not None else 0
+                        ai_tok_after = raw_after if type(raw_after) is int else 0
+                        ai_tok_delta = max(0, ai_tok_after - ai_tok_before)
                         url_after_step = self._current_web_url(ctx)
                         ctx.web.check_access(
                             flush=live_step.type in ("web_goto", "web_click", "web_input", "web_select", "web_scroll", "web_extract"),
@@ -2102,6 +2184,7 @@ class WorkflowRunner(StepExecutor):
                             duration_ms=step_ms,
                             retry_count=attempt - 1,
                             result=res,
+                            ai_tokens_delta=ai_tok_delta,
                         )
                         if handle:
                             handle.live_vars = dict(ctx.vars)

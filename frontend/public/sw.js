@@ -14,7 +14,9 @@ self.addEventListener('notificationclick', (event) => {
       for (const client of clients) {
         const url = new URL(client.url)
         if ('focus' in client && (url.pathname === new URL('mobile', self.registration.scope).pathname || url.searchParams.get('client') === 'mobile')) {
-          return client.focus()
+          return client.focus().then(() => {
+            if (event.notification.data) client.postMessage({type:'runfold:approval-tap', target:event.notification.data})
+          })
         }
       }
       if (self.clients.openWindow) {

@@ -17,6 +17,7 @@ def record_step_telemetry(
     retry_count: int = 0,
     result: Any = None,
     error_message: str = "",
+    ai_tokens_delta: int = 0,
 ) -> None:
     """Persist quantitative per-step metrics for performance & reliability analysis."""
     if not handle or not getattr(handle, "run_id", ""):
@@ -30,6 +31,9 @@ def record_step_telemetry(
         ai_steps = int(result.get("steps_used", 0) or 0)
         ai_tokens = int(result.get("tokens_used", 0) or 0)
         cache_hit = bool(result.get("cache_hit", False))
+    elif step.type in ("ai_ask", "ai_vision") and ai_tokens_delta > 0:
+        ai_steps = 1
+        ai_tokens = int(ai_tokens_delta)
     try:
         db.record_step_metric(
             run_id=handle.run_id,

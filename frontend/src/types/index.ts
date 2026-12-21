@@ -139,6 +139,30 @@ export interface RunLogEntry {
   extra?: Record<string, any>
 }
 
+export interface AIUsageModelBreakdown {
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  cache_read_tokens?: number
+  cache_creation_tokens?: number
+  reasoning_tokens?: number
+  calls: number
+}
+
+export interface AIUsageSummary {
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
+  reasoning_tokens: number
+  calls: number
+  exact: boolean
+  estimated: boolean
+  models: string[]
+  by_model?: Record<string, AIUsageModelBreakdown>
+}
+
 export interface RunRecord extends WorkflowVersionRef {
   id: string
   workflow_id: string
@@ -151,6 +175,7 @@ export interface RunRecord extends WorkflowVersionRef {
   current_step: string
   total_steps: number
   completed_steps: number
+  run_ai_tokens?: number | null
   error_message?: string | null
   screenshot_path?: string | null
   variables: Record<string, any>
@@ -204,6 +229,7 @@ export interface WorkflowDiagnosis {
 }
 
 export interface ActiveRunInfo extends WorkflowVersionRef {
+  phone_task?: {id:string;resume:TakeoverPlan['resume'];connected:boolean;local?:boolean} | null
   assistance?: { id: string; message: string; expires_at: number | null; retry: boolean; manual?: boolean } | null
   run_id: string
   workflow_id: string
@@ -239,6 +265,12 @@ export interface DashboardStats {
   queue?: ExecutionQueueInfo
 }
 
+export interface TakeoverPlan {
+  scene: 'slide' | 'pick' | 'code' | 'login' | 'popup' | 'review' | 'desktop'
+  resume: 'manual' | 'verify' | 'auto'
+  check?: ScreenCondition
+}
+
 export interface ApprovalItem {
   id: string
   run_id: string
@@ -251,7 +283,11 @@ export interface ApprovalItem {
   approval_type: 'remote_takeover' | 'text_input' | 'confirm' | 'choice' | 'click_point'
   options: string[]
   screenshot_filename?: string | null
-  image_meta: { orig_width?: number; orig_height?: number; offset_x?: number; offset_y?: number }
+  image_meta: {
+    orig_width?: number; orig_height?: number; offset_x?: number; offset_y?: number
+    capture_mode?: string; is_web_viewport?: boolean; allow_takeover?: boolean; local?: boolean
+    takeover?: Omit<TakeoverPlan, 'check'>
+  }
   status: 'pending' | 'approved' | 'rejected' | 'timeout' | 'cancelled'
   response_text: string
   response_data: Record<string, any>

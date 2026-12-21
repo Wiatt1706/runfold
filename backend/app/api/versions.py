@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.ai_optimizer import build_quantitative_diagnosis
 from app.core.runner import runner
-from app.core.workflow_proposals import CustomScriptError, suggest
+from app.core.workflow_proposals import CustomScriptError, suggest_with_usage
 from app.database import db
 from app.models import Workflow
 from app.storage.workflow_versions import VersionConflict
@@ -110,13 +110,18 @@ def propose_changes(workflow_id: str, data: ProposalRequest, response: Response)
         if data.kind == "optimize":
             report = build_quantitative_diagnosis(workflow_id, wf.steps, version_id=version_id)
         try:
-            reply, edits = suggest(wf, data.kind, report)
+            reply, edits, usage = suggest_with_usage(wf, data.kind, report)
         except CustomScriptError:
             raise
         except Exception as exc:
             raise HTTPException(502, "无法生成修改建议，草稿未改变，请检查模型连接") from exc
         proposal = db.preview_edits(workflow_id, data.expected_revision, edits)
-        return {"reply": reply, "proposal": proposal, **({"report": report} if report is not None else {})}
+        return {
+            "reply": reply,
+            "proposal": proposal,
+            "usage": usage,
+            **({"report": report} if report is not None else {}),
+        }
 
 
 @router.post("/proposals/apply", response_model=Workflow)

@@ -513,6 +513,8 @@ class StepExecutor(ABC):
                 prompt=str(p.get("prompt", "")),
                 approval_type=apr_type,
                 allow_takeover=p.get("allow_takeover", True) is not False,
+                takeover_plan=p.get("takeover_plan"),
+                settings=settings,
                 options=opts,
                 capture_mode=str(p.get("capture_mode") or "full_screen"),
                 window_title=str(p.get("window_title", "")),
@@ -546,7 +548,7 @@ class StepExecutor(ABC):
                 return apr_res
 
             # Optional convenience: auto-click returned point (supports BOTH web viewport click-captchas & desktop pixels!)
-            if p.get("auto_click_point") and apr_res.get("point"):
+            if apr_type == "click_point" and p.get("auto_click_point") and apr_res.get("point"):
                 pt = apr_res["point"]
                 if pt.get("is_web_viewport"):
                     ctx.web._ensure_page().mouse.click(int(pt["x"]), int(pt["y"]))
@@ -555,9 +557,11 @@ class StepExecutor(ABC):
                 log_fn(f"已自动点击手机端标定的坐标 ({pt['x']}, {pt['y']})", "success", step.id, step.name)
 
             # Optional convenience: auto-fill returned text into web selector or exact target desktop input box!
-            if p.get("auto_input_selector") and apr_res.get("text"):
+            reply = (apr_type == "text_input" and apr_res.get("text") != "remote_takeover_done"
+                     and not (apr_res.get("extra_vars") or {}).get("taken_over"))
+            if reply and p.get("auto_input_selector") and apr_res.get("text"):
                 ctx.web.input_text(str(p["auto_input_selector"]), str(apr_res["text"]), input_mode="fill", clear_before=bool(p.get("clear_before", True)), press_enter=bool(p.get("press_enter", False)))
-            elif p.get("auto_type_desktop") and apr_res.get("text"):
+            elif reply and p.get("auto_type_desktop") and apr_res.get("text"):
                 tx = int(p["target_x"]) if p.get("target_x") not in (None, "") else None
                 ty = int(p["target_y"]) if p.get("target_y") not in (None, "") else None
                 ctx._input_engine.smart_input(

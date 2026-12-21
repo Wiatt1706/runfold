@@ -31,7 +31,7 @@ const states = {
   timeout: t('已超时', 'Timed out'),
 }
 const due = (a: ApprovalItem) =>
-  a.timeout_sec > 0 ? Date.parse(a.created_at.replace(' ', 'T')) + a.timeout_sec * 1000 : Infinity
+  !a.image_meta?.takeover && a.timeout_sec > 0 ? Date.parse(a.created_at.replace(' ', 'T')) + a.timeout_sec * 1000 : Infinity
 
 type Reply = {
   text?: string
@@ -161,6 +161,7 @@ function Review({ a, disabled, submit, draft, update }: {
   const open = a.status === 'pending'
   const marking = open && kind === 'click_point'
   const takeover = kind === 'remote_takeover'
+  const resume = a.image_meta?.takeover?.resume
   const file = a.screenshot_filename
   const point = draft.point?.file === file ? draft.point : undefined
   const text = draft.text || ''
@@ -191,6 +192,8 @@ function Review({ a, disabled, submit, draft, update }: {
       </div>
       <h3>{a.title}</h3>
       {a.prompt && <p className="whitespace-pre-wrap">{a.prompt}</p>}
+      {open && takeover && <small>{resume==='auto' ? t('在电脑或手机上处理，检测通过后自动继续。','Complete on PC or phone. Resumes after verification.')
+        : t('可在配对手机上接管，也可直接在电脑处理后确认。','Take over by phone or finish on the PC and confirm.')}</small>}
       {open && image && <>
         <div className="bar">
           <small>{marking ? t('点击截图标记位置，再确认提交。','Click the screenshot to mark a point, then submit.') : t('请求截图','Screenshot')}</small>
@@ -207,7 +210,7 @@ function Review({ a, disabled, submit, draft, update }: {
           {text === o && <Check/>}{o}
         </button>)}
       </div>}
-      {!open && a.response_text && <details className="note info">
+      {!open && a.response_text && a.response_text!=='remote_takeover_done' && <details className="note info">
         <summary>{t('查看回复','View response')}</summary>
         <pre className="mt-2">{a.response_text}</pre>
       </details>}
@@ -218,9 +221,9 @@ function Review({ a, disabled, submit, draft, update }: {
       {open ? <div className="tools">
         <button className="danger" disabled={disabled} onClick={() => ask(t('拒绝','Reject'), a.title + ' · ' +
           t('拒绝这条请求？','Reject this request?'), () => resolve(false))}>{t('拒绝','Reject')}</button>
-        <button className="primary" disabled={disabled || !ready} onClick={() => resolve(true)}>
-          <Check/>{takeover ? t('已处理，继续运行','Done, resume') : t('确认提交','Approve')}
-        </button>
+        {resume!=='auto' && <button className="primary" disabled={disabled || !ready} onClick={() => resolve(true)}>
+          <Check/>{resume==='verify' ? t('已处理，开始复查','Done, verify') : takeover ? t('已处理，继续运行','Done, resume') : t('确认提交','Approve')}
+        </button>}
       </div> : <button className="danger" disabled={disabled} onClick={() => ask(t('删除','Delete'),
         a.title + ' · ' + t('删除这条记录？','Delete this record?'), () => submit(() => api.deleteApproval(a.id)))}>
         <Trash2/>{t('删除','Delete')}

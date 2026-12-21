@@ -2,6 +2,8 @@ import { clientRoute } from '../../runtime'
 import { ChatHistory, useChatHistory } from '../ui/ChatHistory'
 import { useChatScroll } from '../ui/useChatScroll'
 import { LiveReply, useReplyProgress } from '../ui/LiveReply'
+import { UsageBadge } from '../ui/UsageBadge'
+import type { AIUsageSummary, Workflow as WorkflowModel } from '../../types'
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowUpRight, Clock3, Database, Loader2, Play, Search, Sparkles, Square, Workflow } from 'lucide-react'
 import { api, type ArchitectResult, type SavedPCHost } from '../../api/client'
@@ -24,6 +26,7 @@ interface Props {
 type Turn = {
   user: string
   assistant: string
+  usage?: AIUsageSummary
   result?: ArchitectResult
 }
 
@@ -67,6 +70,7 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
         {
           user: userText || `[${t('持续语音', 'Live voice')}]`,
           assistant: res.reply,
+          usage: res.usage,
           result: res,
         },
       ])
@@ -103,8 +107,8 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
     try {
       const res = await api.architectWorkspace(text, turns, ctrl.signal, true, { home: true }, host, stream.update)
       if (ctrl.signal.aborted) return
-      if (web) history.append(text, res.reply)
-      setTurns((prev) => [...prev, { user: text, assistant: res.reply, result: res }])
+      if (web) history.append(text, res.reply, res.usage)
+      setTurns((prev) => [...prev, { user: text, assistant: res.reply, usage: res.usage, result: res }])
       void actions.refresh()
     } catch (err) {
       if (!preset && abortRef.current === ctrl) setInput(text)
@@ -135,10 +139,25 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
     }
   }
 
-  const saveAndRunPlan = async (plan: NonNullable<ArchitectResult['workflow']>) => {
+  const saveAndRunPlan = async (
+    plan: NonNullable<ArchitectResult['workflow']> | NonNullable<ArchitectResult['persist_suggestion']>,
+  ) => {
     if (runningId || !actions.enabled) return
     setRunningId('plan')
     try {
+      const wfInputs = plan.inputs?.map((inp) =>
+        'key' in inp
+          ? inp
+          : {
+              key: inp.name,
+              type: (inp.type === 'number' || inp.type === 'boolean' || inp.type === 'json' || inp.type === 'any' ? inp.type : 'string') as 'string' | 'number' | 'boolean' | 'json' | 'any',
+              required: !!inp.required,
+              default: inp.default,
+              desc: inp.description || inp.label || '',
+            },
+      )
+      const wfOutputs = 'outputs' in plan ? plan.outputs : undefined
+      const wfSettings = 'settings' in plan ? plan.settings : undefined
       const created = await api.createWorkflow(
         {
           name: plan.name,
@@ -146,6 +165,10 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
           mode: 'steps',
           steps: plan.steps,
           script_code: plan.script_code,
+          ...(plan.variables ? { variables: plan.variables } : {}),
+          ...(wfInputs ? { inputs: wfInputs } : {}),
+          ...(wfOutputs ? { outputs: wfOutputs } : {}),
+          ...(wfSettings ? { settings: wfSettings as WorkflowModel['settings'] } : {}),
         },
         host
       )
@@ -210,6 +233,10 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
               <LiveReply progress={idx === turns.length ? stream.progress : undefined}
                 answer={idx === turns.length ? undefined : turn.assistant}/>
 
+              {idx < turns.length && (turn.usage || turn.result?.usage) && (
+                <div><UsageBadge usage={turn.usage || turn.result?.usage} compact showZero /></div>
+              )}
+
               {exec && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <span className={`px-2 py-0.5 rounded-full ${exec.success ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
@@ -227,6 +254,17 @@ export function MobileAI({ host, device, actions, openWorkflow, onTakeOver }: Pr
                     <span key={tbl.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px]">
                       <Database size={11} />
                       {tbl.name} ({tbl.row_count})
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {!!art?.created_schedules?.length && (
+                <div className="flex flex-wrap gap-1.5">
+                  {art.created_schedules.map((sch, i) => (
+                    <span key={`cs-${i}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[11px]">
+                      <Clock3 size={11} />
+                      {t('已建定时：', 'Schedule: ')}{sch.name}
                     </span>
                   ))}
                 </div>

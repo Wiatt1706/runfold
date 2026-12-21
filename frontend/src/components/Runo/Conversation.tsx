@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { MessageSquare, Workflow } from 'lucide-react'
 import { AssistantText } from '../ui/AssistantText'
 import { LiveReply } from '../ui/LiveReply'
+import { UsageBadge } from '../ui/UsageBadge'
 import { DraftReview } from './DraftReview'
 import type { Chat, Turn, useChats } from './useChats'
 
@@ -32,6 +33,7 @@ const Exchange = memo(function Exchange({ turn, flows, preview }: {
     <div className="rn-bubble">{turn.user}</div>
     <div className="rn-reply">
       <AssistantText value={turn.assistant}/>
+      {turn.usage && <div className="mt-1.5"><UsageBadge usage={turn.usage} compact showZero/></div>}
       {preview ?? (turn.runName !== undefined && <button onClick={() => flows(turn.runName || '')}><Workflow/>查看流程</button>)}
     </div>
   </>

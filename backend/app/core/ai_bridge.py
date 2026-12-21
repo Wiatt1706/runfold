@@ -47,6 +47,164 @@ def usage_tokens(usage: Any) -> int | None:
     return total if total < 2**63 else None
 
 
+def _nonneg_int(val: Any) -> int:
+    return val if type(val) is int and 0 <= val < 2**63 else 0
+
+
+def extract_usage_details(usage: Any) -> dict[str, int] | None:
+    """Normalize OpenAI / DeepSeek / Anthropic usage dicts into a consistent breakdown."""
+    total = usage_tokens(usage)
+    if total is None or not isinstance(usage, dict):
+        return None
+    if "input_tokens" in usage:
+        cache_read = _nonneg_int(usage.get("cache_read_input_tokens"))
+        cache_create = _nonneg_int(usage.get("cache_creation_input_tokens"))
+        prompt = _nonneg_int(usage.get("input_tokens")) + cache_read + cache_create
+        completion = _nonneg_int(usage.get("output_tokens"))
+        reasoning = 0
+    else:
+        prompt = _nonneg_int(usage.get("prompt_tokens"))
+        completion = _nonneg_int(usage.get("completion_tokens"))
+        p_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+        c_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+        cache_read = _nonneg_int(usage.get("prompt_cache_hit_tokens")) or _nonneg_int(p_details.get("cached_tokens"))
+        cache_create = _nonneg_int(usage.get("cache_creation_input_tokens"))
+        reasoning = _nonneg_int(c_details.get("reasoning_tokens"))
+    if prompt == 0 and completion == 0 and total > 0:
+        prompt = total
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "cache_read_tokens": cache_read,
+        "cache_creation_tokens": cache_create,
+        "reasoning_tokens": reasoning,
+    }
+
+
+def _approx_text_tokens(text: str) -> int:
+    """Rough fallback estimate ONLY when provider omits usage (never mixed into reported_tokens)."""
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii = len(text) - ascii_chars
+    return max(1, int(round(ascii_chars / 3.8 + non_ascii * 1.15)))
+
+
+def _estimate_payload_usage(payload: dict[str, Any], data: Any) -> dict[str, int]:
+    in_parts: list[str] = []
+    if isinstance(payload.get("system"), str):
+        in_parts.append(payload["system"])
+    for msg in payload.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        c = msg.get("content")
+        if isinstance(c, str):
+            in_parts.append(c)
+        elif isinstance(c, list):
+            for blk in c:
+                if isinstance(blk, dict):
+                    if blk.get("type") == "text":
+                        in_parts.append(str(blk.get("text") or ""))
+                    elif blk.get("type") in ("image_url", "image"):
+                        in_parts.append("x" * 1600)
+        for tc in msg.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                fn = tc.get("function") or {}
+                in_parts.append(str(fn.get("name") or "") + str(fn.get("arguments") or ""))
+    if payload.get("tools"):
+        try:
+            in_parts.append(json.dumps(payload["tools"], ensure_ascii=False))
+        except Exception:
+            pass
+    out_parts: list[str] = []
+    if isinstance(data, dict):
+        if isinstance(data.get("content"), list):
+            for blk in data["content"]:
+                if isinstance(blk, dict):
+                    if blk.get("type") == "text":
+                        out_parts.append(str(blk.get("text") or ""))
+                    elif blk.get("type") == "tool_use":
+                        out_parts.append(json.dumps(blk.get("input") or {}, ensure_ascii=False))
+        else:
+            msg = ((data.get("choices") or [{}])[0].get("message") or {})
+            out_parts.append(str(msg.get("content") or ""))
+            out_parts.append(str(msg.get("reasoning_content") or ""))
+            for tc in msg.get("tool_calls") or []:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                out_parts.append(str(fn.get("name") or "") + str(fn.get("arguments") or ""))
+    prompt_est = _approx_text_tokens("\n".join(in_parts))
+    completion_est = _approx_text_tokens("\n".join(out_parts))
+    return {
+        "prompt_tokens": prompt_est,
+        "completion_tokens": completion_est,
+        "total_tokens": prompt_est + completion_est,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
+def _strip_images_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip image_url parts for text-only models (e.g. deepseek-chat / deepseek-reasoner) while preserving all DOM/UIA text."""
+    cleaned: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            texts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            cleaned.append({**msg, "content": "\n".join(t for t in texts if t)})
+        else:
+            cleaned.append(dict(msg))
+    return cleaned
+
+
+_VISION_UNSUPPORTED_MARKERS = (
+    "image_url", "unknown variant", "does not support image", "not support vision",
+    "multimodal", "vision is not", "content must be a string", "invalid type for 'messages",
+)
+
+
+def empty_usage_summary() -> dict[str, Any]:
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+        "calls": 0,
+        "exact": True,
+        "estimated": False,
+        "models": [],
+        "by_model": {},
+    }
+
+
+def safe_usage_summary(bridge: Any, fallback_result: Any = None, extra_bridge: Any = None) -> dict[str, Any]:
+    """Extract JSON-serializable usage dict safely even when AIBridge is mocked in unit tests."""
+    if bridge is not None:
+        if extra_bridge is not None:
+            merge_fn = getattr(bridge, "merge_usage", None)
+            if callable(merge_fn):
+                try:
+                    merge_fn(extra_bridge)
+                except Exception:
+                    pass
+        summary_fn = getattr(bridge, "usage_summary", None)
+        if callable(summary_fn):
+            try:
+                cand = summary_fn()
+                if isinstance(cand, dict) and isinstance(cand.get("total_tokens"), int):
+                    return cand
+            except Exception:
+                pass
+    if isinstance(fallback_result, dict):
+        raw = fallback_result.get("usage")
+        if isinstance(raw, dict) and isinstance(raw.get("total_tokens"), int):
+            return raw
+    return empty_usage_summary()
+
+
 class MissingModelConfig(RuntimeError):
     pass
 
@@ -67,6 +225,102 @@ class AIBridge:
         self.token_budget = max(0, int(token_budget or 0))
         # One bridge per worker, shared with its subworkflows and SDK calls.
         self.reported_tokens: int | None = 0
+        self.last_call_tokens: int | None = None
+        self._vision_unsupported = False
+        self._usage_calls = 0
+        self._usage_prompt = 0
+        self._usage_completion = 0
+        self._usage_total = 0
+        self._usage_cache_read = 0
+        self._usage_cache_creation = 0
+        self._usage_reasoning = 0
+        self._usage_exact = True
+        self._usage_estimated = False
+        self._usage_by_model: dict[str, dict[str, int]] = {}
+
+    def _record_usage(self, data: Any, payload: dict[str, Any]) -> None:
+        model_name = str(
+            (data.get("model") if isinstance(data, dict) else "")
+            or payload.get("model")
+            or self.model
+            or "unknown"
+        ).strip()
+        raw_usage = data.get("usage") if isinstance(data, dict) else None
+        count = usage_tokens(raw_usage)
+        self.last_call_tokens = count
+        if self.reported_tokens is not None:
+            total = self.reported_tokens + count if count is not None else None
+            self.reported_tokens = total if total is not None and total < 2**63 else None
+
+        details = extract_usage_details(raw_usage)
+        self._usage_calls += 1
+        if details is None:
+            self._usage_exact = False
+            self._usage_estimated = True
+            details = _estimate_payload_usage(payload, data)
+        self._usage_prompt += details["prompt_tokens"]
+        self._usage_completion += details["completion_tokens"]
+        self._usage_total += details["total_tokens"]
+        self._usage_cache_read += details["cache_read_tokens"]
+        self._usage_cache_creation += details["cache_creation_tokens"]
+        self._usage_reasoning += details["reasoning_tokens"]
+        bucket = self._usage_by_model.setdefault(
+            model_name,
+            {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "reasoning_tokens": 0},
+        )
+        bucket["calls"] += 1
+        bucket["prompt_tokens"] += details["prompt_tokens"]
+        bucket["completion_tokens"] += details["completion_tokens"]
+        bucket["total_tokens"] += details["total_tokens"]
+        bucket["cache_read_tokens"] += details["cache_read_tokens"]
+        bucket["reasoning_tokens"] += details["reasoning_tokens"]
+
+    def usage_summary(self) -> dict[str, Any]:
+        return {
+            "prompt_tokens": self._usage_prompt,
+            "completion_tokens": self._usage_completion,
+            "total_tokens": self._usage_total,
+            "cache_read_tokens": self._usage_cache_read,
+            "cache_creation_tokens": self._usage_cache_creation,
+            "reasoning_tokens": self._usage_reasoning,
+            "calls": self._usage_calls,
+            "exact": self._usage_exact,
+            "estimated": self._usage_estimated,
+            "models": list(self._usage_by_model.keys()),
+            "by_model": {k: dict(v) for k, v in self._usage_by_model.items()},
+        }
+
+    def merge_usage(self, other: Any) -> None:
+        if other is None:
+            return
+        if isinstance(other, AIBridge):
+            if other.reported_tokens is None:
+                self.reported_tokens = None
+            elif self.reported_tokens is not None:
+                self.reported_tokens += other.reported_tokens
+        summary = other.usage_summary() if isinstance(other, AIBridge) else (other if isinstance(other, dict) else None)
+        if not summary or not int(summary.get("calls") or 0):
+            return
+        self._usage_calls += int(summary.get("calls") or 0)
+        self._usage_prompt += int(summary.get("prompt_tokens") or 0)
+        self._usage_completion += int(summary.get("completion_tokens") or 0)
+        self._usage_total += int(summary.get("total_tokens") or 0)
+        self._usage_cache_read += int(summary.get("cache_read_tokens") or 0)
+        self._usage_cache_creation += int(summary.get("cache_creation_tokens") or 0)
+        self._usage_reasoning += int(summary.get("reasoning_tokens") or 0)
+        if not summary.get("exact", True):
+            self._usage_exact = False
+        if summary.get("estimated"):
+            self._usage_estimated = True
+        for m, st in (summary.get("by_model") or {}).items():
+            if not isinstance(st, dict):
+                continue
+            bucket = self._usage_by_model.setdefault(
+                str(m),
+                {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "reasoning_tokens": 0},
+            )
+            for k in ("calls", "prompt_tokens", "completion_tokens", "total_tokens", "cache_read_tokens", "reasoning_tokens"):
+                bucket[k] += int(st.get(k) or 0)
 
     def _check_token_budget(self) -> None:
         if self.token_budget > 0 and self.reported_tokens is not None and self.reported_tokens >= self.token_budget:
@@ -120,11 +374,9 @@ class AIBridge:
         except Exception:
             # A failed request may still have reached the provider.
             self.reported_tokens = None
+            self.last_call_tokens = None
             raise
-        count = usage_tokens(data.get("usage")) if isinstance(data, dict) else None
-        if self.reported_tokens is not None:
-            total = self.reported_tokens + count if count is not None else None
-            self.reported_tokens = total if total is not None and total < 2**63 else None
+        self._record_usage(data, payload)
         return data
 
     def stream_action_lines(
@@ -166,6 +418,7 @@ class AIBridge:
 
         if self.stream:
             data = self.stream.stream_lines(endpoint, self._headers(), payload, timeout_sec, self._is_anthropic(), on_action)
+            self._record_usage(data, payload)
         else:
             data = self._post_model(endpoint, payload, timeout_sec)
             raw_text = (
@@ -385,6 +638,9 @@ class AIBridge:
     ) -> dict[str, Any]:
         """Execute one chat completion round across OpenAI-compatible or Anthropic endpoints with tool schemas."""
         has_img = use_vision or self._has_image_content(messages)
+        if has_img and self._vision_unsupported:
+            messages = _strip_images_from_messages(messages)
+            has_img = False
         self._ensure_configured(vision=has_img)
 
         chosen_model = model or (self.vision_model if has_img else self.model)
@@ -410,10 +666,30 @@ class AIBridge:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
 
+        prev_reported = self.reported_tokens
         try:
             data = self._post_chat(payload, timeout_sec)
-        except RuntimeError as exc:
-            if tools and tool_choice == "required" and any(code in str(exc) for code in ("(400)", "(422)")):
+        except (RuntimeError, httpx.HTTPStatusError) as exc:
+            err_body = ""
+            status_code = 0
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                status_code = exc.response.status_code
+                try:
+                    err_body = exc.response.text[:400]
+                except Exception:
+                    err_body = str(exc)
+            err_low = f"{exc} {err_body}".lower()
+            is_client_err = status_code in (400, 422) or any(code in err_low for code in ("(400)", "(422)"))
+            if is_client_err and has_img and any(m in err_low for m in _VISION_UNSUPPORTED_MARKERS):
+                # Text-only model (e.g. deepseek-chat / deepseek-reasoner) rejected image_url:
+                # strip images and gracefully continue with structured DOM/UIA text!
+                self._vision_unsupported = True
+                self.reported_tokens = prev_reported
+                payload["messages"] = _strip_images_from_messages(messages)
+                payload["model"] = model or self.model
+                data = self._post_chat(payload, timeout_sec)
+            elif tools and tool_choice == "required" and is_client_err:
+                self.reported_tokens = prev_reported
                 payload["tool_choice"] = "auto"
                 data = self._post_chat(payload, timeout_sec)
             else:
@@ -510,6 +786,12 @@ class AIBridge:
                     for tc in calls
                 ],
             }
+            raw_msg = resp.get("raw_message")
+            reasoning = resp.get("reasoning_content")
+            if not reasoning and isinstance(raw_msg, dict):
+                reasoning = raw_msg.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                assistant_entry["reasoning_content"] = reasoning
             convo.append(assistant_entry)
 
             round_results: list[dict[str, Any]] = []
@@ -545,6 +827,30 @@ class AIBridge:
                 break
         else:
             terminated_by_limit = True
+            if trace and not last_content.strip():
+                try:
+                    if self.stream:
+                        self.stream.emit("reset")
+                    if stop_checker:
+                        stop_checker()
+                    convo.append({
+                        "role": "user",
+                        "content": "工具调用轮次已达上限，请直接根据目前已完成的结果向用户给出清晰简洁的中文总结，并说明下一步建议。",
+                    })
+                    final_resp = self.chat_with_tools(
+                        convo,
+                        tools=None,
+                        model=model,
+                        use_vision=False,
+                        temperature=temperature,
+                        timeout_sec=timeout_sec,
+                        max_tokens=min(int(max_tokens or 1600), 1600),
+                    )
+                    last_content = final_resp["content"]
+                    if last_content:
+                        convo.append({"role": "assistant", "content": last_content})
+                except Exception:
+                    pass
 
         return {
             "content": last_content,
@@ -552,6 +858,7 @@ class AIBridge:
             "tool_trace": trace,
             "messages": convo,
             "hit_limit": terminated_by_limit,
+            "usage": self.usage_summary(),
         }
 
     def see(

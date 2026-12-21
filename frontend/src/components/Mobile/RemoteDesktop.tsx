@@ -7,6 +7,9 @@ import { DesktopKeyboard } from './DesktopKeyboard'
 import { DesktopMouse, PointerArrow } from './DesktopMouse'
 import { PointerLoupe } from './PointerLoupe'
 import { AssistCapsule } from './AssistCapsule'
+import { TakeoverControls, TakeoverHeader } from './TakeoverControls'
+import { useTakeover } from './useTakeover'
+import { takeoverView } from './takeoverView'
 import { captureDesktopPng, WindowSwitcherSheet } from './RemotePanels'
 import { mouseArea, useDesktopPointer, type GripSize, type Handedness } from './useDesktopPointer'
 import { useDesktopText } from './useDesktopText'
@@ -27,7 +30,7 @@ import './remote.css'
 const center = {x:.5,y:.5}
 const retryDelays=[0,500,1200,2500,5000,8000,12000]
 const BG_GRACE_MS = 7000
-export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,initialCode,onPair}:{onPair:(raw?:string)=>void;host:string; run?:ActiveRunInfo; approval?:ApprovalItem; logs?:RunLogEntry[]; exit:()=>void; paused:()=>void; onResolved?:(approved:boolean)=>void; initialCode?:string}) {
+export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,initialCode,onPair}:{onPair:(raw?:string)=>void;host:string; run?:ActiveRunInfo; approval?:ApprovalItem; logs?:RunLogEntry[]; exit:()=>void; paused:()=>void; onResolved?:(approved:boolean,message?:string)=>void; initialCode?:string}) {
   const canvas=useRef<HTMLCanvasElement>(null)
   const [streaming,setStreaming]=useState(false)
   const quick=useRef((!run&&!initialCode)||(!!approval&&!initialCode))
@@ -61,6 +64,7 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
   const [windowSheet,setWindowSheet]=useState(false)
   const [monitors,setMonitors]=useState(1)
   const [monitorIdx,setMonitorIdx]=useState(0)
+  const [desktop,setDesktop]=useState({width:0,height:0})
   const [collapsed,setCollapsed]=useState(false)
   const [menu,setMenu]=useState(false)
   const [resting,setResting]=useState(false)
@@ -93,6 +97,8 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
   const recovering=state==='recovering'||state==='resuming'
   const waiting=state==='waiting'
   const pausedView=recovering||waiting
+  const task=approval?.approval_type==='remote_takeover'?approval:undefined
+  const plan=task?.image_meta?.takeover
   const [error,setError] = useState('')
   const [code,setCode] = useState(initialCode||'')
   const [scanning,setScanning]=useState(false)
@@ -178,6 +184,13 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
   const [keyboard,setKeyboard] = useState(false)
   const [batchText,setBatchText]=useState(false)
   const [typing,setTyping] = useState(false)
+  const control=useTakeover(task,online&&foreground,(approved,message)=>{
+    void detach()
+    onResolved?.(approved,message)
+    exit()
+  })
+  const focused=!!task && !control.expanded && !pausedView
+  const taskPad=focused && control.pad!=='off' && !typing
   const [size,setSize] = useState({width:0,height:0,viewWidth:0,viewHeight:0})
   const [network,setNetwork] = useState('正在测速')
   const [usage,setUsage]=useState('')
@@ -195,8 +208,9 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
   )
   const cover=size.width&&size.height
     ? Math.min(5,Math.max(1,size.viewWidth/size.width,size.viewHeight/size.height)):1
-  const zoom=scale??cover
-  const enabled=live&&!locked&&!localBusy&&!text.sending
+  const target=takeoverView(task?.image_meta,{...desktop,monitor:monitorIdx},size)
+  const zoom=scale??(focused ? target?.zoom??1 : cover)
+  const enabled=live&&!locked&&!localBusy&&!text.sending&&!control.checking
   const netState:'live'|'stale'|'busy'=localBusy?'busy':!live?'stale':'live'
   const showMouse=mouse&&!typing&&!locked
   // Leave room beyond all four desktop edges for the unscaled mouse.
@@ -206,14 +220,16 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
     const over=Math.max(0,view/2-8)/(fit*zoom)
     return Math.max(-over,Math.min(1+over,v))
   }
-  const origin={x:bound(pan.x,size.viewWidth,size.width),y:bound(pan.y,size.viewHeight,size.height)}
+  const anchor=focused && scale===null ? target?.center??center : pan
+  const origin={x:bound(anchor.x,size.viewWidth,size.width),y:bound(anchor.y,size.viewHeight,size.height)}
   const area=mouseArea(size.viewWidth,size.viewHeight,!!run||!!approval,handedness,grip)
   const pointer=useDesktopPointer({...size,origin,zoom,dock:!collapsed&&!typing&&!resting,area,mouse:showMouse,handedness})
   const {point,cursor,move}=pointer
   const gestures=useDesktopGestures({
     middleClick,area,canView:visible&&!waiting&&!recovering&&!locked&&!resting,togglePrecision:()=>setDrag(v=>!v),
-    live:enabled&&!resting,aimOnly:showMouse,directDrag:!showMouse,smoothScroll,lagMs:()=>lagRef.current,
-    zoom,pan:origin,pinCursor:showMouse&&!pointer.outside,precision:drag,...size,point:()=>point.current,fresh,move,send,
+    live:enabled&&!resting,aimOnly:showMouse||taskPad,directDrag:!showMouse&&!taskPad,smoothScroll,lagMs:()=>lagRef.current,
+    taskPad,onAim:()=>control.setPad('ready'),maxZoom:focused?16:5,
+    zoom,pan:origin,pinCursor:showMouse&&!pointer.outside,precision:drag||taskPad,...size,point:()=>point.current,fresh,move,send,
     onPendingMove(){pendingPos.current=true;setSyncPending(true)},
     onBlocked(){
       display.explain(localBusy?'电脑端正在操作，指针可先移动，稍候点击':
@@ -221,7 +237,7 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
         '网络同步中，指针已可自由移动，画面恢复后点击生效')
     },
     press(right=false){gesture.current++;return send('down',{right})},
-    view(z,p){if(z!==zoom)setZoom(z);setPan(p)},
+    view(z,p){if(z!==zoom||focused)setZoom(z);setPan(p)},
   })
   const {handlers,cancel,holding,isPinching}=gestures
 
@@ -250,13 +266,13 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
     }
   },[typing,size.viewHeight])
   useEffect(()=>{
-    if(!live||typing||menu||windowSheet||locked||hasTransferOverlay){setResting(false);return}
+    if(!live||focused||typing||menu||windowSheet||locked||hasTransferOverlay){setResting(false);return}
     activity()
     const timer=window.setInterval(()=>{
       if(!gestures.busy() && performance.now()-lastTouch.current>=5000)setResting(true)
     },250)
     return ()=>clearInterval(timer)
-  },[live,typing,menu,windowSheet,locked,hasTransferOverlay])
+  },[live,focused,typing,menu,windowSheet,locked,hasTransferOverlay])
 
   // Resize or swap hands at an edge by moving the view, never the PC pointer.
   function fitGrip(hand:Handedness,next:GripSize){
@@ -326,6 +342,18 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
     setZoom(null)
     setPan(point.current)
     setDrag(false)
+  }
+  function showTask(expanded:boolean){
+    cancel()
+    setLocked(false)
+    control.setPad('off')
+    control.setExpanded(expanded)
+    setMenu(false)
+    setResting(false)
+    setDrag(false)
+    setMouse(expanded)
+    setZoom(expanded?1:null)
+    setPan(center)
   }
   function middleClick(){
     if(!enabled||!middle||!fresh())return false
@@ -615,6 +643,10 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
         setSmoothScroll(!!data.smooth_scroll)
         if(data.monitors!==undefined)setMonitors(data.monitors)
         if(data.monitor!==undefined)setMonitorIdx(data.monitor)
+        if(task && data.desktop_width && data.desktop_height){
+          const width=data.desktop_width,height=data.desktop_height
+          setDesktop(prev=>prev.width===width&&prev.height===height?prev:{width,height})
+        }
         setSignal(lagRef.current>=220?'poor':lagRef.current>=95?'fair':'good')
         currentProfile=data.profile
         if(!hadPicture.current){
@@ -797,6 +829,15 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
   }
 
   async function finish(recheck:boolean, rejectApproval=false) {
+    if(task && (recheck||rejectApproval)){
+      if(control.checking||holding()||text.busy())return
+      if(recheck&&(!enabled||!fresh()))return
+      if(recheck&&plan?.resume==='manual'&&!window.confirm('确认已处理？电脑将直接继续，不再复查。'))return
+      cancel()
+      setMenu(false)
+      await control.resolve(recheck)
+      return
+    }
     if(recheck && !approval && (!live || !fresh()))return
     setState('ending')
     await detach()
@@ -823,7 +864,9 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
   const ready=online && !unsupported && (!!binding || /^[A-HJ-NP-Z2-9]{20}$/.test(code.replace(/\s/g,'').toUpperCase()))
   return <div role="dialog" ref={viewport} aria-modal="true" aria-label="远程桌面" className="rf-remote"
     data-resting={resting} onPointerDownCapture={activity} onPointerUpCapture={activity}
-    onPointerCancelCapture={activity} onKeyDownCapture={activity} data-live={visible} data-expanded={visible} data-typing={typing} data-assist={!!run||!!approval} data-dock-top={pointer.dockTop}>
+    onPointerCancelCapture={activity} onKeyDownCapture={activity} data-live={visible} data-expanded={visible} data-typing={typing} data-assist={!!run||!!approval} data-dock-top={pointer.dockTop}
+    data-focused={visible&&focused}>
+    {visible&&focused&&task&&!typing&&<TakeoverHeader host={host} task={task} live={live} leave={()=>void finish(false)}/>}
     <div className="rf-remote-head">
       <MonitorSmartphone size={20} className="text-blue-700 shrink-0"/>
       <div className="flex-1 min-w-0">
@@ -832,16 +875,19 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
           {live ? ((showMouse ? '鼠标模式 · ' : '直触滑屏 · ') + network) : approval?.workflow_name || run?.workflow_name || (viaRelay ? t('云中继','Cloud relay') : t('远程桌面','Remote desktop'))}
         </p>
       </div>
-      {visible && approval && (
-        <button disabled={!live} className="af-btn-primary text-xs shrink-0" onClick={()=>void finish(true)}>
-          <CheckCircle2 size={14}/>完成并继续
+      {visible && task && control.expanded && <button type="button" className="af-btn-ghost text-xs" onClick={()=>showTask(false)}>回到目标</button>}
+      {visible && approval && plan?.resume!=='auto' && (
+        <button disabled={!enabled} className="af-btn-primary text-xs shrink-0" onClick={()=>void finish(true)}>
+          <CheckCircle2 size={14}/>{plan?.resume==='verify'?'交还并复查':'完成并继续'}
         </button>
       )}
       {visible && !approval && run && <button disabled={!live} className="af-btn-primary text-xs shrink-0" onClick={()=>void finish(true)}>{run.assistance?.retry?'交还并确认':'交还并复查'}</button>}
       <button aria-label="断开并关闭" disabled={state==='ending'} className="af-btn-ghost shrink-0" onClick={()=>void finish(false)}><X size={20}/></button>
     </div>
     <div className="rf-remote-body" data-view={visible}>
-      <div className="rf-remote-stage" ref={stage} data-fit={zoom===1} {...handlers()}>
+      <div className="rf-remote-stage" ref={stage} data-fit={zoom===1}
+        style={focused&&visible?{'--task-aspect':Math.min(2.2,Math.max(.6,target?.aspect || (desktop.width&&desktop.height?desktop.width/desktop.height:16/9)))} as React.CSSProperties:undefined}
+        {...handlers()}>
         <div className="rf-remote-picture" style={{width:size.width,height:size.height,
           transform:'translate3d('+((.5-origin.x)*size.width*zoom)+'px,'+((.5-origin.y)*size.height*zoom)+'px,0) scale('+zoom+')'}}>
           <video autoPlay playsInline muted ref={video} onResize={resize} hidden={streaming}/>
@@ -849,11 +895,11 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
         </div>
         <div ref={cursor} className="rf-remote-cursor" hidden={pointer.outside||pausedView}>
           <PointerArrow pulse={gestures.pulse} netState={netState} syncPending={syncPending} arming={!!gestures.arming}/>
-          <PointerLoupe active={visible&&!pausedView&&gestures.hint==='fine'} streaming={streaming}
+          <PointerLoupe active={visible&&!pausedView&&(gestures.hint==='fine'||(focused&&gestures.hint==='direct'))} streaming={streaming}
             videoRef={video} canvasRef={canvas} pointRef={point} pictureWidth={size.width*zoom}/>
           {visible&&!pausedView&&showMouse&&!resting&&<DesktopMouse gestures={gestures} enabled={enabled} netState={netState} syncPending={syncPending} handedness={handedness} middle={middle} precision={drag}/>}
         </div>
-        {visible&&!pausedView&&!resting&&(run||approval)&&<AssistCapsule run={run} approval={approval} logs={logs}/>}
+        {visible&&!task&&!pausedView&&!resting&&(run||approval)&&<AssistCapsule run={run} approval={approval} logs={logs}/>}
         {visible&&!pausedView&&showMouse&&!resting&&pointer.outside&&<button className="rf-find-mouse"
           onPointerDown={e=>e.stopPropagation()} onClick={()=>{cancel();setPan(point.current)}}>
           <Crosshair size={16}/>回到指针</button>}
@@ -870,7 +916,7 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
         <div className="rf-remote-intro">
           <div className="rf-auth-icon"><MonitorSmartphone size={26}/></div>
           <h3>{approval?approval.title:assist?t('流程协助','Workflow assistance'):onlyAssist?t('绑定手机','Pair your phone'):t('主动控制电脑','Remote desktop')}</h3>
-          <p>{approval?(approval.prompt||'连接后可直接在手机屏幕上拖动滑块或完成人工验证，完成后点右上角「完成并继续」。'):
+          <p>{approval?(approval.prompt||'连接后可直接点击或拖动画面。暂时离开后，可以从待办回来继续处理。'):
             needsPause?'「'+run.workflow_name+'」正在运行。申请后将在步骤边界暂停，等待接管。':
             run?.assistance?'处理「'+run.workflow_name+'」后，交还电脑并复查当前步骤。':binding ? t('连接后可操作主屏幕，随时断开。','Control the main display and disconnect anytime.') :
             t('首次连接需要电脑确认，授权后可直接重连。','Approve this phone on your PC once to reconnect anytime.')}</p>
@@ -916,11 +962,14 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
         onClick={()=>{activity();if(pointer.outside)setPan(point.current);setResting(false)}}>
         {pointer.outside&&<span><Crosshair size={15}/>找回指针</span>}
       </button> :
-        typing&&!locked&&keyboard ? <DesktopKeyboard field={field} batchText={batchText} shortcuts={shortcuts}
+        typing&&!locked&&keyboard ? <DesktopKeyboard field={field} batchText={batchText} shortcuts={shortcuts} numeric={focused&&plan?.scene==='code'}
           fileTransfer={clipboard.fileTransfer} beforePaste={clipboard.syncPhone}
           onFastPaste={clipboard.pushToPc}
           onPickFiles={pickFiles}
           send={send} ready={live&&!localBusy} text={text} close={()=>{text.close();setTyping(false)}}/> :
+        focused&&task ? <TakeoverControls task={task} control={control} gestures={gestures} ready={enabled} outside={pointer.outside}
+          keyboard={toggleKeyboard} expand={()=>showTask(true)} reset={()=>showTask(false)} adjusted={scale!==null}
+          finish={()=>void finish(true)}/> :
         locked ? <TouchLock unlock={()=>setLocked(false)}/> :
         collapsed ?
           <button className="rf-dock-reveal" aria-label="显示工具栏" onClick={()=>setCollapsed(false)}><ChevronUp size={20}/></button> :
@@ -939,8 +988,8 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
               ...(clipboard.allowed?[{name:'同步剪贴板',icon:RefreshCw,action:clipboard.toggle,selected:clipboard.sync,disabled:!live}]:[]),
               {name:'传文件到电脑',icon:FileUp,disabled:!live,action:pickFiles},
               {name:'断开连接',icon:PhoneOff,danger:true,action:()=>void finish(false)},
-              ...(approval ? [{name:'拒绝并中止',icon:XCircle,danger:true,action:()=>{
-                if(window.confirm('确认拒绝本次人工协助并中止当前步骤？')) void finish(false,true)
+              ...(approval ? [{name:'拒绝协助',icon:XCircle,danger:true,action:()=>{
+                if(window.confirm('拒绝本次协助？流程将按预设的拒绝方式处理。')) void finish(false,true)
               }}] : []),
             ]}
             onChange={cancel} onMouse={()=>{setDrag(false);setMouse(v=>!v);display.explain(mouse?'直触滑屏 · 单指轻点或拖动滑块，双指缩放':'点画面定位 · 滑动圆心移动，轻点单击，长按拖动')}}
@@ -1006,6 +1055,7 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
         <button type="button" className="rf-offer-close" aria-label="关闭上传提示" onClick={clipboard.dismissUploaded}><X size={15}/></button>
       </div> : display.notice&&<div role="status" className="rf-tool-notice">{display.notice}</div>}
     </>}
+    {visible&&control.expanded&&(control.error||control.checking)&&<div className="rf-tool-notice" role="status">{control.checking?'正在交还电脑…':control.error}</div>}
     {scanning && <QrScannerModal control onPaste={()=>{setScanning(false);setLegacy(true)}} onClose={()=>setScanning(false)} onDecoded={raw=>{
       setScanning(false)
       const value=readDesktopQr(raw)

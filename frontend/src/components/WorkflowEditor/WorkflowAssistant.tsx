@@ -1,6 +1,7 @@
 import { ChatHistory, useChatHistory } from '../ui/ChatHistory'
 import { useChatScroll } from '../ui/useChatScroll'
 import { LiveReply, useReplyProgress } from '../ui/LiveReply'
+import { UsageBadge, sumAIUsage } from '../ui/UsageBadge'
 import { t as tr } from '../../locale'
 import { useEffect, useRef, useState } from 'react'
 import { FoldGlyph } from '../ui/FoldGlyph'
@@ -31,8 +32,8 @@ interface Props {
   launcher?: { anchor: React.RefObject<HTMLButtonElement>; open: boolean; setOpen: (value: boolean) => void }
   align?: 'start' | 'center' | 'end'
   side?: 'top' | 'right' | 'bottom' | 'left'
-  onApply: (plan: WorkflowPlan, replace: boolean) => void | Promise<void>
-  onReplaceAll?: (plan: WorkflowPlan) => void | Promise<void>
+  onApply: (plan: WorkflowPlan, replace: boolean, result?: ArchitectResult) => void | Promise<void>
+  onReplaceAll?: (plan: WorkflowPlan, result?: ArchitectResult) => void | Promise<void>
   onCreateNew?: (result: ArchitectResult) => void | Promise<void>
   onOpenWorkflow?: (id: string) => void
   onRefreshWorkflows?: () => Promise<void>
@@ -183,9 +184,9 @@ export function WorkflowAssistant({
         else { setRequest(raw); setPending(change) }
       } else {
         setPending(undefined)
-        history.append(raw, res.reply)
+        history.append(raw, res.reply, res.usage)
         setArchitectRes(res)
-        if (res.artifacts.created_workflows.length && onRefreshWorkflows) {
+        if ((res.artifacts.created_workflows.length || res.artifacts.created_schedules.length || (res.artifacts.updated_schedules?.length || 0)) && onRefreshWorkflows) {
           void onRefreshWorkflows().catch(e => setError((e as Error).message))
         }
       }
@@ -207,9 +208,9 @@ export function WorkflowAssistant({
       if (mode === 'create_new' && onCreateNew) {
         await onCreateNew(architectRes)
       } else if (mode === 'replace_current' && onReplaceAll && !replaceSelection) {
-        await onReplaceAll(plan)
+        await onReplaceAll(plan, architectRes)
       } else {
-        await onApply(plan, replaceSelection)
+        await onApply(plan, replaceSelection, architectRes)
       }
       reset()
       setOpen(false)
@@ -221,6 +222,7 @@ export function WorkflowAssistant({
 
   const wfDraft = architectRes?.workflow
   const applyMode = wfDraft?.apply_mode || (editor ? 'replace_current' : 'create_new')
+  const sessionUsage = sumAIUsage(turns.map(x => x.usage))
 
   return (
     <Popover open={open} onOpenChange={changeOpen}>
@@ -242,6 +244,7 @@ export function WorkflowAssistant({
             {workflowName ? `${tr('AI 助手', 'AI')} · ${workflowName}` : tr('AI 助手', 'AI assistant')}
           </strong>
           <div className="ml-auto flex items-center gap-1 shrink-0">
+            {turns.length > 1 && sessionUsage && <UsageBadge usage={sessionUsage} compact />}
             {scope && <ChatHistory compact history={history} disabled={locked || !!pending} onSwitch={() => reset(false)}/>}
             <button className="text-slate-600 hover:bg-slate-100 px-2 py-1.5 rounded-lg" disabled={busy === 'saving' || voice !== 'idle'}
               onClick={busy === 'planning' ? cancelPlanning : () => reset()}>
@@ -275,11 +278,12 @@ export function WorkflowAssistant({
 
         <div ref={scroll.panel} data-transcript data-follow aria-live="polite" className="max-h-[36vh] overflow-auto break-words">
           <div ref={scroll.content} key={id} className="space-y-3">
-            {(busy === 'planning' ? [...turns, { user: input, assistant: '' }] : turns).map((item, i) => (
-              <div key={i} className="space-y-2">
+            {(busy === 'planning' ? [...turns, { user: input, assistant: '', usage: undefined }] : turns).map((item, i) => (
+              <div key={i} className="space-y-1.5">
                 <p className="ml-auto w-fit max-w-[92%] bg-blue-50 text-blue-950 px-3 py-2 rounded-xl whitespace-pre-wrap">{item.user}</p>
                 <LiveReply progress={i === turns.length ? stream.progress : undefined}
                   answer={i === turns.length ? undefined : item.assistant}/>
+                {i < turns.length && item.usage && <UsageBadge usage={item.usage} compact={false} showZero />}
               </div>
             ))}
             {pending && <p className="ml-6 bg-blue-50 text-blue-900 p-2 rounded-lg whitespace-pre-wrap">{request}</p>}
@@ -301,6 +305,15 @@ export function WorkflowAssistant({
                     ))}
                   </div>
                 )}
+                {architectRes.artifacts.updated_tables.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {architectRes.artifacts.updated_tables.map((tb, idx) => (
+                      <span key={`${tb.id}-${idx}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-50 text-teal-700 border border-teal-200">
+                        <Database size={11} />已更新表：{tb.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {architectRes.artifacts.created_workflows.length > 0 && (
                   <div className="flex flex-wrap gap-1">
                     {architectRes.artifacts.created_workflows.map(sw => (
@@ -311,11 +324,25 @@ export function WorkflowAssistant({
                     ))}
                   </div>
                 )}
+                {(architectRes.artifacts.created_schedules.length > 0 || (architectRes.artifacts.updated_schedules?.length || 0) > 0) && (
+                  <div className="flex flex-wrap gap-1">
+                    {architectRes.artifacts.created_schedules.map((sch, idx) => (
+                      <span key={`cs-${idx}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                        <Clock3 size={11} />已建定时：{sch.name} ({sch.cron_expr || `${sch.interval_seconds}s`})
+                      </span>
+                    ))}
+                    {(architectRes.artifacts.updated_schedules || []).map((sch, idx) => (
+                      <span key={`us-${idx}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
+                        <Clock3 size={11} />{sch.deleted ? '已删定时：' : '已改定时：'}{sch.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {architectRes.artifacts.planned_schedules.length > 0 && (
                   <div className="flex flex-wrap gap-1">
                     {architectRes.artifacts.planned_schedules.map((sch, idx) => (
                       <span key={idx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                        <Clock3 size={11} />定时：{sch.name} ({sch.cron_expr || `${sch.interval_seconds}s`})
+                        <Clock3 size={11} />待创建定时：{sch.name} ({sch.cron_expr || `${sch.interval_seconds}s`})
                       </span>
                     ))}
                   </div>

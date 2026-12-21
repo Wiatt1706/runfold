@@ -186,30 +186,6 @@ def run_crop_region_subprocess(
                        save_name=save_name)
 
 
-def _open_chromeless_web_hud(api_base: str) -> Optional[subprocess.Popen]:
-    """Optional opt-in (RUNFOLD_WEB_HUD=1) launcher for the Web Runtime HUD (`/?hud=1`)."""
-    import os
-    import shutil
-    from pathlib import Path
-
-    url = f"{api_base.rstrip('/')}/?hud=1"
-    for cand in (
-        shutil.which("msedge"),
-        shutil.which("chrome"),
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    ):
-        if cand and Path(cand).exists():
-            return subprocess.Popen(
-                [cand, f"--app={url}", "--window-size=440,260"],
-                cwd=_overlay_cwd(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=_NO_WIN,
-            )
-    return None
-
-
 class RuntimeHUDProcess:
     def __init__(self, workflow_name: str, api_base: str, run_id: str) -> None:
         self.proc: Optional[subprocess.Popen] = None
@@ -217,13 +193,6 @@ class RuntimeHUDProcess:
         self._pending: Optional[dict[str, Any]] = None
         self._closed = False
         try:
-            import os
-
-            if os.environ.get("RUNFOLD_WEB_HUD") == "1":
-                self.proc = _open_chromeless_web_hud(api_base)
-                if self.proc is not None:
-                    register_overlay_pid(self.proc.pid)
-                    return
             from app.config import DATA_DIR
             log_dir = DATA_DIR / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)

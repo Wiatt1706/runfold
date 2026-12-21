@@ -3,25 +3,28 @@ import { useEffect, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
   LayoutDashboard, Workflow, CalendarClock, ScanEye, History,
-  Database, Inbox, Settings, X, PanelLeftClose, PanelLeftOpen, Menu, type LucideIcon,
+  Database, Inbox, Settings, X, PanelLeftClose, PanelLeftOpen, Menu, ChevronDown, ChevronRight, type LucideIcon,
 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { RunfoldIcon } from './ui/BrandIcons'
 
 export const destinations = {
-  dashboard: {label:t('首页','Home'), icon:LayoutDashboard, desc:t('AI 助手、快速录制与我的流程','Chat, record or open a workflow')},
-  editor: {label:t('流程工坊','Workflow editor'), icon:Workflow, desc:t('设计、录制和调试流程','Design and debug workflows')},
-  scheduler: {label:t('定时任务','Schedules'), icon:CalendarClock, desc:t('管理自动运行计划','Manage scheduled workflows')},
-  runs: {label:t('运行记录','Run history'), icon:History, desc:t('执行历史、队列与日志','Inspect the queue, errors and logs')},
-  approvals: {label:t('人工协助','Approvals'), icon:Inbox, desc:t('审批、截图反馈与手机协助','Review and respond to requests')},
-  pools: {label:t('数据池','Data pools'), icon:Database, desc:t('导入与维护批量数据','Manage workflow inputs')},
+  dashboard: {label:t('首页','Home'), icon:LayoutDashboard, desc:t('对话执行、演示录制与我的任务','Chat, record and run tasks')},
+  editor: {label:t('流程工坊','Workflow editor'), icon:Workflow, desc:t('查看与精细编辑步骤流程','Inspect and edit workflow steps')},
+  approvals: {label:t('人工协助','Approvals'), icon:Inbox, desc:t('待确认操作与手机接管','Pending confirmations and phone takeover')},
+  pools: {label:t('数据池','Data pools'), icon:Database, desc:t('批量数据与多维表格','Manage workflow input tables')},
+  scheduler: {label:t('定时任务','Schedules'), icon:CalendarClock, desc:t('自动运行计划与触发记录','Manage scheduled runs')},
+  runs: {label:t('运行记录','Run history'), icon:History, desc:t('执行历史、队列与日志','Inspect queue, errors and logs')},
   lab: {label:t('拾取工具','Inspector'), icon:ScanEye, desc:t('屏幕取点、控件定位和浏览器调试','Inspect controls, images, OCR and the browser')},
 } satisfies Record<string, {label:string; icon:LucideIcon; desc:string}>
 export type StudioTab = keyof typeof destinations
 
+export const primaryItems: StudioTab[] = ['dashboard', 'editor', 'approvals']
+export const secondaryItems: StudioTab[] = ['pools', 'scheduler', 'runs']
+
 export const groups: {label:string; items:StudioTab[]}[] = [
-  {label:t('工作区','Workspace'),items:['dashboard','editor','pools']},
-  {label:t('运行管理','Operations'),items:['approvals','runs','scheduler']},
+  {label:t('常用','Core'), items: primaryItems},
+  {label:t('更多工具','More tools'), items: secondaryItems},
 ]
 
 function useMatch(query:string) {
@@ -73,6 +76,15 @@ type Props = {
 
 export function StudioNavigation({layout,active,onSelect,onSettings,pending,running,update}:Props) {
   const counts: Partial<Record<StudioTab,number>> = {approvals:pending,runs:running}
+  const [toolsOpen, setToolsOpen] = useState(() => {
+    try { return localStorage.getItem('af.nav.tools') === 'open' } catch { return false }
+  })
+  const showTools = toolsOpen || secondaryItems.includes(active)
+  function toggleTools() {
+    const next = !showTools
+    setToolsOpen(next)
+    try { localStorage.setItem('af.nav.tools', next ? 'open' : 'closed') } catch { /* ignore */ }
+  }
   const close = () => layout.setDrawer(false)
   function contents(small:boolean,overlay=false) {
     function row(id:StudioTab|'settings') {
@@ -100,10 +112,19 @@ export function StudioNavigation({layout,active,onSelect,onSettings,pending,runn
         {overlay && <Dialog.Close aria-label={t('收起导航','Close navigation')} className="ml-auto p-1"><X size={17}/></Dialog.Close>}
       </div>
       <nav aria-label={t('主导航','Main navigation')} className="flex-1 overflow-y-auto overflow-x-hidden px-3 pt-4 pb-2">
-        {groups.map(group => <section key={group.label} aria-label={group.label}>
-          <div className="studio-group"><span className="studio-label">{group.label}</span></div>
-          {group.items.map(row)}
-        </section>)}
+        <section aria-label={t('常用','Core')}>
+          {primaryItems.map(row)}
+        </section>
+        <section aria-label={t('更多工具','More tools')} className="studio-tools-section">
+          {!small && (
+            <button type="button" className="studio-tools-toggle" aria-expanded={showTools} onClick={toggleTools}>
+              <span className="studio-label">{t('更多工具','More tools')}</span>
+              {!showTools && running > 0 && <span className="studio-count">{running}</span>}
+              {showTools ? <ChevronDown size={14} className="ml-auto shrink-0"/> : <ChevronRight size={14} className="ml-auto shrink-0"/>}
+            </button>
+          )}
+          {(small || showTools) && secondaryItems.map(row)}
+        </section>
       </nav>
       <div className="mx-3 border-t border-slate-200 py-3">{row('settings')}</div>
     </div>

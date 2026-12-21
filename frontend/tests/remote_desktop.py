@@ -109,7 +109,8 @@ def check():
             return await call_next(request)
 
         app.include_router(remote.router)
-        from app.api import pools, runs, workflows
+        from app.api import approvals, pools, runs, workflows
+        app.include_router(approvals.router)
         from app.models import ScheduleCreate, WorkflowCreate, WorkflowStep, WorkflowUpdate
         app.include_router(pools.router)
         app.get("/api/workflows/{workflow_id}/mobile-steps")(workflows.mobile_steps)
@@ -230,6 +231,16 @@ def check():
         def preview(name):
             if os.getenv("RUNFOLD_TEST_PREVIEW"):
                 page.screenshot(path=str(Path(os.environ["RUNFOLD_TEST_PREVIEW"])/(name+".png")))
+        if "--takeover" in sys.argv:
+            from takeover_flow import check_takeover
+            try:
+                check_takeover(page, base, code, fake, click, wait_closed, preview)
+                assert not errors, errors
+            except Exception:
+                print(page.locator("body").inner_text()[:650], errors)
+                preview("takeover-error")
+                raise
+            return
         page.get_by_text("远程桌面",exact=True).wait_for()
         page.locator(".rf-link-warning").get_by_text("正在恢复连接",exact=False).wait_for()
         click("重试")

@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.core.ai_bridge import AIBridge, MissingModelConfig
+from app.core.ai_bridge import AIBridge, MissingModelConfig, empty_usage_summary, safe_usage_summary
 from app.core.code_sync import steps_to_python
 from app.models import Workflow
 
@@ -107,7 +107,7 @@ def apply_edits(workflow: Workflow, edits: Edits) -> Workflow:
     return updated
 
 
-def suggest(workflow: Workflow, kind: str, report: dict | None) -> tuple[str, Edits | None]:
+def suggest_with_usage(workflow: Workflow, kind: str, report: dict | None) -> tuple[str, Edits | None, dict]:
     _check_script(workflow)
     metrics = {row["step_id"]: row for row in (report or {}).get("metrics", {}).get("steps", [])}
     candidates = []
@@ -122,7 +122,7 @@ def suggest(workflow: Workflow, kind: str, report: dict | None) -> tuple[str, Ed
         if "smart_wait" in allowed or "bind_text" in allowed:
             local.append(Edit(step_id=step.id, action="smart_wait" if "smart_wait" in allowed else "bind_text"))
     if not candidates:
-        return "没有找到可调整的固定等待，或与流程变量值相同的输入文本。草稿未改变。", None
+        return "没有找到可调整的固定等待，或与流程变量值相同的输入文本。草稿未改变。", None, empty_usage_summary()
     # Only a bounded list of eligible IDs is sent. Omitted steps remain byte-for-byte model fields.
     scope = candidates[:80]
     visible = {item["step_id"] for item in scope}
@@ -143,8 +143,10 @@ def suggest(workflow: Workflow, kind: str, report: dict | None) -> tuple[str, Ed
         return {"ok": True, "count": len(proposal.edits)}
 
     goal = "清洗录制步骤，优先提取可复用输入" if kind == "abstract" else "根据历史耗时和成功率优化等待。草稿运行可能包含较早的修改，原始耗时不能直接作为新等待时长。"
+    bridge = None
     try:
-        result = AIBridge().run_tool_loop(
+        bridge = AIBridge()
+        result = bridge.run_tool_loop(
             [{"role": "system", "content": (
                 "你是流程评审员。只允许对提供的步骤 ID 使用 allowed 中的操作。smart_wait 将固定等待改为智能等待，"
                 "bind_text 使用与原文本相同的现有流程变量，wait_ms 调整等待时长（120 到 60000 毫秒）。"
@@ -154,17 +156,24 @@ def suggest(workflow: Workflow, kind: str, report: dict | None) -> tuple[str, Ed
         )
     except MissingModelConfig:
         if not local:
-            return "尚未配置模型，未发现可用的本地参数替换或智能等待建议。", None
+            return "尚未配置模型，未发现可用的本地参数替换或智能等待建议。", None, empty_usage_summary()
         limited = [item for item in local if item.step_id in visible][:40]
         if not limited:
-            return "前 80 个候选步骤中没有本地建议，草稿未改变。", None
+            return "前 80 个候选步骤中没有本地建议，草稿未改变。", None, empty_usage_summary()
         message = "当前未配置模型。已用本地规则生成建议，请核对变量绑定和等待条件。"
         if len(candidates) > len(scope):
             message += " 本次只检查前 80 个候选步骤。"
-        return message, Edits(edits=limited)
+        return message, Edits(edits=limited), empty_usage_summary()
+
+    usage = safe_usage_summary(bridge, result)
     if not accepted:
-        return "没有收到通过校验的修改建议，草稿未改变。", None
+        return "没有收到通过校验的修改建议，草稿未改变。", None, usage
     reply = str(result.get("content") or "").strip()[:1000] or "已生成候选修改，请检查后再应用。"
     if len(candidates) > len(scope):
         reply += f" 本次只检查前 {len(scope)} 个候选步骤，其余步骤保持不变。"
+    return reply, accepted, usage
+
+
+def suggest(workflow: Workflow, kind: str, report: dict | None) -> tuple[str, Edits | None]:
+    reply, accepted, _ = suggest_with_usage(workflow, kind, report)
     return reply, accepted

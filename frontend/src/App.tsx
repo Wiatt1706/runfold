@@ -6,17 +6,9 @@ import { listSavedHosts, setActiveHost, setBrowserPin, setInvitation, setStoredP
 
 const Client = clientRoute.mobile
   ? lazy(() => import('./components/Mobile/MobileApp').then(({ MobileApp }) => ({ default: MobileApp })))
-  : clientRoute.spotlight
-    ? lazy(() => import('./components/SpotlightCapsule').then(({ SpotlightCapsule }) => ({
-        default: () => <SpotlightCapsule standalone />,
-      })))
-    : clientRoute.hud
-      ? lazy(() => import('./components/RuntimeHudView').then(({ RuntimeHudView }) => ({ default: RuntimeHudView })))
-      : clientRoute.runo
-        ? lazy(() => import('./components/Runo/RunoApp'))
-        : lazy(() => import('./DesktopStudio'))
-
-if (clientRoute.spotlight) document.title = t('Runfold · 语音胶囊', 'Runfold · Spotlight')
+  : clientRoute.runo
+    ? lazy(() => import('./components/Runo/RunoApp'))
+    : lazy(() => import('./DesktopStudio'))
 
 // Resolve pairing before the first API request, even under StrictMode.
 if (clientRoute.mobile) {

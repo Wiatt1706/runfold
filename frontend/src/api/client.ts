@@ -8,6 +8,7 @@ export interface WorkflowPlan {
   steps: WorkflowStep[]
   draft: unknown[]
   source: 'local' | 'ai'
+  usage?: AIUsageSummary
 }
 
 export interface TableDraft {
@@ -38,6 +39,10 @@ export interface ArchitectResult {
     apply_mode?: 'create_new' | 'replace_current' | 'append_current'
     steps: WorkflowStep[]
     script_code: string
+    variables?: Record<string, any>
+    inputs?: WorkflowInput[]
+    outputs?: WorkflowOutput[]
+    settings?: Partial<WorkflowSettings>
   } | null
   route?: {
     lane: 'immediate_action' | 'build_asset' | 'evolve_asset' | 'converse_query'
@@ -66,12 +71,28 @@ export interface ArchitectResult {
     apply_mode?: 'create_new'
     steps: WorkflowStep[]
     script_code: string
+    trace_id?: string
+    deterministic_steps?: number
+    zero_ai?: boolean
+    inputs?: Array<{ name: string; label: string; type?: string; required?: boolean; default?: string; description?: string }>
+    variables?: Record<string, unknown>
+    summary_steps?: string[]
   } | null
   artifacts: {
     created_tables: Array<{ id: string; name: string; mode: string; row_count: number; fields: string[] }>
-    updated_tables: Array<{ id: string; name: string; added: number }>
+    updated_tables: Array<{
+      id: string
+      name: string
+      added?: number
+      updated_row?: string
+      added_field?: string
+      created_view?: string
+      action?: string
+      deleted?: number
+    }>
     created_workflows: Array<{ id: string; name: string; step_count: number; inputs: string[]; outputs: string[] }>
     created_schedules: Array<Record<string, any>>
+    updated_schedules?: Array<Record<string, any>>
     planned_schedules: Array<{
       name: string
       trigger_type: 'cron' | 'interval' | 'once'
@@ -80,9 +101,13 @@ export interface ArchitectResult {
       run_at?: string | null
       enabled: boolean
       workflow_id?: string
+      variables?: Record<string, any>
+      prevent_overlap?: boolean
+      max_retries?: number
     }>
   }
   tool_trace: Array<{ round: number; tool: string; ok: boolean }>
+  usage?: AIUsageSummary
 }
 
 export interface WorkflowAbstractResult {
@@ -91,6 +116,7 @@ export interface WorkflowAbstractResult {
   cleaned_count: number
   workflow: ArchitectResult['workflow']
   artifacts: ArchitectResult['artifacts']
+  usage?: AIUsageSummary
 }
 
 export interface StepMetricAggregate {
@@ -188,6 +214,7 @@ export interface WorkflowOptimizeResult {
   reply?: string
   workflow?: ArchitectResult['workflow'] | null
   artifacts?: ArchitectResult['artifacts']
+  usage?: AIUsageSummary
 }
 
 export type ProposalKind = 'abstract' | 'optimize'
@@ -195,9 +222,11 @@ export interface WorkflowProposal {
   reply: string
   report?: WorkflowOptimizeResult
   proposal: { steps: WorkflowStep[]; diff: VersionDiff; token: string } | null
+  usage?: AIUsageSummary
 }
 
 import type {
+  AIUsageSummary,
   ApprovalItem,
   AudioEngineCatalog,
   AudioEngineId,
@@ -230,6 +259,8 @@ import type {
   WindowInfo,
   Workflow,
   WorkflowDiagnosis,
+  WorkflowInput,
+  WorkflowOutput,
   WorkflowSettings,
   WorkflowStep,
 } from '../types'
@@ -420,6 +451,35 @@ export const api = {
   updateParamPreset: (id: string, data: Partial<ParamPreset>) =>
     req<ParamPreset>(`/api/param-presets/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteParamPreset: (id: string) => req<{ ok: boolean }>(`/api/param-presets/${id}`, { method: 'DELETE' }),
+  listRecentTraces: (limit = 8) =>
+    req<Array<{
+      id: string; goal: string; scope: string; url: string; window_title: string;
+      success: boolean; summary: string; steps_used: number; deterministic_steps: number;
+      zero_ai: boolean; inputs: Array<{ name: string; label: string; default?: string }>;
+      variables: Record<string, unknown>; summary_steps: string[]; created_at: string;
+    }>>(`/api/workflows/traces/recent?limit=${limit}`),
+  createWorkflowFromTrace: (data: {
+    trace_id?: string
+    name: string
+    description?: string
+    script_code?: string
+    steps?: WorkflowStep[]
+    inputs?: Array<{ name: string; label?: string; default?: unknown; description?: string }>
+    variables?: Record<string, unknown>
+    schedule_preset?: 'none' | 'daily_9' | 'weekday_9' | 'hourly' | 'custom_cron'
+    cron_expr?: string
+    auto_publish?: boolean
+  }) =>
+    req<{
+      workflow: Workflow
+      version?: { id: string; version_number: number } | null
+      schedule?: Schedule | null
+      zero_ai: boolean
+      deterministic_steps: number
+    }>('/api/workflows/from-trace', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
   runDesktopOnce: (goal: string, modelRole: 'default' | 'fast', companion: boolean) =>
     req<{ run_id: string }>('/api/workflows/desktop-once', {
       method: 'POST', headers: { 'X-Runfold-Local': 'studio' },
@@ -512,7 +572,7 @@ export const api = {
     req<unknown[]>('/api/pools/preview', {method: 'POST', body: JSON.stringify({text,csv_file})}),
   listPools: (signal?: AbortSignal) => req<DataPool[]>('/api/pools', { signal }),
   aiGenerateTables: (prompt: string, signal?: AbortSignal, onUpdate?: OnChatUpdate) =>
-    req<{ reply: string; primary_id: string; artifacts: ArchitectResult['artifacts'] }>('/api/pools/ai-generate', {
+    req<{ reply: string; primary_id: string; artifacts: ArchitectResult['artifacts']; usage?: AIUsageSummary }>('/api/pools/ai-generate', {
       method: 'POST',
       body: JSON.stringify({ prompt, stream: !!onUpdate }), signal,
     }, undefined, onUpdate),

@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import { Check, History, MessageSquare, Pencil, Search, Trash2, X } from 'lucide-react'
 import { t } from '../../locale'
+import type { AIUsageSummary } from '../../types'
 import { Popover, PopoverContent, PopoverTrigger } from './popover'
 import './chat-history.css'
 
-type Turn = { user: string; assistant: string }
+export type Turn = { user: string; assistant: string; usage?: AIUsageSummary }
 type Chat = { id: string; title: string; updated: number; turns: Turn[] }
 const fresh = (): Chat => ({
   id: crypto.getRandomValues(new Uint32Array(4)).join('-'), title: '', updated: 0, turns: [],
@@ -21,7 +22,12 @@ function readHistory(prefix: string) {
           && Number.isFinite(chat.updated) && Array.isArray(chat.turns) && chat.turns.length
           && chat.turns.every(v => typeof v?.user === 'string' && typeof v.assistant === 'string')) {
           const { id, updated, title } = chat
-          items.push({ id, updated, title, turns: chat.turns.map(({ user, assistant }) => ({ user, assistant })) })
+          items.push({
+            id, updated, title,
+            turns: chat.turns.map(({ user, assistant, usage }) => (
+              usage && typeof usage.total_tokens === 'number' ? { user, assistant, usage } : { user, assistant }
+            )),
+          })
         }
       } catch { /* A damaged entry should not hide other conversations. */ }
     }
@@ -46,10 +52,11 @@ export function useChatHistory(scope?: string) {
     }))
     if (chat.id === current.id) setCurrent(chat)
   }
-  function append(user: string, assistant: string) {
+  function append(user: string, assistant: string, usage?: AIUsageSummary) {
+    const turn: Turn = usage ? { user, assistant, usage } : { user, assistant }
     save({
       ...current, updated: Date.now(), title: current.title || user.replace(/\s+/g, ' ').slice(0, 64),
-      turns: [...current.turns, { user, assistant }],
+      turns: [...current.turns, turn],
     })
   }
   function remove(id: string) {

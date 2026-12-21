@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable, Optional
 
 from app.core.ai_abstractor import abstract_workflow_with_ai
-from app.core.ai_bridge import MissingModelConfig
+from app.core.ai_bridge import MissingModelConfig, empty_usage_summary
 from app.database import db
 from app.models import WorkflowStep
 
@@ -151,6 +151,7 @@ def optimize_workflow_with_metrics(
             "reply": report["summary"],
             "workflow": None,
             "artifacts": None,
+            "usage": empty_usage_summary(),
         }
 
     diag_lines = [
@@ -176,6 +177,7 @@ def optimize_workflow_with_metrics(
             "reply": res["reply"],
             "workflow": res["workflow"],
             "artifacts": res["artifacts"],
+            "usage": res.get("usage") or empty_usage_summary(),
         }
     except MissingModelConfig:
         return {
@@ -183,4 +185,5 @@ def optimize_workflow_with_metrics(
             "reply": report["summary"] + "（尚未配置 AI 大模型 Key，仅展示确定性量化体检报告）",
             "workflow": None,
             "artifacts": None,
+            "usage": empty_usage_summary(),
         }

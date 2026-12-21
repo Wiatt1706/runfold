@@ -26,7 +26,7 @@ from app.core.window_engine import (
     wait_window,
 )
 from app.database import db
-from app.models import WorkflowStep
+from app.models import WorkflowSettings, WorkflowStep
 
 
 class _MouseFacade:
@@ -418,6 +418,8 @@ class _ApprovalFacade:
         timeout_sec: int = 300,
         *,
         allow_takeover: bool = False,
+        takeover_plan: Optional[dict[str, Any]] = None,
+        settings: Optional[WorkflowSettings] = None,
         notify_webhook: str = "",
         step_id: str = "",
         step_name: str = "",
@@ -433,14 +435,37 @@ class _ApprovalFacade:
             previous_state = handle.step_states.get(step_id)
             previous_reason = handle.paused_reason
 
+        ticket: dict[str, Any] = {}
+
         def bind_ticket(record: dict[str, Any]) -> None:
             if not handle or handle.stop_event.is_set():
                 return
-            handle.approval_takeover = {
+            ticket.update({
                 "id": record["id"], "title": record.get("title", ""),
                 "prompt": record.get("prompt", ""), "approval_type": approval_type,
-            }
-            handle.refresh_hud(detail=f"等待手机处理 · {record.get('title') or step_name}")
+                "resume": review.plan.resume if review else "manual", "connected": False,
+            })
+            handle.approval_takeover = ticket
+            handle.refresh_hud(detail="正在电脑上处理" if ticket.get("local") else f"等待手机处理 · {record.get('title') or step_name}")
+
+        review = None
+        if approval_type == "remote_takeover" and takeover_plan is not None:
+            from app.core.takeover import TakeoverPlan, TakeoverReview
+            from app.core.run_context import StopRequestedError
+
+            if not handle:
+                raise StopRequestedError("请通过流程运行器启动手机接管")
+            try:
+                plan = TakeoverPlan.model_validate(takeover_plan)
+            except ValueError as exc:
+                raise StopRequestedError("手机接管配置无效，请检查场景与完成条件") from exc
+            review = TakeoverReview(
+                plan, self._ctx, settings.interruption_rules if settings else [],
+                settings.web_stop_text if settings else "",
+                release=lambda: runner.finish_takeover(handle),
+                restore=lambda: bind_ticket(ticket),
+                local=lambda: bool(ticket.get("local")),
+            )
 
         try:
             if handle:
@@ -468,10 +493,15 @@ class _ApprovalFacade:
                 stop_checker=self._stop_checker,
                 on_created=bind_ticket if takeover else None,
                 takeover_active=(lambda: runner.is_remote_connected_for(self._run_id)) if takeover else None,
+                review=review,
             )
             if self._ctx and result.get("approved") is False:
                 self._ctx.pool.require_review()
             return result
+        except TimeoutError as exc:
+            if review:
+                raise StopRequestedError(str(exc)) from exc
+            raise
         finally:
             if handle:
                 if takeover:
@@ -520,6 +550,7 @@ class _AIFacade:
         allow_pool_access: bool = True,
         use_skill_cache: bool = True,
         fail_if_unsuccessful: bool = False,
+        vision_mode: str = "always",
         model: str = "",
         window_title: str = "",
     ) -> dict[str, Any]:
@@ -542,6 +573,7 @@ class _AIFacade:
             allow_human_fallback=allow_human_fallback,
             allow_pool_access=allow_pool_access,
             use_skill_cache=use_skill_cache,
+            vision_mode=vision_mode,
             model=model,
             window_title=window_title,
             log_fn=self._ctx._log_fn,

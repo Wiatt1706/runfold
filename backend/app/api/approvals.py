@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.config import APPROVALS_DIR
 from app.core.approval_engine import approval_manager
-from app.core.runner import broadcaster
+from app.core.runner import broadcaster, runner
 from app.database import db
 from app.models import ApprovalResolveRequest
 
@@ -21,13 +21,24 @@ def get_approval(approval_id: str):
     rec = db.get_approval(approval_id)
     if not rec:
         raise HTTPException(status_code=404, detail="审批任务不存在")
+    if rec["status"] == "pending" and rec["approval_type"] == "remote_takeover":
+        ticket = runner.run_progress(rec["run_id"]).get("phone_task")
+        if ticket and ticket["id"] == approval_id and ticket.get("local"):
+            rec["image_meta"]["local"] = True
     return rec
 
 
 @router.post("/{approval_id}/resolve")
 def resolve_approval(approval_id: str, req: ApprovalResolveRequest):
     try:
-        return approval_manager.resolve_approval(approval_id, req)
+        result = approval_manager.resolve_approval(approval_id, req)
+        if result["status"] == "pending":
+            raise HTTPException(409, "尚未确认完成，请松开按键并检查目标后再试")
+        if result["status"] != ("approved" if req.approved else "rejected"):
+            raise HTTPException(409, "这条请求已结束，请刷新待办")
+        return result
+    except ValueError as exc:
+        raise HTTPException(409, detail=str(exc))
     except KeyError:
         raise HTTPException(status_code=404, detail="审批任务不存在")
 
@@ -38,6 +49,8 @@ def refresh_approval_screenshot(approval_id: str):
         return approval_manager.refresh_screenshot(approval_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="审批任务不存在")
+    except ValueError as exc:
+        raise HTTPException(409, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"刷新截图失败: {exc}")
 

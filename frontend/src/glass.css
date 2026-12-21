@@ -56,8 +56,9 @@
 .composer textarea::placeholder {color:#6b7c97}
 .composer>div,.chat-top,.match,.recent>div,.recent article {display:flex;align-items:center;justify-content:space-between;gap:8px}
 .composer button:not(.send) {font-size:12px;padding:6px 9px;min-height:32px}
-.composer .model-settings {color:var(--rf-muted)}
-.composer .model-settings {background:#f4f7fc;border:1px solid #e8edf6}
+.composer .model-settings {color:var(--rf-muted);background:#f4f7fc;border:1px solid #e8edf6}
+.composer .record-inline {color:#c52845;background:#fff4f6;border:1px solid #ffd8df}
+.composer .record-inline:enabled:hover {background:#ffe8ec;color:#a91d38;border-color:#ffbeca}
 .voice-tools {display:flex;align-items:center;gap:4px}
 .voice-tools .send {margin-left:5px}
 .workflow-assistant .send {display:grid;place-items:center;flex:none}
@@ -94,7 +95,18 @@
 .home-actions button:nth-child(3) svg:first-child {background:#e6f7f4;color:#078476}
 .home-actions button:nth-child(4) svg:first-child {background:#fff5df;color:#b06a00}
 .home-actions svg:last-child {margin-left:auto;color:#8897ae}
-.recent {border-radius:14px;padding:0 20px 4px}
+.home-alert {
+  width:100%;margin:20px 0 0;padding:11px 15px;border-radius:12px;justify-content:flex-start;
+  background:#fff8eb;border:1px solid #fde1a9;color:#9a5800;font-size:13px;font-weight:500;
+}
+.home-alert:enabled:hover {background:#fff1d6;color:#7a4500}
+.recent {border-radius:14px;padding:0 20px 4px;margin-top:22px}
+.recent-head-actions {display:flex;align-items:center;gap:4px}
+.task-schedule-tag {
+  display:inline-flex;align-items:center;gap:4px;margin-left:8px;padding:2px 8px;border-radius:999px;
+  background:#edf4ff;color:#2452bd;font-size:11px;font-weight:500;white-space:nowrap;flex:none;
+}
+.task-schedule-tag svg {width:12px;height:12px;margin:0;color:inherit}
 .recent h2 {display:flex;align-items:center;gap:9px;font-size:16px;font-weight:600}
 .recent h2 span {background:#f1f4f9;border-radius:6px;padding:1px 7px;color:var(--rf-muted);font-size:12px;font-weight:500}
 .recent>div {min-height:56px}
@@ -144,6 +156,35 @@
 .plan li {padding:8px 0 8px 34px;border-top:1px solid #536d991c;position:relative}
 .plan li:before {counter-increment:item;content:counter(item);position:absolute;left:0;font-size:12px;width:22px;text-align:center;border-radius:7px;background:#e1ebff;color:#2542be}
 .plan li span {margin-left:12px;color:#526183}
+.persist-exec-strip {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}
+.persist-pill-green,.persist-pill-blue {
+  display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;
+}
+.persist-pill-green {background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}
+.persist-pill-blue {background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe}
+.persist-body {display:flex;flex-direction:column;gap:8px}
+.persist-steps {margin:4px 0 8px}
+.persist-inputs {background:#f7faff;border:1px solid #e1ebfa;border-radius:12px;padding:10px 12px}
+.persist-inputs>span {display:block;font-size:11px;font-weight:600;color:#475569;margin-bottom:8px}
+.persist-input-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px}
+.persist-input-grid label {display:flex;flex-direction:column;gap:4px}
+.persist-input-grid small {font-size:11px;color:#64748b}
+.persist-input-grid input {
+  font-size:13px;font-weight:500;padding:6px 9px;border-radius:8px;background:white;border:1px solid #d5e0f0;
+}
+.persist-presets {display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px}
+.chat button.preset-chip {
+  font-size:12px;padding:5px 11px;border-radius:999px;background:#f4f7fc;border:1px solid #dce5f4;color:#475569;
+}
+.chat button.preset-chip[aria-pressed=true] {
+  background:#e8f0ff;border-color:#7aa7ff;color:#1d4ed8;font-weight:600;
+}
+.persist-actions {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:4px}
+.chat button.secondary-link {color:#475569;background:transparent;padding:8px 10px}
+.chat button.secondary-link:enabled:hover {background:#f1f5f9;color:#1e293b}
+.persist-saved-head {display:flex;align-items:flex-start;gap:10px;margin-bottom:10px}
+.persist-saved-head strong {display:block;font-size:14px;color:#0f172a}
+.persist-saved-meta {display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 
 .record-strip {background:#f3f7ff;border-bottom:1px solid var(--rf-edge)}
 @container home (max-width:900px) {

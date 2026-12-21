@@ -210,7 +210,17 @@ export function RunsView({ runs, queue, activeRuns, selectedRunId, onSelectRun, 
                 {!!r.version_number && <span className="badge info" title={r.version_id}>v{r.version_number}</span>}
                 {badge(r.status)}
               </span>
-              <small>{r.started_at} <span className="ml-auto">{duration(r.duration_ms)}</span></small>
+              <small>
+                {r.started_at}
+                <span className="ml-auto flex items-center gap-1.5">
+                  {typeof r.run_ai_tokens === 'number' && r.run_ai_tokens > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-mono">
+                      {r.run_ai_tokens.toLocaleString()} tok
+                    </span>
+                  )}
+                  <span>{duration(r.duration_ms)}</span>
+                </span>
+              </small>
               {r.error_message && <span className="truncate text-xs text-rose-700">{r.error_message}</span>}
             </span>
           </button>)}
@@ -256,6 +266,11 @@ export function RunsView({ runs, queue, activeRuns, selectedRunId, onSelectRun, 
                 <small>{run.started_at}</small>
                 <span>{t('耗时','Duration')} <b>{live ? duration(live.elapsed_sec * 1000) : duration(run.duration_ms)}</b></span>
                 <span>{t('步骤','Steps')} <b>{live?.step_index ?? run.completed_steps ?? 0}/{live?.step_total ?? run.total_steps ?? 0}</b></span>
+                {typeof run.run_ai_tokens === 'number' && run.run_ai_tokens > 0 && (
+                  <span className="text-indigo-700">
+                    {t('AI 消耗', 'AI usage')} <b>{run.run_ai_tokens.toLocaleString()} tokens</b>
+                  </span>
+                )}
                 {step && <span className="truncate" title={step}>{step}</span>}
               </div>
               <small>{[run.trigger_type, run.id].filter(Boolean).join(' · ')}</small>

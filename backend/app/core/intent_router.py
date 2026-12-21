@@ -213,6 +213,7 @@ def route_intent(
         else:
             raw_content = ((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
             parsed = _extract_json(str(raw_content))
+        bridge.merge_usage(fast_bridge)
 
         if isinstance(parsed, dict):
             lane = parsed.get("lane")

@@ -21,7 +21,6 @@ import {
   ArrowRight,
   Command,
   Download,
-  Radio,
 } from 'lucide-react'
 import { api, createEventSocket } from './api/client'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './components/ui/tooltip'
@@ -51,7 +50,6 @@ const CreateWorkflowDialog = React.lazy(() => import('./components/Blueprints/Bl
 const ApprovalsPoolsView = React.lazy(() => import('./components/ApprovalsPools/ApprovalsPoolsView').then(m => ({ default: m.ApprovalsPoolsView })))
 const SchedulerView = React.lazy(() => import('./components/Scheduler/SchedulerView').then(m => ({ default: m.SchedulerView })))
 const RunsView = React.lazy(() => import('./components/Runs/RunsView').then(m => ({ default: m.RunsView })))
-const SpotlightCapsule = React.lazy(() => import('./components/SpotlightCapsule').then(m => ({ default: m.SpotlightCapsule })))
 
 function LoadingView() {
   return <div role="status" className="p-6 text-sm text-slate-500">正在载入…</div>
@@ -101,7 +99,6 @@ export default function DesktopStudioApp() {
   const [mobileInfo, setMobileInfo] = useState<MobileInfo | null>(null)
   // Command palette & Ctrl+, Settings Modal
   const [cmdOpen, setCmdOpen] = useState(false)
-  const [spotlightOpen, setSpotlightOpen] = useState(false)
   const [cmdQuery, setCmdQuery] = useState('')
   const [cmdIndex, setCmdIndex] = useState(0)
   const cmdInputRef = useRef<HTMLInputElement | null>(null)
@@ -216,27 +213,25 @@ export default function DesktopStudioApp() {
       if (e.altKey && e.code === 'Space' && !e.ctrlKey && !e.metaKey) {
         e.preventDefault()
         setCmdOpen(false)
-        setSpotlightOpen((prev) => !prev)
+        setActiveTab('dashboard')
+        requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.home-surface .composer textarea')?.focus())
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        setSpotlightOpen(false)
         setCmdOpen((prev) => !prev)
         setCmdQuery('')
         setCmdIndex(0)
       } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault()
-        setSpotlightOpen(false)
         setCmdOpen(false)
         setSettingsSection('general')
         setSettingsOpen((prev) => !prev)
-      } else if (e.key === 'Escape' && (cmdOpen || spotlightOpen)) {
+      } else if (e.key === 'Escape' && cmdOpen) {
         setCmdOpen(false)
-        setSpotlightOpen(false)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [cmdOpen, spotlightOpen, settingsOpen, navigation.drawer, showMobileModal])
+  }, [cmdOpen, settingsOpen, navigation.drawer, showMobileModal])
 
   useEffect(() => {
     if (cmdOpen) {
@@ -286,6 +281,7 @@ export default function DesktopStudioApp() {
                 step_context: data.step_context, step_hint: data.step_hint, waiting: data.waiting,
                 paused: data.paused ?? false, paused_reason: data.paused_reason, last_error: data.last_error,
                 assistance: data.assistance,
+                phone_task: data.phone_task,
               } : {}
               return { ...run, ...update, variables: variables ?? run.variables,
                 step_states: state ? { ...run.step_states, [step_id]: state } : run.step_states }
@@ -552,7 +548,8 @@ export default function DesktopStudioApp() {
                 <div className="flex min-w-0 items-center gap-2 px-3 py-1.5 rounded-full bg-[#e8f0fe] border border-[#c2e7ff] text-xs">
                   <span className={`w-2 h-2 rounded-full ${headerRun.paused ? 'bg-[#f9ab00]' : 'bg-[#365ce5] animate-pulse'}`} />
                   <span className="text-[#174ea6] font-medium truncate min-w-0 max-w-xs">
-                    {headerRun.assistance ? '等待协助 · ' : headerRun.paused_reason === 'approval' ? '等待审批 · ' : headerRun.paused_reason === 'error' ? '执行出错 · '
+                    {headerRun.phone_task ? (headerRun.phone_task.local ? '电脑处理中 · ' : headerRun.phone_task.connected ? '手机正在操作 · ' : '等待手机处理 · ')
+                      : headerRun.assistance ? '等待协助 · ' : headerRun.paused_reason === 'approval' ? '等待审批 · ' : headerRun.paused_reason === 'error' ? '执行出错 · '
                       : headerRun.paused ? '已暂停 · ' : headerRun.waiting ? '等待就绪 · ' : '执行中 · '}
                     {headerRun.workflow_name}
                   </span>
@@ -605,20 +602,6 @@ export default function DesktopStudioApp() {
 
             <div className="flex items-center sm:gap-1 sm:ml-1 sm:border-l sm:border-slate-200 sm:pl-3">
               <button className="h-8 rounded-lg text-xs font-semibold px-2 text-slate-600 hover:bg-slate-100" title={t('切换至英文 · 刷新界面','Switch to Chinese · Reload')} onClick={switchLanguage}>{t('EN','中文')}</button>
-              {activeTab !== 'dashboard' && activeTab !== 'editor' && (<Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    aria-label={t('极速语音胶囊 (Alt+Space)', 'Voice Spotlight (Alt+Space)')}
-                    onClick={() => setSpotlightOpen((prev) => !prev)}
-                    className={`h-8 w-8 rounded-lg ${spotlightOpen ? 'text-emerald-600 bg-emerald-50' : 'text-[#52525b] hover:text-[#18181b] hover:bg-[#f4f4f5]'}`}
-                  >
-                    <Radio className="w-4 h-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t('极速语音命令胶囊 (Alt+Space)', 'Voice Spotlight (Alt+Space)')}</TooltipContent>
-              </Tooltip>)}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -688,6 +671,7 @@ export default function DesktopStudioApp() {
                 onRefresh={refreshAll}
                 stats={stats}
                 workflows={workflows}
+                schedules={schedules}
                 runs={runs}
                 onOpenWorkflow={(id) => {
                   setSelectedWorkflowId(id)
@@ -979,20 +963,6 @@ export default function DesktopStudioApp() {
             </div>
           </div>
         </div>
-      )}
-
-      {spotlightOpen && (
-        <React.Suspense fallback={null}>
-          <SpotlightCapsule
-            workflows={workflows}
-            onRefresh={refreshAll}
-            onOpenWorkflow={(id) => {
-              setSelectedWorkflowId(id)
-              setActiveTab('editor')
-            }}
-            onClose={() => setSpotlightOpen(false)}
-          />
-        </React.Suspense>
       )}
 
       {showMobileModal && mobileInfo && <DesktopShare initial={mobileInfo}

@@ -280,6 +280,24 @@ class StorageBackend:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS execution_traces (
+                    id TEXT PRIMARY KEY,
+                    goal TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL DEFAULT 'auto',
+                    url TEXT DEFAULT '',
+                    window_title TEXT DEFAULT '',
+                    success INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT DEFAULT '',
+                    steps_used INTEGER DEFAULT 0,
+                    deterministic_steps INTEGER DEFAULT 0,
+                    distilled_python TEXT DEFAULT '',
+                    meta_json TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_execution_traces_created
+                    ON execution_traces(created_at DESC);
+
                 CREATE TABLE IF NOT EXISTS approvals (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,

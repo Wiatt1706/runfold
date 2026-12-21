@@ -134,6 +134,7 @@ def check_workspace(db):
         page.keyboard.press("Escape")
         assert not page.get_by_role("dialog").count()
 
+        click("More tools")
         click("Data pools")
         click("New pool")
         page.locator('[name=name]').fill("Orders")

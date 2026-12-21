@@ -5,6 +5,7 @@ export type ClipboardImageItem = { id:string; width:number; height:number }
 export type DesktopSample = {
   tick:number; keyboard:boolean; batch_text?:boolean; shortcuts:boolean; middle:boolean
   smooth_scroll?:boolean; file_transfer?:boolean; monitors?:number; monitor?:number
+  desktop_width?:number; desktop_height?:number
   x?:number; y?:number; local_pointer?:boolean; pointer_seq?:number
   image?:number; inline_ack?:boolean; profile?:'clear'|'balanced'|'economy'
   partial?:boolean; base?:number; patch?:[number,number]; atlas?:boolean; tiles?:number[]

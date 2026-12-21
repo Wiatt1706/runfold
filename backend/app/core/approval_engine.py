@@ -1,7 +1,8 @@
 from __future__ import annotations
 import threading
 import time
-from typing import Any, Callable, Optional
+from concurrent.futures import Future
+from typing import TYPE_CHECKING, Any, Callable, Optional
 import httpx
 
 from app.config import APPROVALS_DIR
@@ -9,12 +10,22 @@ from app.core.vision_engine import capture_to_file
 from app.database import db
 from app.models import ApprovalResolveRequest
 
+if TYPE_CHECKING:
+    from app.core.takeover import TakeoverReview
+
 
 class _WaitSlot:
-    def __init__(self, run_id: str) -> None:
+    def __init__(self, run_id: str, review: TakeoverReview | None) -> None:
         self.run_id = run_id
         self.event = threading.Event()
         self.payload: Optional[dict[str, Any]] = None
+        self.review = review
+        self.check: Future[None] | None = None
+
+    def finish_check(self) -> None:
+        if self.check:
+            self.check.set_result(None)
+            self.check = None
 
 
 class ApprovalManager:
@@ -110,6 +121,7 @@ class ApprovalManager:
         stop_checker: Optional[Callable[[], None]] = None,
         on_created: Optional[Callable[[dict[str, Any]], None]] = None,
         takeover_active: Optional[Callable[[], bool]] = None,
+        review: TakeoverReview | None = None,
     ) -> dict[str, Any]:
         shot_file: Optional[str] = None
         image_meta: dict[str, Any] = {}
@@ -117,7 +129,9 @@ class ApprovalManager:
         if capture_mode != "none":
             fname = f"apr_{int(time.time() * 1000)}.png"
             try:
-                if capture_mode == "web_selector" and web_selector and web_session:
+                if capture_mode == "web_selector":
+                    if not web_selector or not web_session:
+                        raise ValueError("未设置网页截图目标")
                     page = web_session._ensure_page()
                     loc = web_session._locator(page, web_selector)
                     loc.wait_for(state="visible", timeout=8000)
@@ -134,6 +148,13 @@ class ApprovalManager:
                         "is_web_viewport": True,
                     }
                 else:
+                    if capture_mode == "window" and not window_title.strip():
+                        raise ValueError("未设置截图窗口")
+                    if capture_mode == "region" and (region or review):
+                        if not region or min(region.get("width", 0), region.get("height", 0)) <= 0:
+                            raise ValueError("请先框选操作区域")
+                    if capture_mode not in ("window", "region", "full_screen"):
+                        raise ValueError("未知截图方式")
                     cap = capture_to_file(
                         filename=fname,
                         region=region if capture_mode == "region" else None,
@@ -151,6 +172,11 @@ class ApprovalManager:
             except Exception as e:
                 image_meta = {"capture_error": str(e)}
 
+        image_meta["capture_mode"] = capture_mode
+        image_meta["allow_takeover"] = on_created is not None
+        if review:
+            image_meta["takeover"] = review.plan.public()
+
         record = db.create_approval(
             run_id=run_id,
             workflow_id=workflow_id,
@@ -167,7 +193,7 @@ class ApprovalManager:
         )
         aid = record["id"]
 
-        slot = _WaitSlot(run_id)
+        slot = _WaitSlot(run_id, review)
         with self._lock:
             self._slots[aid] = slot
 
@@ -180,15 +206,36 @@ class ApprovalManager:
         self._emit("approval_created", record)
         self._send_push_notification(record, override_url=notify_webhook)
 
-        wait_budget = max(5, int(timeout_sec))
-        deadline = time.time() + wait_budget
+        wait_budget = float("inf") if review and timeout_sec == 0 else max(5, int(timeout_sec))
+        deadline = time.monotonic() + wait_budget
+        handling = False
         try:
-            while time.time() <= deadline:
+            while True:
                 if stop_checker:
                     stop_checker()
-                if takeover_active and takeover_active():
-                    # While mobile is actively taking over the screen, freeze timeout countdown.
-                    deadline = time.time() + wait_budget
+                active = bool(takeover_active and takeover_active())
+                in_use = active or bool(review and review.local())
+                if handling and not in_use:
+                    deadline = time.monotonic() + wait_budget
+                handling = in_use
+                if not in_use and time.monotonic() >= deadline:
+                    break
+                if review and not slot.event.is_set():
+                    with self._lock:
+                        check = slot.check
+                    result = review.poll(check is not None)
+                    if result is not None:
+                        if stop_checker:
+                            stop_checker()
+                        with self._lock:
+                            if result and not slot.event.is_set() and (in_use or time.monotonic() < deadline):
+                                answer = ApprovalResolveRequest(
+                                    approved=True, text="remote_takeover_done",
+                                    extra_vars={"taken_over": True} if active else {},
+                                )
+                                self._resolve_locked(aid, answer)
+                            if check is not None:
+                                slot.finish_check()
                 if slot.event.wait(timeout=0.18):
                     return slot.payload or {"approved": False, "status": "cancelled", "text": ""}
             with self._lock:
@@ -208,11 +255,26 @@ class ApprovalManager:
         finally:
             with self._lock:
                 self._slots.pop(aid, None)
+                slot.finish_check()
 
     def resolve_approval(self, approval_id: str, req: ApprovalResolveRequest) -> dict[str, Any]:
         # The desktop, paired phone and timeout must agree on one final answer.
         with self._lock:
-            return self._resolve_locked(approval_id, req)
+            slot = self._slots.get(approval_id)
+            if not req.approved or not slot or not slot.review or slot.event.is_set():
+                return self._resolve_locked(approval_id, req)
+            if slot.check is None:
+                slot.check = Future()
+            check = slot.check
+        # Never run Playwright on the HTTP thread or block another ticket.
+        try:
+            check.result(timeout=6)
+        except TimeoutError:
+            pass
+        record = db.get_approval(approval_id)
+        if not record:
+            raise KeyError("审批任务不存在")
+        return record
 
     def _resolve_locked(self, approval_id: str, req: ApprovalResolveRequest) -> dict[str, Any]:
         rec = db.get_approval(approval_id)
@@ -222,6 +284,8 @@ class ApprovalManager:
             return rec
 
         meta = rec.get("image_meta") or {}
+        if meta.get("takeover") and approval_id not in self._slots:
+            raise ValueError("接管流程已结束，请刷新待办")
         resp_data: dict[str, Any] = {
             "approved": bool(req.approved),
             "text": req.text,
@@ -272,20 +336,24 @@ class ApprovalManager:
         if rec["status"] != "pending":
             return rec
         fname = f"apr_{int(time.time() * 1000)}.png"
-        cap = capture_to_file(filename=fname, save_dir=APPROVALS_DIR)
         meta = dict(rec.get("image_meta") or {})
-        meta.update(
-            {
-                "orig_width": cap["width"],
-                "orig_height": cap["height"],
-                "offset_x": cap["left"],
-                "offset_y": cap["top"],
-                "capture_mode": "full_screen",
-            }
-        )
-        updated = db.update_approval_screenshot(approval_id, cap["filename"], meta) or rec
-        self._emit("approval_created", updated)
-        return updated
+        mode = meta.get("capture_mode")
+        if mode not in ("full_screen", "region") or not rec.get("screenshot_filename"):
+            raise ValueError("当前请求不支持刷新截图")
+        region = None
+        if mode == "region":
+            region = dict(left=meta["offset_x"], top=meta["offset_y"],
+                          width=meta["orig_width"], height=meta["orig_height"])
+            if min(region["width"], region["height"]) <= 0:
+                raise ValueError("截图范围无效")
+        cap = capture_to_file(filename=fname, region=region, save_dir=APPROVALS_DIR)
+        meta.update(orig_width=cap["width"], orig_height=cap["height"],
+                    offset_x=cap["left"], offset_y=cap["top"])
+        with self._lock:
+            latest = db.get_approval(approval_id)
+            if not latest or latest["status"] != "pending":
+                return latest or rec
+            return db.update_approval_screenshot(approval_id, cap["filename"], meta) or rec
 
 
 approval_manager = ApprovalManager()

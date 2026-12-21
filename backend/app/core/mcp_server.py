@@ -18,10 +18,14 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 _READ_ONLY_TOOLS = frozenset({
     "runfold_context_snapshot",
     "runfold_observe_desktop",
+    "runfold_inspect_live_page",
+    "runfold_verify_web_selector",
     "runfold_list_workflows",
     "runfold_preview_workflow",
+    "runfold_diagnose_workflow",
     "runfold_list_tables",
     "runfold_find_pool_rows",
+    "runfold_list_schedules",
     "runfold_list_memories",
 })
 
@@ -142,6 +146,109 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": ["preference", "rule", "env"]},
             },
             "required": ["key", "content"],
+        },
+    },
+    {
+        "name": "runfold_inspect_live_page",
+        "description": "只读探测本机浏览器（CDP）当前打开页面的标签页、唯一性排序的 DOM 选择器、列表卡片与可见文本。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cdp_url": {"type": "string"},
+                "tab_index": {"type": "integer"},
+                "tab_match": {"type": "string"},
+                "search_text": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "runfold_verify_web_selector",
+        "description": "在本机浏览器（CDP）上只读验证主选择器和候选选择器的命中数、可见性与是否被遮挡。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "selector": {"type": "string"},
+                "selector_candidates": {"type": "array", "items": {"type": "string"}},
+                "tab_index": {"type": "integer"},
+                "tab_match": {"type": "string"},
+                "cdp_url": {"type": "string"},
+            },
+            "required": ["selector"],
+        },
+    },
+    {
+        "name": "runfold_diagnose_workflow",
+        "description": "对已保存工作流运行静态体检，检查缺表、缺子流程、空选择器与并发通道。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workflow_id": {"type": "string"}},
+            "required": ["workflow_id"],
+        },
+    },
+    {
+        "name": "runfold_create_table",
+        "description": "创建新的多维数据池（字段 Schema、消费模式与可选初始行）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "mode": {"type": "string", "enum": ["consume_once", "cycle", "random"]},
+                "fields": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "field_key": {"type": "string"},
+                            "field_type": {"type": "string"},
+                        },
+                        "required": ["name", "field_key"],
+                    },
+                },
+                "initial_rows": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["name", "mode", "fields"],
+        },
+    },
+    {
+        "name": "runfold_list_schedules",
+        "description": "列出所有已配置的定时任务及其状态与下次触发时间。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "runfold_create_schedule",
+        "description": "为指定工作流创建一个定时任务（cron / interval / once）并同步调度器。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workflow_id": {"type": "string"},
+                "name": {"type": "string"},
+                "trigger_type": {"type": "string", "enum": ["cron", "interval", "once"]},
+                "cron_expr": {"type": "string"},
+                "interval_seconds": {"type": "integer"},
+                "run_at": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "variables": {"type": "object"},
+            },
+            "required": ["workflow_id", "name", "trigger_type"],
+        },
+    },
+    {
+        "name": "runfold_update_schedule",
+        "description": "启停或修改已有定时任务的触发规则并同步调度器。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schedule_id": {"type": "string"},
+                "name": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "trigger_type": {"type": "string", "enum": ["cron", "interval", "once"]},
+                "cron_expr": {"type": "string"},
+                "interval_seconds": {"type": "integer"},
+                "run_at": {"type": "string"},
+            },
+            "required": ["schedule_id"],
         },
     },
 ]
@@ -344,6 +451,52 @@ class RunfoldMCPServer:
             return {"ok": False, "error": "记忆库禁止保存密码或密钥"}
         saved = db.upsert_assistant_memory(key, content, kind=kind)
         return {"ok": True, "memory": saved}
+
+    def _tool_runfold_inspect_live_page(self, args: dict[str, Any]) -> dict[str, Any]:
+        from app.core.trace_distiller import inspect_live_browser_page
+        return inspect_live_browser_page(
+            cdp_url=str(args.get("cdp_url") or "http://127.0.0.1:9222").strip() or "http://127.0.0.1:9222",
+            tab_index=int(args["tab_index"]) if args.get("tab_index") is not None else None,
+            tab_match=str(args.get("tab_match") or "").strip(),
+            search_text=str(args.get("search_text") or "").strip(),
+        )
+
+    def _tool_runfold_verify_web_selector(self, args: dict[str, Any]) -> dict[str, Any]:
+        from app.core.trace_distiller import verify_web_selector_over_cdp
+        return verify_web_selector_over_cdp(
+            str(args.get("selector") or "").strip(),
+            cdp_url=str(args.get("cdp_url") or "http://127.0.0.1:9222").strip() or "http://127.0.0.1:9222",
+            tab_index=int(args["tab_index"]) if args.get("tab_index") is not None else None,
+            tab_match=str(args.get("tab_match") or "").strip(),
+            selector_candidates=[str(c) for c in (args.get("selector_candidates") or []) if str(c or "").strip()],
+        )
+
+    def _tool_runfold_diagnose_workflow(self, args: dict[str, Any]) -> dict[str, Any]:
+        from app.core.diagnostics import diagnose_workflow
+        wf_id = str(args.get("workflow_id") or "").strip()
+        wf = db.get_workflow(wf_id) if wf_id else None
+        if not wf:
+            return {"ok": False, "error": f"工作流不存在: {wf_id}"}
+        return {"ok": True, "workflow_id": wf.id, "name": wf.name, **diagnose_workflow(wf, workflow_id=wf.id)}
+
+    def _tool_runfold_create_table(self, args: dict[str, Any]) -> dict[str, Any]:
+        from app.core.ai_tools import ArchitectToolkit
+        return ArchitectToolkit(allow_mutations=True).execute("create_table", args)
+
+    def _tool_runfold_list_schedules(self, _: dict[str, Any]) -> dict[str, Any]:
+        from app.core.ai_tools import ArchitectToolkit
+        return ArchitectToolkit(allow_mutations=False).execute("list_schedules", {})
+
+    def _tool_runfold_create_schedule(self, args: dict[str, Any]) -> dict[str, Any]:
+        from app.core.ai_tools import ArchitectToolkit
+        return ArchitectToolkit(allow_mutations=True).execute("plan_schedule", {**args, "create_now": True})
+
+    def _tool_runfold_update_schedule(self, args: dict[str, Any]) -> dict[str, Any]:
+        from app.core.ai_tools import ArchitectToolkit
+        return ArchitectToolkit(allow_mutations=True).execute(
+            "update_schedule",
+            {**args, "schedule_id_or_name": str(args.get("schedule_id") or "").strip()},
+        )
 
 
 def serve_stdio(*, read_only: bool = False) -> None:

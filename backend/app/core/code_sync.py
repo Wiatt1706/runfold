@@ -263,6 +263,8 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         var_name = p.get("save_to") or "client_feedback"
         on_rej = str(p.get("on_reject") or "").strip()
         extra_rej = f", on_reject={on_rej!r}" if on_rej and on_rej != "fail" else ""
+        extra = "".join(f", {key}={p[key]!r}" for key in ("window_title", "region", "timeout_sec", "takeover_plan")
+                        if key in p and p[key] is not None)
         return [
             f"ctx.vars[{var_name!r}] = ctx.approval.request("
             f"title={p.get('title', '请人工处理')!r}, "
@@ -270,7 +272,7 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
             f"approval_type={p.get('approval_type', 'text_input')!r}, "
             f"capture_mode={p.get('capture_mode', 'region')!r}, "
             f"allow_takeover={p.get('allow_takeover', True) is not False}, "
-            f"web_selector={p.get('web_selector', '')!r}{extra_rej}).get('text', '')"
+            f"web_selector={p.get('web_selector', '')!r}{extra}{extra_rej}).get('text', '')"
         ]
 
     if t == "pool_pop":
@@ -382,6 +384,8 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         for name in ("model", "window_title"):
             if p.get(name):
                 extras.append(f"{name}={p[name]!r}")
+        if p.get("vision_mode") and p.get("vision_mode") != "always":
+            extras.append(f"vision_mode={p['vision_mode']!r}")
         # Direct SDK calls traditionally return a result even on failure.
         extras.append(f"fail_if_unsuccessful={bool(p.get('fail_if_unsuccessful', True))}")
         return [f"ctx.vars[{var_name!r}] = ctx.ai.agent({p.get('goal', '')!r}, {', '.join(extras)})"]
@@ -1085,6 +1089,7 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         return "human_approval", f"远程协助「{title[:16]}」", {
             "title": title, "prompt": prompt, "approval_type": atype,
             "capture_mode": cmode, "web_selector": wsel, "save_to": var,
+            **{key: kw[key][1] for key in ("window_title", "region", "timeout_sec", "takeover_plan") if key in kw},
             **({"allow_takeover": bool(kw["allow_takeover"][1])} if "allow_takeover" in kw else {}),
             **({"on_reject": str(kw["on_reject"][1])} if "on_reject" in kw and str(kw["on_reject"][1] or "").strip() else {}),
         }
@@ -1173,6 +1178,7 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
             **{name: bool(options.get(name, True)) for name in _AGENT_FLAGS},
             "model": str(options.get("model") or ""),
             "window_title": str(options.get("window_title") or ""),
+            **({"vision_mode": str(options["vision_mode"])} if options.get("vision_mode") in ("always", "structure_first") else {}),
             "fail_if_unsuccessful": bool(options.get("fail_if_unsuccessful", True)),
             "save_to": save_to or "agent_result",
         }

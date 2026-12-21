@@ -39,6 +39,7 @@ export interface InspectorProps {
   onOpenSubWorkflow?: (workflowId: string) => void
   onCreateSubWorkflow?: (stepId: string, suggestedName?: string) => void | Promise<void>
   onRunFromHere?: (stepId: string) => void
+  onTestTakeover?: (stepId: string) => Promise<void>
   onRunToHere?: (stepId: string) => void
   onReplayThenRecordAfter?: (stepId: string) => void
   onInsertBefore?: (stepId: string, stepType: string, customParams?: Record<string, any>) => void
@@ -84,6 +85,18 @@ export function StepInspector(props: InspectorProps) {
     setBusyTool('test')
     setTestResult(null)
     try {
+      if (step.type === 'human_approval' && p.approval_type === 'remote_takeover' && props.onTestTakeover) {
+        if (p.takeover_plan && p.takeover_plan.resume !== 'manual' && !p.takeover_plan.check?.value?.trim()) {
+          onNotify('请先填写复查条件，或选择人工确认后继续', 'warn')
+          return
+        }
+        if (p.capture_mode === 'region' && !p.region && p.takeover_plan) {
+          onNotify('请框选操作区域，或在更多设置里改用完整桌面', 'warn')
+          return
+        }
+        await props.onTestTakeover(step.id)
+        return
+      }
       const res = await api.testSingleStep(step, workflow.variables || {}, workflow.settings as WorkflowSettings)
       setTestResult(res)
       if (res.ok) onNotify(`单步调试成功 (${res.duration_ms}ms)`, 'success')

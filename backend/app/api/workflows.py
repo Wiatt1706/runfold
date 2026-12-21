@@ -1,7 +1,7 @@
 from __future__ import annotations
 import re
 import sqlite3
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
@@ -10,10 +10,12 @@ from app.api.local import local_only
 from app.api.versions import router as versions_router, version_errors
 from app.core.ai_abstractor import abstract_workflow_with_ai
 from app.core.ai_architect import run_architect
-from app.core.ai_bridge import AIBridge, MissingModelConfig  # noqa: F401 - re-exported for test patch hooks
+from app.core.ai_bridge import AIBridge, MissingModelConfig, empty_usage_summary, safe_usage_summary  # noqa: F401 - re-exported for test patch hooks
 from app.core.audio_engines import transcribe_audio_flexible
 from app.core.editor_commands import EditorContext, plan_edits, try_local_edits
 from app.core.intent_router import execute_control_command, match_control_command
+from app.core.scheduler import schedule_manager, validate_schedule
+from app.core.trace_distiller import get_execution_trace_by_id, get_recent_execution_traces
 from app.core.workflow_planner import plan_workflow, try_local_home
 from app.core.code_sync import python_to_steps, steps_to_python
 from app.core.diagnostics import diagnose_workflow
@@ -24,9 +26,11 @@ from app.core.workspace_drafts import SaveDraft
 from app.database import DraftConflict, db, utc_now_iso
 from app.models import (
     RunRequest,
+    ScheduleCreate,
     SingleStepTestRequest,
     Workflow,
     WorkflowCreate,
+    WorkflowInput,
     WorkflowStep,
     WorkflowSettings,
     WorkflowUpdate,
@@ -61,6 +65,161 @@ def workflow_summaries():
 def assistant_models():
     config = db.get_global_config()
     return {"default": config.ai_model or "gpt-4o", "fast": (config.ai_fast_model or "").strip()}
+
+
+@router.get("/traces/recent")
+def list_recent_traces(limit: int = 8):
+    """Return recent persisted execution traces that can be turned into repeatable tasks."""
+    traces = get_recent_execution_traces(limit=max(1, min(20, int(limit or 8))))
+    return [
+        {
+            "id": tr.get("id", ""),
+            "goal": tr.get("goal", ""),
+            "scope": tr.get("scope", "auto"),
+            "url": tr.get("url", ""),
+            "window_title": tr.get("window_title", ""),
+            "success": bool(tr.get("success")),
+            "summary": tr.get("summary", ""),
+            "steps_used": int(tr.get("steps_used") or 0),
+            "deterministic_steps": int(tr.get("deterministic_steps") or 0),
+            "zero_ai": bool(tr.get("zero_ai", False)),
+            "inputs": tr.get("inputs") or [],
+            "variables": tr.get("variables") or {},
+            "summary_steps": tr.get("summary_steps") or [],
+            "created_at": tr.get("created_at", ""),
+        }
+        for tr in traces
+    ]
+
+
+class CreateWorkflowFromTraceRequest(BaseModel):
+    trace_id: str = ""
+    name: str = Field(default="", max_length=64)
+    description: str = Field(default="", max_length=300)
+    script_code: str = Field(default="", max_length=24000)
+    steps: list[WorkflowStep] = Field(default_factory=list)
+    inputs: list[dict[str, Any]] = Field(default_factory=list)
+    variables: dict[str, Any] = Field(default_factory=dict)
+    schedule_preset: Literal["none", "daily_9", "weekday_9", "hourly", "custom_cron"] = "none"
+    cron_expr: str = ""
+    auto_publish: bool = True
+
+
+_SCHEDULE_PRESETS: dict[str, tuple[str, str, str | None, int | None]] = {
+    "daily_9": ("每天 09:00", "cron", "0 9 * * *", None),
+    "weekday_9": ("工作日 09:00", "cron", "0 9 * * 1-5", None),
+    "hourly": ("每小时", "interval", None, 3600),
+}
+
+
+@router.post("/from-trace")
+def create_workflow_from_trace(req: CreateWorkflowFromTraceRequest):
+    """One-click turn an execution trace (or persist suggestion) into a saved, versioned, optionally scheduled task."""
+    trace = get_execution_trace_by_id(req.trace_id) if req.trace_id.strip() else None
+    if req.trace_id.strip() and trace is None and not req.script_code.strip() and not req.steps:
+        raise HTTPException(404, "未找到对应的执行轨迹，请重新执行后再沉淀")
+
+    script_code = req.script_code.strip() or str((trace or {}).get("distilled_python") or "").strip()
+    steps = list(req.steps)
+    if not steps and script_code:
+        ok, parsed_steps, parse_err, _ = python_to_steps(script_code)
+        if not ok:
+            raise HTTPException(422, f"轨迹编译为步骤失败：{parse_err or '语法无效'}")
+        steps = list(parsed_steps)
+    if not steps:
+        raise HTTPException(422, "没有可沉淀的操作步骤")
+    if not script_code:
+        script_code = steps_to_python(steps)
+
+    raw_inputs = req.inputs if req.inputs else list((trace or {}).get("inputs") or [])
+    wf_inputs: list[WorkflowInput] = []
+    merged_vars: dict[str, Any] = dict((trace or {}).get("variables") or {})
+    merged_vars.update(req.variables or {})
+    for item in raw_inputs:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("name") or "").strip()
+        if not key:
+            continue
+        default_val = merged_vars.get(key, item.get("default", ""))
+        merged_vars[key] = default_val
+        wf_inputs.append(
+            WorkflowInput(
+                key=key,
+                type="string",
+                required=bool(item.get("required", False)),
+                default=default_val,
+                desc=str(item.get("label") or item.get("description") or "")[:80],
+            )
+        )
+
+    wf_name = req.name.strip() or str((trace or {}).get("goal") or "").strip()[:32] or "自动任务"
+    zero_ai = bool((trace or {}).get("zero_ai", False)) or not any(s.type in ("ai_agent", "ai_ask", "ai_vision") for s in steps)
+    det_steps = int((trace or {}).get("deterministic_steps") or len(steps))
+    wf_desc = req.description.strip() or (
+        f"已沉淀为 {det_steps} 步确定性任务（后续 0 费用复跑）" if zero_ai else f"由对话操作沉淀（共 {len(steps)} 步）"
+    )
+
+    wf = db.create_workflow(
+        WorkflowCreate(
+            name=wf_name,
+            description=wf_desc,
+            mode="steps",
+            steps=steps,
+            script_code=script_code,
+            variables=merged_vars,
+            inputs=wf_inputs,
+        )
+    )
+
+    version_info = None
+    if req.auto_publish:
+        try:
+            meta = db.list_workflow_versions(wf.id)
+            version_info = db.publish_workflow(wf.id, meta["draft_revision"], note="由执行轨迹一键沉淀")
+        except Exception:
+            version_info = None
+
+    schedule_obj = None
+    if req.schedule_preset != "none":
+        if req.schedule_preset == "custom_cron":
+            cron_val = req.cron_expr.strip()
+            if not cron_val:
+                raise HTTPException(422, "请填写自定义定时 Cron 表达式")
+            sch_create = ScheduleCreate(
+                workflow_id=wf.id,
+                version_id=version_info["id"] if version_info else None,
+                name=f"{wf.name} · 自定义定时",
+                enabled=True,
+                trigger_type="cron",
+                cron_expr=cron_val,
+            )
+        else:
+            label, trig, cron_val, interval_val = _SCHEDULE_PRESETS[req.schedule_preset]
+            sch_create = ScheduleCreate(
+                workflow_id=wf.id,
+                version_id=version_info["id"] if version_info else None,
+                name=f"{wf.name} · {label}",
+                enabled=True,
+                trigger_type=trig,
+                cron_expr=cron_val,
+                interval_seconds=interval_val,
+            )
+        try:
+            validate_schedule(sch_create)
+            schedule_obj = db.create_schedule(sch_create)
+            schedule_manager.sync_schedule(schedule_obj)
+            schedule_obj.next_run_at = schedule_manager.get_next_run_time(schedule_obj.id)
+        except Exception as exc:
+            raise HTTPException(422, f"任务已保存，但定时规则无效：{exc}") from exc
+
+    return {
+        "workflow": wf,
+        "version": version_info,
+        "schedule": schedule_obj,
+        "zero_ai": zero_ai,
+        "deterministic_steps": det_steps,
+    }
 
 
 @router.get("/{workflow_id}", response_model=Workflow)
@@ -161,16 +320,25 @@ def generate_draft(req: PlanRequest):
     if not req.prompt.strip():
         raise HTTPException(422, "请描述要完成的任务")
 
+    bridge: AIBridge | None = None
+
     def ask(prompt: str, **options):
-        return AIBridge().ask(prompt, **options)
+        nonlocal bridge
+        if bridge is None:
+            bridge = AIBridge()
+        return bridge.ask(prompt, **options)
 
     try:
         if req.editor is not None:
             if req.draft:
                 raise ValueError("编辑操作和生成草稿不能混用")
-            return plan_edits(req.prompt.strip(), req.editor, ask)
-        return plan_workflow(req.prompt.strip(), req.draft, ask, home=req.home,
-                             history=[turn.model_dump() for turn in req.history])
+            res = plan_edits(req.prompt.strip(), req.editor, ask)
+        else:
+            res = plan_workflow(req.prompt.strip(), req.draft, ask, home=req.home,
+                                history=[turn.model_dump() for turn in req.history])
+        if isinstance(res, dict):
+            res["usage"] = safe_usage_summary(bridge)
+        return res
     except MissingModelConfig as exc:
         raise HTTPException(409, "请先在系统设置中配置 AI 模型，或尝试本地指令。") from exc
     except ValueError as exc:
@@ -246,7 +414,11 @@ def _architect_workspace(req: ArchitectRequest, stream):
     if not prompt:
         raise HTTPException(422, "请描述需要执行或搭建的内容")
     try:
-        empty_artifacts = {"created_tables": [], "updated_tables": [], "created_workflows": [], "created_schedules": [], "planned_schedules": []}
+        empty_artifacts = {
+            "created_tables": [], "updated_tables": [], "created_workflows": [],
+            "created_schedules": [], "updated_schedules": [], "planned_schedules": [],
+        }
+        zero_usage = empty_usage_summary()
         allow_mutations = req.allow_mutations and not req.draft_mode
         ctrl_cmd = match_control_command(prompt)
         if ctrl_cmd is not None:
@@ -258,6 +430,7 @@ def _architect_workspace(req: ArchitectRequest, stream):
                 "workflow": None,
                 "artifacts": empty_artifacts,
                 "tool_trace": [],
+                "usage": zero_usage,
             }
         if _is_saved_preview(prompt):
             workflow_id = req.existing_workflow_id.strip()
@@ -269,7 +442,7 @@ def _architect_workspace(req: ArchitectRequest, stream):
             )
             return {
                 "reply": reply, "source": "local", "preview": preview,
-                "workflow": None, "artifacts": empty_artifacts, "tool_trace": [],
+                "workflow": None, "artifacts": empty_artifacts, "tool_trace": [], "usage": zero_usage,
             }
         if req.editor is not None:
             local_edit = try_local_edits(prompt, req.editor)
@@ -281,6 +454,7 @@ def _architect_workspace(req: ArchitectRequest, stream):
                     "workflow": None,
                     "artifacts": empty_artifacts,
                     "tool_trace": [],
+                    "usage": zero_usage,
                 }
         if req.draft_mode:
             from app.core.desktop_draft import desktop_draft
@@ -291,9 +465,9 @@ def _architect_workspace(req: ArchitectRequest, stream):
             local_home = try_local_home(prompt)
             if local_home is not None:
                 if "reply" in local_home:
-                    return {"reply": local_home["reply"], "source": "local", "workflow": None, "artifacts": empty_artifacts, "tool_trace": []}
+                    return {"reply": local_home["reply"], "source": "local", "workflow": None, "artifacts": empty_artifacts, "tool_trace": [], "usage": zero_usage}
                 if "run_name" in local_home:
-                    return {"reply": "", "source": "local", "run_name": local_home["run_name"], "workflow": None, "artifacts": empty_artifacts, "tool_trace": []}
+                    return {"reply": "", "source": "local", "run_name": local_home["run_name"], "workflow": None, "artifacts": empty_artifacts, "tool_trace": [], "usage": zero_usage}
                 if "steps" in local_home:
                     return {
                         "reply": "已按本地规则快速生成流程草稿。",
@@ -307,6 +481,7 @@ def _architect_workspace(req: ArchitectRequest, stream):
                         },
                         "artifacts": empty_artifacts,
                         "tool_trace": [],
+                        "usage": zero_usage,
                     }
 
         model = ""

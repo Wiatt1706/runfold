@@ -225,32 +225,6 @@ def _load_tray_icon() -> int:
     return user32.LoadIconW(None, ctypes.c_wchar_p(IDI_APPLICATION))
 
 
-def _open_spotlight_window(base_url: str) -> None:
-    """Open the lightweight Alt+Space Spotlight voice capsule in chromeless browser app mode."""
-    target = f"{base_url}/?spotlight=1"
-    import shutil
-    import subprocess
-
-    candidates = [
-        shutil.which("msedge"),
-        shutil.which("chrome"),
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    ]
-    for browser in candidates:
-        if browser and Path(browser).is_file():
-            try:
-                subprocess.Popen(
-                    [browser, f"--app={target}", "--window-size=660,500"],
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                return
-            except Exception:
-                pass
-    webbrowser.open(target)
-
-
 def _relaunch_as_admin() -> bool:
     try:
         if IS_FROZEN:
@@ -424,12 +398,10 @@ def _open_client(client, use_studio=True):
 
 
 def _menu_items(hotkey, standalone):
-    yield ID_OPEN_STUDIO, "打开 Runfold 网页工作台"
-    yield ID_OPEN_RUNO, "打开 Runo 悬浮助手"
+    yield ID_OPEN_STUDIO, "打开 Runfold 主窗口"
+    yield ID_OPEN_RUNO, "呼出悬浮球" + ("\tAlt+Space" if hotkey else "")
     yield 0, None
-    yield ID_OPEN_SPOTLIGHT, "语音胶囊" + ("\tAlt+Space" if hotkey else "")
-    yield ID_OPEN_TOOLBOX, "桌面调试工具箱"
-    yield ID_OPEN_MOBILE, "预览手机端"
+    yield ID_OPEN_MOBILE, "手机端配对预览"
     yield ID_OPEN_DATA, "打开数据目录"
     if IS_FROZEN:
         yield ID_CHECK_UPDATE, "检查更新…"
@@ -489,16 +461,14 @@ def _run_tray(client, ready, request_exit, standalone=False):
             return 0
         elif msg == WM_HOTKEY:
             if wparam == ID_HOTKEY_SPOTLIGHT:
-                _open_spotlight_window(url)
+                _open_client(client, use_studio=False)
             return 0
         elif msg == WM_COMMAND:
             cmd = wparam & 0xFFFF
-            if cmd == ID_OPEN_RUNO:
+            if cmd == ID_OPEN_RUNO or cmd == ID_OPEN_SPOTLIGHT:
                 _open_client(client, use_studio=False)
             elif cmd == ID_OPEN_STUDIO:
                 webbrowser.open(url)
-            elif cmd == ID_OPEN_SPOTLIGHT:
-                _open_spotlight_window(url)
             elif cmd == ID_OPEN_TOOLBOX:
                 _call_bg("/api/tools/toolbox/open")
             elif cmd == ID_OPEN_MOBILE:

@@ -41,20 +41,30 @@ def _arguments(raw: str) -> dict:
 
 def _openai(events: Iterator[dict], text: Callable[[str], None]) -> dict:
     content: list[str] = []
+    reasoning: list[str] = []
     calls: dict[int, dict] = {}
     usage = None
     finish = None
     for event in events:
-        usage = event.get("usage") or usage
+        if event.get("usage"):
+            usage = event["usage"]
         for choice in event.get("choices", []):
             if choice.get("index", 0) != 0:
                 continue
-            if finish:
-                raise RuntimeError("模型在结束后又返回了内容")
             delta = choice.get("delta") or {}
             piece = delta.get("content")
             if isinstance(piece, list):
                 piece = "".join(p.get("text", "") for p in piece if p.get("type") == "text")
+            r_piece = delta.get("reasoning_content")
+            has_tool_delta = bool(delta.get("tool_calls"))
+            if finish:
+                if piece or has_tool_delta:
+                    raise RuntimeError("模型在结束后又返回了内容")
+                continue
+            if isinstance(r_piece, str) and r_piece:
+                # Retain internal reasoning for multi-turn tool continuity (e.g. DeepSeek-Reasoner)
+                # without leaking private reasoning text into user stream deltas.
+                reasoning.append(r_piece)
             if piece:
                 content.append(piece)
                 text(piece)
@@ -72,7 +82,9 @@ def _openai(events: Iterator[dict], text: Callable[[str], None]) -> dict:
         raise RuntimeError("模型回复中断或被截断")
     for call in calls.values():
         _arguments(call["function"]["arguments"])
-    message = {"content": "".join(content), "tool_calls": [calls[k] for k in sorted(calls)]}
+    message: dict[str, Any] = {"content": "".join(content), "tool_calls": [calls[k] for k in sorted(calls)]}
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
     return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}
 
 
@@ -167,6 +179,7 @@ class ChatStream:
         self._closed = Event()
         self._client: httpx.Client | None = None
         self._streaming = True
+        self._include_usage = True
 
     def emit(self, kind: str, **fields: Any) -> None:
         self.check()
@@ -202,23 +215,38 @@ class ChatStream:
                     _arguments(raw)
         return data
 
+    def _stream_payload(self, payload: dict, anthropic: bool) -> dict:
+        body = {**payload, "stream": True}
+        if not anthropic and self._include_usage:
+            body["stream_options"] = {"include_usage": True}
+        return body
+
     def request(self, endpoint: str, headers: dict, payload: dict, timeout: float, anthropic: bool) -> dict:
         self.check()
         if self._client is None:
             self._client = httpx.Client()
-        if self._streaming:
+        while self._streaming:
             with self._client.stream("POST", endpoint, headers=headers,
-                                     json={**payload, "stream": True}, timeout=timeout) as res:
-                if res.status_code in (400, 422, 501) and "stream" in res.read().decode("utf-8", "replace").lower():
-                    # Retry this model request only on an explicit pre-stream incompatibility.
-                    # Neither prior rounds nor local actions are replayed.
-                    self._streaming = False
-                else:
+                                     json=self._stream_payload(payload, anthropic), timeout=timeout) as res:
+                if res.status_code in (400, 422, 501):
+                    err_low = res.read().decode("utf-8", "replace").lower()
+                    if not anthropic and self._include_usage and (
+                        "stream_options" in err_low or "include_usage" in err_low
+                    ):
+                        # Pre-stream rejection of stream_options: retry streaming cleanly without it.
+                        self._include_usage = False
+                        continue
+                    if "stream" in err_low:
+                        # Retry this model request only on an explicit pre-stream incompatibility.
+                        # Neither prior rounds nor local actions are replayed.
+                        self._streaming = False
+                        break
                     res.raise_for_status()
-                    if "application/json" in res.headers.get("content-type", "").lower():
-                        return self._complete(res, anthropic)
-                    parse = _anthropic if anthropic else _openai
-                    return parse(_events(res, self.check), lambda piece: self.emit("delta", text=piece))
+                res.raise_for_status()
+                if "application/json" in res.headers.get("content-type", "").lower():
+                    return self._complete(res, anthropic)
+                parse = _anthropic if anthropic else _openai
+                return parse(_events(res, self.check), lambda piece: self.emit("delta", text=piece))
         self.check()
         res = self._client.post(endpoint, headers=headers, json=payload, timeout=timeout)
         res.raise_for_status()
@@ -252,7 +280,7 @@ class ChatStream:
                     return
 
         with self._client.stream("POST", endpoint, headers=headers,
-                                 json={**payload, "stream": True}, timeout=timeout) as res:
+                                 json=self._stream_payload(payload, anthropic), timeout=timeout) as res:
             res.raise_for_status()
             if "application/json" in res.headers.get("content-type", "").lower():
                 data = self._complete(res, anthropic)

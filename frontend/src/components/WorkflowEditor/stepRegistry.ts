@@ -471,6 +471,10 @@ export function buildStepVisualSummary(
       if (p.approval_type === 'remote_takeover') {
         const title = String(p.title || '').trim()
         if (title) chips.push({ kind: 'text', value: title })
+        const mode = p.takeover_plan?.resume
+        if (mode === 'verify' || mode === 'auto') {
+          chips.push({ kind: 'flag', label: mode === 'verify' ? '交还后复查' : '自动检测' })
+        }
         plainText = title ? `手机接管屏幕 · ${title}` : '手机接管屏幕'
         break
       }

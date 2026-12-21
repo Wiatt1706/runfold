@@ -590,6 +590,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
   }, [editTick, dirty, codeDirty, codeSyncError, draft?.id, saving, recording, conflictId])
 
   const launchRun = async (opts: {
+    step_ids?: string[]
     debug_mode?: boolean
     pause_on_error?: boolean
     start_from_step_id?: string
@@ -605,7 +606,9 @@ export const WorkflowWorkbench: React.FC<Props> = ({
         record_options: opts.then_record ? recOpts : undefined,
       })
       onRunStarted(res.run_id)
-      if (opts.then_record) {
+      if (opts.step_ids) {
+        onNotify('已申请单独试跑手机接管，可在运行栏停止', 'info')
+      } else if (opts.then_record) {
         onNotify('正在自动复现前置步骤，完成后将无缝进入后续追加录制（按 ESC 结束）', 'info')
       } else if (opts.debug_mode) {
         onNotify('已进入断点调试模式：遇断点或报错将冻结现场，修改保存后可原地重试', 'info')
@@ -1396,12 +1399,47 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                   }}
                   onRefreshWorkflows={onRefresh}
                   onOpenWorkflow={onSelect}
-                  onReplaceAll={(plan) => {
+                  onReplaceAll={async (plan, res) => {
                     if (codeDirty || codeSyncError) throw new Error('请先同步代码修改')
                     commitSteps(plan.steps, { immediateCode: true })
+                    const wfMeta = res?.workflow
+                    if (wfMeta) {
+                      const metaPatch: Partial<Workflow> = {}
+                      if (wfMeta.variables && Object.keys(wfMeta.variables).length > 0) {
+                        const mergedVars = { ...(draftRef.current?.variables || {}), ...wfMeta.variables }
+                        metaPatch.variables = mergedVars
+                        setVarsJsonText(JSON.stringify(mergedVars, null, 2))
+                      }
+                      if (wfMeta.inputs) metaPatch.inputs = wfMeta.inputs
+                      if (wfMeta.outputs) metaPatch.outputs = wfMeta.outputs
+                      if (wfMeta.settings && draftRef.current) {
+                        metaPatch.settings = { ...draftRef.current.settings, ...wfMeta.settings }
+                      }
+                      if (Object.keys(metaPatch).length > 0) patchDraft(metaPatch)
+                    }
+                    const planned = res?.artifacts?.planned_schedules || []
+                    if (planned.length > 0 && draftRef.current?.id) {
+                      for (const sch of planned) {
+                        await api.createSchedule({
+                          workflow_id: draftRef.current.id,
+                          name: sch.name,
+                          trigger_type: sch.trigger_type,
+                          cron_expr: sch.cron_expr || undefined,
+                          interval_seconds: sch.interval_seconds || undefined,
+                          run_at: sch.run_at || undefined,
+                          enabled: !!sch.enabled,
+                          ...(sch.variables ? { variables: sch.variables } : {}),
+                          ...(sch.prevent_overlap !== undefined ? { prevent_overlap: sch.prevent_overlap } : {}),
+                          ...(sch.max_retries !== undefined ? { max_retries: sch.max_retries } : {}),
+                        })
+                      }
+                    }
                     if (plan.steps[0]) setSelectedStepId(plan.steps[0].id)
                     setFlowScrollTick(t => t + 1)
-                    onNotify('已更新当前流程，可用 Ctrl+Z 撤销', 'success')
+                    onNotify(
+                      planned.length > 0 ? `已更新当前流程并创建 ${planned.length} 条定时任务，可用 Ctrl+Z 撤销步骤` : '已更新当前流程，可用 Ctrl+Z 撤销',
+                      'success',
+                    )
                   }}
                   onCreateNew={async (res) => {
                     if (!res.workflow) return
@@ -1411,6 +1449,10 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                       steps: res.workflow.steps,
                       script_code: res.workflow.script_code,
                       mode: 'steps',
+                      ...(res.workflow.variables ? { variables: res.workflow.variables } : {}),
+                      ...(res.workflow.inputs ? { inputs: res.workflow.inputs } : {}),
+                      ...(res.workflow.outputs ? { outputs: res.workflow.outputs } : {}),
+                      ...(res.workflow.settings ? { settings: res.workflow.settings as Workflow['settings'] } : {}),
                     })
                     for (const sch of res.artifacts.planned_schedules || []) {
                       await api.createSchedule({
@@ -1421,16 +1463,42 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                         interval_seconds: sch.interval_seconds || undefined,
                         run_at: sch.run_at || undefined,
                         enabled: !!sch.enabled,
+                        ...(sch.variables ? { variables: sch.variables } : {}),
+                        ...(sch.prevent_overlap !== undefined ? { prevent_overlap: sch.prevent_overlap } : {}),
+                        ...(sch.max_retries !== undefined ? { max_retries: sch.max_retries } : {}),
                       })
                     }
                     await onRefresh()
                     onSelect(created.id)
                     onNotify(`已创建新流程「${created.name}」`, 'success')
                   }}
-                  onApply={(plan, replace) => {
+                  onApply={async (plan, replace, res) => {
                     if (codeDirty || codeSyncError) throw new Error('请先同步代码修改')
                     const next = applyDraft(draft.steps, plan.steps, selectedStep?.id ?? null, replace)
                     commitSteps(next, { immediateCode: true })
+                    const wfMeta = res?.workflow
+                    if (wfMeta?.variables && Object.keys(wfMeta.variables).length > 0) {
+                      const mergedVars = { ...(draftRef.current?.variables || {}), ...wfMeta.variables }
+                      patchDraft({ variables: mergedVars })
+                      setVarsJsonText(JSON.stringify(mergedVars, null, 2))
+                    }
+                    const planned = res?.artifacts?.planned_schedules || []
+                    if (planned.length > 0 && draftRef.current?.id) {
+                      for (const sch of planned) {
+                        await api.createSchedule({
+                          workflow_id: draftRef.current.id,
+                          name: sch.name,
+                          trigger_type: sch.trigger_type,
+                          cron_expr: sch.cron_expr || undefined,
+                          interval_seconds: sch.interval_seconds || undefined,
+                          run_at: sch.run_at || undefined,
+                          enabled: !!sch.enabled,
+                          ...(sch.variables ? { variables: sch.variables } : {}),
+                          ...(sch.prevent_overlap !== undefined ? { prevent_overlap: sch.prevent_overlap } : {}),
+                          ...(sch.max_retries !== undefined ? { max_retries: sch.max_retries } : {}),
+                        })
+                      }
+                    }
                     setSelectedStepId(plan.steps[0].id)
                     setFlowScrollTick(t => t + 1)
                     onNotify('已应用草稿，可用 Ctrl+Z 撤销', 'success')
@@ -1785,6 +1853,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                         commitSteps(nextSteps, { pushHistory: false })
                       }}
                       onRunFromHere={(sid) => launchRun({ debug_mode: true, pause_on_error: true, start_from_step_id: sid })}
+                      onTestTakeover={(sid) => launchRun({ step_ids: [sid] })}
                       onRunToHere={(sid) => launchRun({ debug_mode: true, pause_on_error: true, stop_after_step_id: sid })}
                       onReplayThenRecordAfter={(sid) => launchRun({ stop_after_step_id: sid, then_record: true })}
                       onInsertBefore={(sid, stepType, customParams) => {

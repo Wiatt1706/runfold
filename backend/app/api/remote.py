@@ -107,6 +107,11 @@ class LicenseRedeem(BaseModel):
     code: str = Field(min_length=6, max_length=64)
 
 
+@router.post("/local/takeover/{run_id}/{ticket}", dependencies=[Depends(local_only)])
+def route_takeover(run_id: str, ticket: str, local: bool):
+    return {"ok": runner.route_takeover(run_id, ticket, local)}
+
+
 @router.post("/local/license", dependencies=[Depends(local_only)])
 async def redeem_local_license(req: LicenseRedeem):
     from app.core.relay_client import relay_client
@@ -296,7 +301,7 @@ def claim(req: DesktopRequest, key: str, pin: str, servers: list):
                 raise HTTPException(423, "正在等待原连接释放")
         if not access.valid(key):
             raise HTTPException(409, "授权已撤销，请重新扫码")
-        if req.run_id and access.busy:
+        if (req.run_id and access.busy) or any(getattr(s, "run_id", "") for s in access._sessions.values()):
             raise HTTPException(409, "已有控制者正在协助此流程")
         if not req.run_id and not access.direct:
             raise HTTPException(403, "这台电脑仅允许响应流程协助")
@@ -304,15 +309,22 @@ def claim(req: DesktopRequest, key: str, pin: str, servers: list):
             raise HTTPException(409, "同时连接的设备已达上限（4台）")
         already_leased = bool(access._sessions or access._legacy_session)
         session = Session(key, pin, servers)
+        session.run_id = req.run_id
         session.nonce = req.nonce
         access.resume_id = req.resume or req.nonce
         access.add_session(req.nonce, session)
     session.task = asyncio.create_task(session.supervise())
     if not already_leased:
         try:
-            session.on_control_ready = runner.claim_remote(
+            record = runner.claim_remote(
                 req.run_id, req.ticket, access.disconnect, direct=access.direct,
             )
+            if req.run_id:
+                def ready():
+                    runner.phone_ready(req.run_id, req.ticket)
+                    if record:
+                        record()
+                session.on_control_ready = ready
         except RuntimeError as exc:
             session.end()
             raise HTTPException(409, str(exc))

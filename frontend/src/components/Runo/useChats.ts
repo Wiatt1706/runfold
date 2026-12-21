@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, type WorkspaceDraft } from '../../api/client'
+import type { AIUsageSummary } from '../../types'
 import { useReplyProgress } from '../ui/LiveReply'
 import type { VoiceSubmit } from './voiceSession'
 import { renameDraft } from './drafts'
 
 const key = 'runfold.runo.chats.v1'
 type Model = 'default' | 'fast'
-export interface Turn { user: string; assistant: string; runName?: string }
+export interface Turn { user: string; assistant: string; runName?: string; usage?: AIUsageSummary }
 export interface Chat { id: string; draft: string; model: Model; turns: Turn[] }
 interface History { current: string; chats: Chat[] }
 type Review = { draft: WorkspaceDraft; error?: string; desktopModel?: Model } | { saved: Awaited<ReturnType<typeof api.saveWorkspaceDraft>> }
@@ -127,7 +128,7 @@ export function useChats() {
       // Chinese speech recognition often adds final punctuation to names.
       const runName = session ? result.run_name?.replace(/[。！]+$/, '').trim() : result.run_name
       const assistant = result.reply || (runName ? `请核对「${runName}」的流程和操作范围后再运行。` : '请从流程列表选择。')
-      const turn = { user, assistant, runName }
+      const turn: Turn = { user, assistant, runName, ...(result.usage ? { usage: result.usage } : {}) }
       update(c => ({ ...c, draft: session || c.draft !== chat.draft ? c.draft : '', turns: [...c.turns, turn] }))
       const { workflow, table_draft } = result
       if (workflow || table_draft) {

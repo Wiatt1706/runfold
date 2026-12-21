@@ -113,13 +113,44 @@ def build_agent_tools(
                 "type": "function",
                 "function": {
                     "name": "web_switch_tab",
-                    "description": "切换到指定索引或标题关键字的浏览器标签页",
+                    "description": "切换到指定索引或标题关键字的浏览器标签页，或关闭当前标签页",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "index": {"type": "integer", "description": "标签页索引（从0开始）"},
                             "match": {"type": "string", "description": "标题或URL匹配关键字"},
+                            "close_current": {"type": "boolean", "description": "设为 true 关闭当前标签页并返回原标签页"},
                         },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "web_extract",
+                    "description": "读取当前网页中指定元素（按 element_id 或 CSS/文本选择器）的文本或属性内容，便于核对数据与提取结果",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "element_id": {"type": "integer", "description": "可选：元素编号"},
+                            "selector": {"type": "string", "description": "可选：CSS/Playwright 选择器（不填 element_id 时使用）"},
+                            "attr_name": {"type": "string", "description": "可选：提取属性名（如 href/value），留空提取可见文本"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "web_click_selector",
+                    "description": "兜底工具：当某可见按钮未出现在 element_id 列表时，直接用选择器或 text=可见文字 点击",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "selector": {"type": "string", "description": "Playwright 选择器，如 text=确定 或 button:has-text(\"提交\")"},
+                            "reason": {"type": "string", "description": "点击原因"},
+                        },
+                        "required": ["selector"],
                     },
                 },
             },
@@ -167,6 +198,44 @@ def build_agent_tools(
                         "type": "object",
                         "properties": {"keys": {"type": "string"}},
                         "required": ["keys"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "desktop_list_windows",
+                    "description": "列出当前电脑上所有可见桌面窗口标题与进程名，避免找错窗口",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "desktop_activate_window",
+                    "description": "切换并置顶指定标题或进程名的桌面窗口",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "title_pattern": {"type": "string", "description": "窗口标题关键字"},
+                            "process_pattern": {"type": "string", "description": "可选：进程名关键字，如 WeChat / EXCEL"},
+                        },
+                        "required": ["title_pattern"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "desktop_ocr_click",
+                    "description": "当 UIA 控件树识别不到目标按钮（如自绘界面/微信/画布）时，通过本地 OCR 找字点击屏幕可见文字",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "description": "要查找并点击的屏幕文字"},
+                            "exact": {"type": "boolean", "description": "是否精确匹配，默认 false"},
+                        },
+                        "required": ["text"],
                     },
                 },
             },
@@ -252,6 +321,14 @@ def build_agent_tools(
             {
                 "type": "function",
                 "function": {
+                    "name": "pool_list",
+                    "description": "查看系统中所有多维数据池的名称、模式、剩余可用行数及字段键名（field_key）",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "pool_find",
                     "description": "在多维表格中查询某字段是否已存在记录（常用于私信前判重）",
                     "parameters": {
@@ -268,6 +345,20 @@ def build_agent_tools(
             {
                 "type": "function",
                 "function": {
+                    "name": "pool_pop",
+                    "description": "从多维数据池领取下一条可用记录",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "table_name": {"type": "string", "description": "多维表名称"},
+                        },
+                        "required": ["table_name"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "pool_push",
                     "description": "向多维表格追加一条结构化记录（如已触达用户台账）",
                     "parameters": {
@@ -277,6 +368,23 @@ def build_agent_tools(
                             "row": {"type": "object", "description": "行字段对象"},
                         },
                         "required": ["table_name", "row"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "pool_update",
+                    "description": "更新多维表格指定行的字段值或消费状态（available/consumed）",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "table_name": {"type": "string", "description": "多维表名称"},
+                            "row_id": {"type": "string", "description": "记录行 ID"},
+                            "cells": {"type": "object", "description": "要更新的字段键值对"},
+                            "status": {"type": "string", "enum": ["available", "consumed"]},
+                        },
+                        "required": ["table_name", "row_id"],
                     },
                 },
             },
@@ -404,15 +512,15 @@ class AgentActions:
             raise RejectedAction("当前节点已经写入过相同行，请核对结果")
         effect = None
         if name in (
-            "web_click", "web_input", "web_press_key",
-            "desktop_click", "desktop_type", "desktop_hotkey",
+            "web_click", "web_click_selector", "web_input", "web_press_key",
+            "desktop_click", "desktop_type", "desktop_hotkey", "desktop_ocr_click",
             "desktop_uia_click", "desktop_uia_type",
         ):
             effect = (frame["signature"], name, {k: v for k, v in args.items() if k != "reason"})
             if effect == self._last_input:
                 raise RejectedAction("界面未变化，不重复提交相同操作，请核对结果")
         if name.startswith("web_") and name != "web_list_tabs":
-            if self.reserve:
+            if self.reserve and name != "web_extract":
                 self.reserve()
             page = ctx.web._ensure_page()
             if page is not frame["page"] or page.url != frame["url"]:
@@ -424,6 +532,10 @@ class AgentActions:
                     raise RejectedAction("目标不存在、不可操作或为密码框")
                 if page.evaluate(_SAME_ELEMENT, el) is not True:
                     raise RejectedAction("页面控件已变化，请重新观察")
+            if name == "web_click_selector":
+                raw_sel = str(args.get("selector") or "").strip()
+                if not raw_sel or "password" in raw_sel.lower():
+                    raise RejectedAction("选择器无效或不允许操作密码框")
             if name == "web_press_key":
                 focused = next((el for el in frame["elements"] if el.get("focused")), None)
                 if focused and (focused.get("type") == "password" or page.evaluate(_SAME_ELEMENT, focused) is not True):
@@ -488,12 +600,35 @@ class AgentActions:
                 raise StopRequestedError("人工协助已拒绝或取消")
             return {"ok": True, "human_result": res}
 
+        if name == "pool_list":
+            pools = db.list_pools()
+            return {
+                "ok": True,
+                "tables": [
+                    {
+                        "name": p["name"],
+                        "mode": p.get("mode", "consume_once"),
+                        "available": p.get("available_count", 0),
+                        "total": p.get("total_count", 0),
+                        "fields": [f.get("field_key") or f.get("name") for f in (p.get("fields") or [])[:15]],
+                    }
+                    for p in pools[:25]
+                ],
+            }
+
         if name == "pool_find":
             tname = str(args.get("table_name") or "").strip()
             fkey = str(args.get("field_key") or "").strip()
             val = args.get("value", "")
             matches = db.find_pool_rows(tname, field_ident=fkey, value=val, limit=1)
             return {"ok": True, "found": bool(matches), "row": matches[0] if matches else None}
+
+        if name == "pool_pop":
+            tname = str(args.get("table_name") or "").strip()
+            item = db.pop_pool_item(tname, run_id=getattr(ctx, "run_id", "") or "agent")
+            if item is None:
+                return {"ok": True, "empty": True, "row": None}
+            return {"ok": True, "empty": False, "row_id": item["id"], "value": item["value"], "remaining": item.get("remaining", 0)}
 
         if name == "pool_push":
             tname = str(args.get("table_name") or "").strip()
@@ -503,6 +638,16 @@ class AgentActions:
             res = db.push_pool_items(tname, [row], summary=True)
             self._written.append(args)
             return {"ok": True, "added": res["added"], "table": res["pool"]["name"]}
+
+        if name == "pool_update":
+            tname = str(args.get("table_name") or "").strip()
+            rid = str(args.get("row_id") or "").strip()
+            cells = args.get("cells") if isinstance(args.get("cells"), dict) else None
+            st = str(args.get("status") or "").strip() or None
+            updated = db.patch_pool_row(tname, rid, cells=cells, status=st)
+            if not updated:
+                return {"ok": False, "error": f"未找到数据行 {rid}"}
+            return {"ok": True, "row_id": updated["id"], "status": updated["status"]}
 
         if name == "set_var":
             k = str(args.get("key") or "").strip()
@@ -515,10 +660,20 @@ class AgentActions:
         if self.is_web:
             if name == "web_click":
                 eid = int(args.get("element_id"))
+                el = next((e for e in (frame.get("elements") or []) if e.get("id") == eid), None) or {}
                 ctx.web.click(f'[data-af-som="{eid}"]', timeout_ms=6000)
-                return {"ok": True, "clicked_element": eid}
+                return {
+                    "ok": True,
+                    "clicked_element": eid,
+                    "selector": str(el.get("selector_hint") or ""),
+                    "selector_candidates": list(el.get("selector_candidates") or []),
+                    "element_text": str(el.get("text") or ""),
+                    "element_tag": str(el.get("tag") or ""),
+                    "url": str(frame.get("url") or ""),
+                }
             if name == "web_input":
                 eid = int(args.get("element_id"))
+                el = next((e for e in (frame.get("elements") or []) if e.get("id") == eid), None) or {}
                 txt = str(args.get("text") or "")
                 ctx.web.input_text(
                     f'[data-af-som="{eid}"]',
@@ -528,7 +683,18 @@ class AgentActions:
                     press_enter=bool(args.get("press_enter", False)),
                     timeout_ms=6000,
                 )
-                return {"ok": True, "input_element": eid, "length": len(txt)}
+                return {
+                    "ok": True,
+                    "input_element": eid,
+                    "length": len(txt),
+                    "selector": str(el.get("selector_hint") or ""),
+                    "selector_candidates": list(el.get("selector_candidates") or []),
+                    "element_text": str(el.get("text") or ""),
+                    "element_placeholder": str(el.get("placeholder") or ""),
+                    "element_tag": str(el.get("tag") or ""),
+                    "contenteditable": bool(el.get("contenteditable")),
+                    "url": str(frame.get("url") or ""),
+                }
             if name == "web_scroll":
                 direction = str(args.get("direction") or "down")
                 amt = max(100, min(2000, int(args.get("amount") or 550)))
@@ -553,12 +719,43 @@ class AgentActions:
             if name == "web_switch_tab":
                 idx = args.get("index")
                 match = str(args.get("match") or "")
+                close_cur = bool(args.get("close_current", False))
                 switched = ctx.web.switch_tab(
                     match=match,
                     index=int(idx) if idx is not None else None,
+                    close_current=close_cur,
                 )
                 return {"ok": True, **switched}
+            if name == "web_extract":
+                eid = args.get("element_id")
+                sel = str(args.get("selector") or "").strip()
+                attr = str(args.get("attr_name") or "").strip()
+                target_sel = f'[data-af-som="{int(eid)}"]' if eid is not None else sel
+                if not target_sel:
+                    return {"ok": False, "error": "element_id 或 selector 至少填一个"}
+                val = ctx.web.extract(
+                    target_sel,
+                    extract_type="attr" if attr else "inner_text",
+                    attr_name=attr,
+                    timeout_ms=4000,
+                )
+                el_hint = ""
+                if eid is not None:
+                    el = next((e for e in (frame.get("elements") or []) if e.get("id") == int(eid)), None) or {}
+                    el_hint = str(el.get("selector_hint") or "")
+                return {"ok": True, "text": str(val or "")[:800], "selector": el_hint or sel}
+            if name == "web_click_selector":
+                sel = str(args.get("selector") or "").strip()
+                ctx.web.click(sel, timeout_ms=6000)
+                return {
+                    "ok": True,
+                    "selector": sel,
+                    "url": str(frame.get("url") or ""),
+                }
         else:
+            win_meta = frame.get("window") or {}
+            win_title = str(win_meta.get("title") or "")
+            win_process = str(win_meta.get("process") or "")
             if name == "desktop_click":
                 scale = float(frame.get("scale") or 1.0)
                 off_x = int(frame.get("offset_x") or 0)
@@ -569,37 +766,63 @@ class AgentActions:
                     raise RejectedAction("目标区域已变化，已取消点击，请重新观察")
                 ctx._stop_checker()
                 btn = str(args.get("button") or "left")
-                win_hwnd = int((frame.get("window") or {}).get("hwnd") or 0)
+                win_hwnd = int(win_meta.get("hwnd") or 0)
                 if self.silent_desktop and win_hwnd:
                     if get_sensory_motor().background_click(win_hwnd, abs_x, abs_y, right_button=(btn == "right")):
-                        return {"ok": True, "x": abs_x, "y": abs_y, "silent": True}
+                        return {
+                            "ok": True, "x": abs_x, "y": abs_y, "silent": True,
+                            "window_title": win_title, "window_process": win_process,
+                        }
                 ctx.mouse.click(
                     abs_x,
                     abs_y,
                     button=btn,
                     clicks=int(args.get("clicks") or 1),
                 )
-                return {"ok": True, "x": abs_x, "y": abs_y, "silent": False}
+                return {
+                    "ok": True, "x": abs_x, "y": abs_y, "silent": False,
+                    "window_title": win_title, "window_process": win_process,
+                }
             if name == "desktop_scroll":
                 direction = str(args.get("direction") or "down")
                 clicks = max(1, min(12, int(args.get("clicks") or 4)))
                 signed = -clicks if direction == "down" else clicks
-                win_hwnd = int((frame.get("window") or {}).get("hwnd") or 0)
+                win_hwnd = int(win_meta.get("hwnd") or 0)
                 if win_hwnd and get_sensory_motor().background_scroll(win_hwnd, delta_clicks=signed):
-                    return {"ok": True, "scrolled_clicks": signed, "silent": True}
+                    return {
+                        "ok": True, "scrolled_clicks": signed, "silent": True,
+                        "window_title": win_title, "window_process": win_process,
+                    }
                 return {"ok": False, "error": "未找到可后台滚动的目标窗口"}
             if name == "desktop_type":
                 txt = str(args.get("text") or "")
                 ctx.input.type(txt, press_enter=bool(args.get("press_enter", False)))
-                return {"ok": True, "length": len(txt)}
+                return {"ok": True, "length": len(txt), "window_title": win_title, "window_process": win_process}
             if name == "desktop_hotkey":
                 keys = str(args.get("keys") or "")
                 ctx.keyboard.hotkey(keys)
-                return {"ok": True, "keys": keys}
+                return {"ok": True, "keys": keys, "window_title": win_title, "window_process": win_process}
+            if name == "desktop_list_windows":
+                from app.core.window_engine import list_windows
+                wins = [
+                    {"title": w.get("title", "")[:80], "process": w.get("process", ""), "foreground": bool(w.get("foreground"))}
+                    for w in list_windows(include_empty_title=False)[:20]
+                ]
+                return {"ok": True, "windows": wins}
+            if name == "desktop_activate_window":
+                from app.core.window_engine import activate_window
+                tp = str(args.get("title_pattern") or "").strip()
+                pp = str(args.get("process_pattern") or "").strip()
+                w = activate_window(title_pattern=tp, process_pattern=pp, timeout_sec=4.0)
+                return {"ok": True, "window_title": w.get("title", ""), "window_process": w.get("process", "")}
+            if name == "desktop_ocr_click":
+                q = str(args.get("text") or "").strip()
+                exact = bool(args.get("exact", False))
+                hit = ctx.ocr.click_text(q, timeout=5.0, window_title=win_title, exact=exact)
+                return {"ok": True, "query": q, "x": hit.get("x"), "y": hit.get("y"), "window_title": win_title, "window_process": win_process}
             if name == "desktop_uia_click":
                 eid = int(args.get("element_id"))
                 el = next(e for e in (frame.get("elements") or []) if e.get("id") == eid)
-                win_title = str((frame.get("window") or {}).get("title") or "")
                 info = get_sensory_motor().click_control(
                     silent=self.silent_desktop,
                     window_title=win_title,
@@ -608,12 +831,21 @@ class AgentActions:
                     control_type=el.get("control_type") or "",
                     use_invoke=True,
                 )
-                return {"ok": True, "element_id": eid, "silent": bool(info.get("silent")), "name": el.get("name") or ""}
+                return {
+                    "ok": True,
+                    "element_id": eid,
+                    "silent": bool(info.get("silent")),
+                    "name": el.get("name") or "",
+                    "control_name": el.get("name") or "",
+                    "automation_id": el.get("automation_id") or "",
+                    "control_type": el.get("control_type") or "",
+                    "window_title": win_title,
+                    "window_process": win_process,
+                }
             if name == "desktop_uia_type":
                 eid = int(args.get("element_id"))
                 txt = str(args.get("text") or "")
                 el = next(e for e in (frame.get("elements") or []) if e.get("id") == eid)
-                win_title = str((frame.get("window") or {}).get("title") or "")
                 info = get_sensory_motor().set_control_text(
                     txt,
                     silent=self.silent_desktop,
@@ -623,7 +855,17 @@ class AgentActions:
                     control_type=el.get("control_type") or "",
                     press_enter=bool(args.get("press_enter", False)),
                 )
-                return {"ok": True, "element_id": eid, "silent": bool(info.get("silent")), "length": len(txt)}
+                return {
+                    "ok": True,
+                    "element_id": eid,
+                    "silent": bool(info.get("silent")),
+                    "length": len(txt),
+                    "control_name": el.get("name") or "",
+                    "automation_id": el.get("automation_id") or "",
+                    "control_type": el.get("control_type") or "",
+                    "window_title": win_title,
+                    "window_process": win_process,
+                }
 
         return {"ok": False, "error": f"不支持的动作: {name}"}
 
@@ -639,7 +881,6 @@ expected => {
     const text = editable ? '' : (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60);
     return el.tagName.toLowerCase() === expected.tag && !el.matches(':disabled,[aria-disabled="true"]')
         && (el.getAttribute('role') || '') === (expected.role || '')
-        && (!expected.focused || document.activeElement === el)
         && (el.getAttribute('type') || '').toLowerCase() === (expected.type || '')
         && (el.getAttribute('placeholder') || '') === (expected.placeholder || '')
         && (text || el.getAttribute('aria-label') || '') === (expected.text || '');

@@ -41,6 +41,7 @@ type Options = {
   live:boolean; canView:boolean; zoom:number; pan:Point; width:number; height:number
   viewWidth:number; viewHeight:number; precision:boolean; pinCursor:boolean; aimOnly:boolean; directDrag?:boolean
   smoothScroll?:boolean; lagMs?:()=>number; area:ReturnType<typeof mouseArea>
+  taskPad?:boolean; onAim?:()=>void; maxZoom?:number
   point:()=>Point; fresh:()=>boolean
   send:(op:string, extra?:object)=>boolean; press:(right?:boolean)=>boolean
   togglePrecision:()=>void; middleClick:()=>boolean
@@ -392,14 +393,14 @@ export function useDesktopGestures(options:Options) {
     // give honest feedback even when the network lags (viewOnly).
     const mode:Mode=part==='pad'?(o.precision&&!viewOnly?'fine':'point'):
       part==='fine'?'toggle':
-      part??(viewOnly?'pan':touchDirect?(e.pointerType==='touch'?'direct_wait':'direct'):((o.zoom>1||e.pointerType==='touch')?'pan':'direct'))
+      part??(viewOnly||o.taskPad?'pan':touchDirect?(e.pointerType==='touch'?'direct_wait':'direct'):((o.zoom>1||e.pointerType==='touch')?'pan':'direct'))
     if(mode==='direct'||mode==='direct_wait'){
       const r=picture(e.currentTarget)
       if(p.x<r.left||p.x>r.right||p.y<r.top||p.y>r.bottom)return
     }
     const c:Contact={id:e.pointerId,target:e.currentTarget,mode,part,viewOnly,start:p,last:p,
       origin:mode==='pan'?o.pan:o.point(),moved:false,time:e.timeStamp}
-    if(part)c.bounds=e.currentTarget.getBoundingClientRect()
+    if(part&&!o.taskPad)c.bounds=e.currentTarget.getBoundingClientRect()
     contact.current=c
     if(mode==='fine')press(c,'fine')
     else if(mode==='point'||mode==='left'||mode==='right'){
@@ -430,7 +431,7 @@ export function useDesktopGestures(options:Options) {
   function twoFinger(c:Contact) {
     const s=c.second!, o=opt.current
     const mid=midpoint(c.last,s.last)
-    const zoom=Math.min(5,Math.max(1,s.zoom*distance(c.last,s.last)/s.distance))
+    const zoom=Math.min(o.maxZoom??5,Math.max(1,s.zoom*distance(c.last,s.last)/s.distance))
     o.view(zoom,{
       x:s.anchor.x-(s.offset.x+mid.x-c.start.x)/(o.width*zoom),
       y:s.anchor.y-(s.offset.y+mid.y-c.start.y)/(o.height*zoom),
@@ -567,7 +568,10 @@ export function useDesktopGestures(options:Options) {
           const r=picture(c.target)
           if(p.x>=r.left&&p.x<=r.right&&p.y>=r.top&&p.y<=r.bottom){
             const target=relative(p,c.target)
-            if(o.aimOnly&&e.pointerType==='touch'){
+            if(o.taskPad){
+              o.move(target)
+              if(o.live&&o.fresh()&&o.send('position'))o.onAim?.()
+            }else if(o.aimOnly&&e.pointerType==='touch'){
               const prev=lastTap.current
               const isDouble=e.timeStamp-prev.time<280&&Math.hypot(p.x-prev.x,p.y-prev.y)<28
               if(isDouble){

@@ -273,7 +273,7 @@ export const ACTION_DEFS: ActionDef[] = [
   {
     type: 'human_approval', label: '远程人工协助 / 截图反馈', category: 'human_pool',
     accent: 'fuchsia', presentation: 'action',
-    desc: '截取指定屏幕区域/窗口推送给手机客户端，人工回复内容后自动反写进目标输入框或点击回传坐标！',
+    desc: '手机接管屏幕、处理登录验证、回复文字、点图或审批。可在交还电脑时复查结果。',
     defaultParams: {
       title: '请查看截图并反馈内容',
       prompt: '请查看截图并在手机端回复内容（验证码/核对值/审批意见），提交后服务端将自动填入并继续',

@@ -84,14 +84,15 @@ class DesktopClientTests(unittest.TestCase):
             items = dict(entry._menu_items(False, False))
             self.assertNotIn(entry.ID_RELAUNCH_ADMIN, items)
             self.assertNotIn(entry.ID_CHECK_UPDATE, items)
-            self.assertNotIn("Alt+Space", items[entry.ID_OPEN_SPOTLIGHT])
+            self.assertNotIn(entry.ID_OPEN_SPOTLIGHT, items)
+            self.assertNotIn("Alt+Space", items[entry.ID_OPEN_RUNO])
             self.assertIn(entry.ID_STOP_ALL, items)
             self.assertIn(entry.ID_EXIT, items)
         with patch.object(entry, "IS_FROZEN", True), patch.object(entry, "is_running_as_admin", return_value=False):
             items = dict(entry._menu_items(True, True))
             self.assertIn(entry.ID_RELAUNCH_ADMIN, items)
             self.assertIn(entry.ID_CHECK_UPDATE, items)
-            self.assertIn("Alt+Space", items[entry.ID_OPEN_SPOTLIGHT])
+            self.assertIn("Alt+Space", items[entry.ID_OPEN_RUNO])
 
     @unittest.skipUnless(sys.platform == "win32", "Windows tray")
     def test_launcher_routes_to_tray_and_only_stops_its_own_process(self):

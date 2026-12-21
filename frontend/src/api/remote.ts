@@ -25,6 +25,10 @@ export interface ShareStatus {
   pending_pairs?: PendingPairInfo[]
   pair_defaults?: Pick<ShareStatus, 'direct' | 'keyboard' | 'shortcuts' | 'clipboard'>
 }
+export const routeTakeover = (runId:string, ticket:string, onPC:boolean) =>
+  req<{ok:boolean}>(`/api/remote/local/takeover/${encodeURIComponent(runId)}/${encodeURIComponent(ticket)}?local=${onPC}`,
+    {method:'POST',headers:local,signal:AbortSignal.timeout(10000)})
+
 export const localShare = (
   action?: 'invite'|'permissions'|'disconnect'|'revoke'|'approve_pair'|'reject_pair'|'revoke_device',
   keyboard=true,

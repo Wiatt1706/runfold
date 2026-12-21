@@ -21,6 +21,7 @@ const basic=['esc','tab','backspace','enter']
 const symbols="-=[]\\;',./`"
 const printable=(key:string)=>/^[a-z0-9]$/i.test(key)||(key.length===1&&symbols.includes(key))
 type Props={
+  numeric?:boolean
   field:RefObject<HTMLInputElement>
   shortcuts:boolean
   batchText:boolean
@@ -35,7 +36,7 @@ type Props={
 }
 
 export function DesktopKeyboard({
-  field,shortcuts,batchText,fileTransfer,beforePaste,
+  field,shortcuts,batchText,fileTransfer,beforePaste,numeric,
   text,ready,close,send,onFastPaste,onPickFiles,
 }:Props) {
   const {draft,composing,sending}=text
@@ -145,7 +146,7 @@ export function DesktopKeyboard({
       {shortcuts?<button aria-label="更多按键" aria-pressed={more} onClick={()=>{setMore(!more);setPhrases(false);focus()}}><Grid2X2 size={17}/></button>:
         <button aria-label="回车" onClick={()=>stroke('enter')}><CornerDownLeft size={17}/></button>}
     </div>
-      <input ref={field} className="rf-type-input" autoComplete="off" autoCapitalize="off" autoCorrect="off"
+      <input ref={field} className="rf-type-input" inputMode={numeric?'numeric':'text'} autoComplete="off" autoCapitalize="off" autoCorrect="off"
         spellCheck={false} enterKeyHint="enter" aria-label="电脑输入"
         value={armed?'':draft}
         onPaste={e=>{

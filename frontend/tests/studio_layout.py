@@ -360,6 +360,46 @@ def check():
                 "/api/runs": [run], "/api/runs/test": run,
                 "/api/runs/stats": {"active_runs": active_runs}, "/api/health": {},
             }
+            if url.path == "/api/workflows/from-trace" and request.method == "POST":
+                body = request.post_data_json
+                created = dict(
+                    id="wf_trace_1", name=body["name"], description=body.get("description", ""),
+                    steps=body.get("steps", []), script_code=body.get("script_code", ""),
+                    variables=body.get("variables", {}), category="自定义", tags=[], mode="steps",
+                    settings={"default_delay_ms": 120}, last_run_status=None,
+                )
+                return request_route.fulfill(json={
+                    "workflow": created,
+                    "version": {"id": "ver_1", "version_number": 1},
+                    "schedule": {"id": "sch_1", "cron_expr": "0 9 * * *"} if body.get("schedule_preset") == "daily_9" else None,
+                    "zero_ai": True,
+                    "deterministic_steps": 2,
+                })
+            if url.path == "/api/workflows/architect" and request.post_data_json["prompt"] == "查一下订单 ORD-991":
+                result = dict(
+                    fixtures[url.path],
+                    reply="已帮你在网页查好订单 ORD-991。",
+                    execution=dict(
+                        success=True, summary="已查好", steps_used=2, tokens_used=320,
+                        cache_hit=False, needs_review=False, structure_only_steps=2,
+                        vision_frames_used=0, timings={}, action_trace=[], data={},
+                    ),
+                    persist_suggestion=dict(
+                        name="每日查询订单",
+                        description="已自动转为 2 步确定性任务（后续 0 费用复跑）",
+                        trace_id="exec_demo_1",
+                        deterministic_steps=2,
+                        zero_ai=True,
+                        inputs=[dict(name="order_no", label="订单号", default="ORD-991")],
+                        variables=dict(order_no="ORD-991"),
+                        summary_steps=["填写「订单号」并回车", "点击「查询」"],
+                        steps=[],
+                        script_code="ctx.web.goto('https://orders.example.com')",
+                    ),
+                )
+                events = [dict(type="delta", text=result["reply"]), dict(type="result", result=result)]
+                return request_route.fulfill(content_type="application/x-ndjson",
+                                             body="\n".join(json.dumps(event) for event in events))
             if url.path == "/api/workflows/architect" and request.post_data_json["prompt"] == "展示同步结果":
                 assert request.post_data_json["stream"]
                 reply = ("## 同步结果\n\n已写入 **12 条订单**。\n\n"
@@ -394,10 +434,11 @@ def check():
                 page.screenshot(path=str(Path(os.environ["RUNFOLD_TEST_PREVIEW"])/(name+".png")))
         composer=page.get_by_role("textbox", name="描述流程")
         send=page.get_by_role("button",name="发送",exact=True)
-        page.get_by_text("还没有流程", exact=True).wait_for()
+        page.get_by_text("还没有已保存的任务", exact=True).wait_for()
+        page.get_by_role("button", name="演示录制", exact=True).wait_for()
         for width in (320, 390, 768, 1280):
             page.set_viewport_size({"width":width,"height":800})
-            assert page.locator(".home-surface, .composer, .voice-tools, .home-actions button").evaluate_all(
+            assert page.locator(".home-surface, .composer, .voice-tools").evaluate_all(
                 "els => els.every(el => el.scrollWidth <= el.clientWidth + 1)"
             ), width
             page.get_by_role("button", name="模型设置", exact=True).click(trial=True)
@@ -426,6 +467,19 @@ def check():
         click("新对话")
         assert send.is_disabled()
         check_chat(page, click, preview)
+        composer.fill("查一下订单 ORD-991")
+        send.click()
+        page.get_by_text("可 0 费用自动复跑", exact=True).wait_for()
+        page.get_by_text("填写「订单号」并回车", exact=True).wait_for()
+        click("每天 09:00")
+        with page.expect_request("**/api/workflows/from-trace") as saved_req:
+            click("一键存为自动任务")
+        assert saved_req.value.post_data_json["trace_id"] == "exec_demo_1"
+        assert saved_req.value.post_data_json["schedule_preset"] == "daily_9"
+        assert saved_req.value.post_data_json["variables"]["order_no"] == "ORD-991"
+        page.get_by_text("已存为自动任务「每日查询订单」", exact=True).wait_for()
+        page.get_by_role("button", name="立即再跑一次", exact=True).wait_for()
+        click("新对话")
         click("收起导航")
         if os.getenv("RUNFOLD_TEST_PREVIEW"):
             page.set_viewport_size({"width":1280,"height":720})
@@ -736,6 +790,7 @@ def check():
         page.get_by_role("textbox", name="Describe a task").fill("Hello")
         click("Send")
         page.get_by_text("Welcome to Runfold").wait_for()
+        click("More tools")
         click("Schedules")
         click("Home")
         page.get_by_text("Welcome to Runfold").wait_for()

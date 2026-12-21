@@ -76,7 +76,32 @@ export async function requestAlertPermissions(): Promise<{ granted: boolean; cha
   return { granted: false, channel: 'audio_only' }
 }
 
-export async function triggerUrgentNotification(title: string, body: string): Promise<void> {
+type ApprovalTarget = {hostId:string; approvalId:string}
+const tap = 'runfold:approval-tap'
+
+export function onApprovalTap(open: (target:ApprovalTarget)=>void) {
+  let alive = true
+  const receive = (data?: ApprovalTarget) => {
+    if (alive && typeof data?.hostId === 'string' && typeof data.approvalId === 'string') open(data)
+  }
+  const message = (e:MessageEvent) => {
+    if (e.source && e.source === navigator.serviceWorker.controller && e.data?.type === tap) receive(e.data.target)
+  }
+  const local = (e:Event) => receive((e as CustomEvent).detail)
+  const notifications = isCapacitorNative() && (window as any).Capacitor?.Plugins?.LocalNotifications
+  const listener = notifications && notifications.addListener('localNotificationActionPerformed',
+    (event:{notification:{extra?:ApprovalTarget}}) => receive(event.notification.extra))
+  navigator.serviceWorker?.addEventListener('message',message)
+  window.addEventListener(tap,local)
+  return () => {
+    alive = false
+    if (listener) void Promise.resolve(listener).then(handle=>handle.remove()).catch(()=>{})
+    navigator.serviceWorker?.removeEventListener('message',message)
+    window.removeEventListener(tap,local)
+  }
+}
+
+export async function triggerUrgentNotification(title: string, body: string, target?:ApprovalTarget): Promise<void> {
   // 1. Vibration + crisp sound chime
   try {
     navigator.vibrate?.([180, 80, 220, 80, 180])
@@ -93,6 +118,7 @@ export async function triggerUrgentNotification(title: string, body: string): Pr
             id: Math.floor(Date.now() % 1000000),
             title,
             body,
+            extra: target,
             schedule: { at: new Date(Date.now() + 100) },
           },
         ],
@@ -108,11 +134,16 @@ export async function triggerUrgentNotification(title: string, body: string): Pr
       if (reg && reg.showNotification) {
         await reg.showNotification(title, {
           body,
+          data: target,
           icon: new URL('./icon.svg', location.href).href,
           requireInteraction: true,
         })
       } else {
-        new Notification(title, { body, icon: new URL('./icon.svg', location.href).href })
+        const notification = new Notification(title, { body, icon: new URL('./icon.svg', location.href).href })
+        notification.onclick = () => {
+          window.focus()
+          if (target) window.dispatchEvent(new CustomEvent(tap,{detail:target}))
+        }
       }
     } catch {}
   }

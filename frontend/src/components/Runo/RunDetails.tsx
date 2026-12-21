@@ -16,6 +16,7 @@ function Approval({ item, refresh }: { item: ApprovalItem; refresh: () => void }
   const kind = item.approval_type
   const marking = kind === 'click_point'
   const takeover = kind === 'remote_takeover'
+  const resume = item.image_meta?.takeover?.resume
   const ready = marking ? !!point : kind === 'confirm' || takeover || !!text.trim()
   const file = item.screenshot_filename
   async function submit(approved: boolean) {
@@ -42,7 +43,7 @@ function Approval({ item, refresh }: { item: ApprovalItem; refresh: () => void }
       {point && <span style={{ left: point.x * 100 + '%', top: point.y * 100 + '%' }}/>}
     </div>}
     {marking && <p>{file ? '请在截图上标记位置。提交后流程可能自动点击该位置。' : '没有可标记的截图，请在工作台检查任务。'}</p>}
-    {takeover && <p>请先在电脑或已配对的手机上完成操作，再继续。</p>}
+    {takeover && <p>请在电脑或已配对的手机上处理。{resume==='auto' && '检测通过后自动继续。'}</p>}
     {kind === 'text_input' && <input className="rn-field" aria-label="回复内容" placeholder="输入回复" autoComplete="off"
       value={text} onChange={e => setText(e.target.value)} disabled={busy}/>}
     {kind === 'choice' && <div className="rn-options">{item.options.map(option =>
@@ -52,9 +53,9 @@ function Approval({ item, refresh }: { item: ApprovalItem; refresh: () => void }
     {error && <p role="alert">{error}</p>}
     <div className="rn-actions">
       <button disabled={busy} className="rn-danger" onClick={() => void submit(false)}>拒绝</button>
-      <button disabled={busy || !ready} className="rn-primary" onClick={() => void submit(true)}>
-        <Check/>{takeover ? '已处理，继续运行' : '确认提交'}
-      </button>
+      {resume!=='auto' && <button disabled={busy || !ready} className="rn-primary" onClick={() => void submit(true)}>
+        <Check/>{resume==='verify' ? '已处理，开始复查' : takeover ? '已处理，继续运行' : '确认提交'}
+      </button>}
     </div>
   </div>
 }

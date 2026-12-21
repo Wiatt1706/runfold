@@ -3,6 +3,7 @@ import { Check, Code2, List, Loader2 } from 'lucide-react'
 import { api, type WorkflowProposal } from '../../api/client'
 import { t } from '../../locale'
 import type { WorkflowStep } from '../../types'
+import { UsageBadge } from '../ui/UsageBadge'
 
 function ProposalSource({ steps }: { steps: WorkflowStep[] }) {
   const [view, setView] = useState<'steps' | 'code'>()
@@ -49,11 +50,12 @@ export function ProposalPreview({ result, busy, running, locked, apply, close, c
   close: () => void
   children: ReactNode
 }) {
-  const { reply, proposal, report } = result
+  const { reply, proposal, report, usage } = result
   return <>
     <div className="ops-body scroll space-y-3">
       {report?.summary && <p>{report.summary}</p>}
       <p className="note info">{reply || t('没有建议修改。', 'No changes suggested.')}</p>
+      {usage && <UsageBadge usage={usage} showZero />}
       {proposal && <>
         <div className="bar">
           <strong>{t('当前草稿 → AI 建议', 'Current draft → AI proposal')}</strong>

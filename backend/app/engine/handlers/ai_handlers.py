@@ -87,6 +87,7 @@ def handle_ai_agent(
         allow_human_fallback=bool(p.get("allow_human_fallback", True)),
         allow_pool_access=bool(p.get("allow_pool_access", True)),
         use_skill_cache=bool(p.get("use_skill_cache", True)),
+        vision_mode=str(p.get("vision_mode") or "always"),
         model=str(p.get("model", "")),
         window_title=str(p.get("window_title", "")),
         log_fn=lambda msg, lvl="info": log_fn(msg, lvl, step.id, step.name),

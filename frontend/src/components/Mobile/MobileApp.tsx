@@ -6,7 +6,7 @@ import {
 import { t } from '../../locale'
 import { clientRoute } from '../../runtime'
 import type { ActiveRunInfo, ApprovalItem } from '../../types'
-import { requestAlertPermissions, triggerUrgentNotification } from '../../utils/mobileNotify'
+import { onApprovalTap, requestAlertPermissions, triggerUrgentNotification } from '../../utils/mobileNotify'
 import { RunfoldIcon } from '../ui/BrandIcons'
 import { ConsoleHome, deviceStatus, pendingCount } from './ConsoleHome'
 import { DevicePin } from './DevicePin'
@@ -62,7 +62,10 @@ export function MobileApp() {
     if (browser) setBrowserPin(browser.pin)
   }
 
+  // A notification tap is a one-shot intent. Never restore it from browser history.
+  const intent = useRef<DevicePage | null>(null)
   function navigate(next: DevicePage | null) {
+    intent.current = next?.tab === 'approvals' && next.focus?.startsWith('approval:') ? next : null
     const wasDetail = !!(page?.poolId || page?.workflowId)
     const detail = !!(next?.poolId || next?.workflowId)
     const push = next && (!page || (detail && !wasDetail))
@@ -78,6 +81,7 @@ export function MobileApp() {
   // replaces the device view so a second Back always reaches the console.
   useEffect(() => {
     const restore = () => {
+      intent.current = null
       const next = pageFromHistory(hosts)
       setToast(null)
       setPage(next)
@@ -92,13 +96,29 @@ export function MobileApp() {
   const alert = useCallback<DeviceAlert>((source, type, data) => {
     const title = type === 'assist_created' ? t('协助请求','Help requested') : data.title || t('待审批','Approval')
     const message = source.name + ' · ' + title
-    void triggerUrgentNotification(message, data.message || data.prompt || t('流程正在等待处理','Waiting for a decision'))
+    void triggerUrgentNotification(message, data.message || data.prompt || t('流程正在等待处理','Waiting for a decision'),
+      type === 'approval_created' && data.id ? {hostId:source.id,approvalId:data.id} : undefined)
     showToast(message)
   }, [showToast])
   const {devices, refresh} = useMobileSync(hosts, page, !!remote, alert)
   const device = (host && devices[host.id]) || initialDevice
   const online = device.status === 'online'
   const locked = device.status === 'locked'
+  useEffect(() => onApprovalTap(({hostId,approvalId}) => {
+    if (!remote && hosts.some(h=>h.id===hostId)) navigate({id:hostId,tab:'approvals',focus:'approval:'+approvalId})
+  }),[hosts,page,remote])
+  useEffect(() => {
+    if (!page || intent.current !== page) return
+    if (remote || device.status === 'offline' || locked) {
+      intent.current = null
+      return
+    }
+    if (!online || !device.approvals) return
+    intent.current = null
+    const approval = device.approvals.find(item => 'approval:'+item.id === page.focus)
+    if (approval?.status === 'pending' && approval.approval_type === 'remote_takeover'
+        && !approval.image_meta?.local && approval.image_meta?.allow_takeover !== false) setRemote({approval})
+  },[device.approvals,device.status,online,locked,page,remote])
   const outlines = useMemo(() => new PageCache<Outline>(6), [host, locked])
   const [search, setSearch] = useState('')
   useLayoutEffect(() => setSearch(''), [host, locked])
@@ -179,9 +199,9 @@ export function MobileApp() {
         else connections.pair(host.baseUrl, host.name)
       }}
       exit={() => setRemote(null)}
-      onResolved={ok => {
+      onResolved={(ok,message) => {
         void refresh(host.id)
-        showToast(ok ? t('已完成接管，电脑将继续执行', 'Resumed on computer') : t('已拒绝并通知电脑', 'Rejected'), ok)
+        showToast(message || (ok ? t('已完成接管，电脑将继续执行', 'Resumed on computer') : t('已拒绝并通知电脑', 'Rejected')), ok)
       }}
       paused={() => {setRemote(null); showToast(t('已申请接管，等待当前动作结束','Takeover requested'))}}/>}
     <header className="mc-header">

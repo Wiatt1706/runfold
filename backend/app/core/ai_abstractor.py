@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Callable, Optional
 
-from app.core.ai_bridge import AIBridge
+from app.core.ai_bridge import AIBridge, safe_usage_summary
 from app.core.ai_tools import ABSTRACT_TOOLS, ArchitectToolkit, serialize_artifacts
 from app.core.code_sync import steps_to_python
 from app.models import WorkflowStep
@@ -91,18 +91,19 @@ def abstract_workflow_with_ai(
         {"role": "user", "content": user_msg},
     ]
     kit = ArchitectToolkit(allow_mutations=allow_mutations, has_bound_workflow=True, tools=ABSTRACT_TOOLS)
+    bridge: Optional[AIBridge] = None
     if tool_loop_fn is not None:
-        loop_res = tool_loop_fn(messages, kit.tools, kit.execute, max_rounds=8)
+        loop_res = tool_loop_fn(messages, kit.tools, kit.execute, max_rounds=12)
     else:
         bridge = ask_bridge or AIBridge()
         loop_res = bridge.run_tool_loop(
             messages,
             kit.tools,
             kit.execute,
-            max_rounds=8,
+            max_rounds=12,
             temperature=0.15,
-            timeout_sec=120.0,
-            max_tokens=3200,
+            timeout_sec=150.0,
+            max_tokens=6000,
         )
 
     workflow_payload: dict[str, Any] | None = None
@@ -114,12 +115,18 @@ def abstract_workflow_with_ai(
             "apply_mode": cw.get("apply_mode", "replace_current"),
             "steps": [s.model_dump() for s in cw["steps"]],
             "script_code": cw["script_code"],
+            **({"variables": cw["variables"]} if cw.get("variables") is not None else {}),
+            **({"inputs": cw["inputs"]} if cw.get("inputs") is not None else {}),
+            **({"outputs": cw["outputs"]} if cw.get("outputs") is not None else {}),
+            **({"settings": cw["settings"]} if cw.get("settings") is not None else {}),
         }
 
+    usage = safe_usage_summary(bridge, loop_res)
     return {
         "reply": str(loop_res.get("content") or "").strip() or "已完成录制清洗与抽象优化。",
         "original_count": len(steps),
         "cleaned_count": len(cleaned),
         "workflow": workflow_payload,
         "artifacts": serialize_artifacts(kit),
+        "usage": usage,
     }

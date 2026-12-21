@@ -25,7 +25,12 @@ def _extract_refs(obj: Any) -> list[str]:
     return refs
 
 
-def diagnose_workflow(wf: Workflow | WorkflowCreate, workflow_id: str = "") -> dict[str, Any]:
+def diagnose_workflow(
+    wf: Workflow | WorkflowCreate,
+    workflow_id: str = "",
+    *,
+    db_override: Any = None,
+) -> dict[str, Any]:
     """
     JetBrains IDEA-style Pre-Flight Static Analyzer for AutoForge workflows.
     Detects broken selectors, missing templates/pools/secrets, Python syntax errors,
@@ -45,10 +50,11 @@ def diagnose_workflow(wf: Workflow | WorkflowCreate, workflow_id: str = "") -> d
             }
         )
 
-    global_vars, secrets_map = db.get_all_vars_and_secrets()
-    pools_by_name = {key: p for p in db.list_pools() for key in (p["name"], p.get("id")) if key}
-    wf_ids = {w.id for w in db.list_workflows()}
-    cfg = db.get_global_config()
+    store = db_override or db
+    global_vars, secrets_map = store.get_all_vars_and_secrets()
+    pools_by_name = {key: p for p in store.list_pools() for key in (p["name"], p.get("id")) if key}
+    wf_ids = {w.id for w in store.list_workflows()}
+    cfg = store.get_global_config()
 
     defined_vars: set[str] = set(global_vars.keys()) | set((wf.variables or {}).keys()) | {"loop_index"}
 
@@ -254,7 +260,7 @@ def diagnose_workflow(wf: Workflow | WorkflowCreate, workflow_id: str = "") -> d
                             if cur_wid in visited_wfs:
                                 continue
                             visited_wfs.add(cur_wid)
-                            sub_obj = db.get_workflow(cur_wid)
+                            sub_obj = store.get_workflow(cur_wid)
                             if sub_obj:
                                 def _collect_calls(st_list: list[WorkflowStep]) -> None:
                                     for st_item in st_list:
@@ -272,7 +278,7 @@ def diagnose_workflow(wf: Workflow | WorkflowCreate, workflow_id: str = "") -> d
 
                     # 传参与子流程输入契约是否匹配
                     if sub_id and sub_id in wf_ids:
-                        sub_obj = db.get_workflow(sub_id)
+                        sub_obj = store.get_workflow(sub_id)
                         declared = list(getattr(sub_obj, "inputs", None) or []) if sub_obj else []
                         if sub_obj and declared:
                             raw_args = p.get("variables")

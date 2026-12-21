@@ -405,6 +405,20 @@ class DesktopAccess:
         for sess in sessions:
             sess.end()
 
+    def finish_takeover(self) -> bool:
+        """Close an idle controller without cutting a drag or a text batch short."""
+        with self.lock:
+            sessions = list(self._sessions.values())
+            if self._legacy_session is not None:
+                sessions.append(self._legacy_session)
+            for session in sessions:
+                with session.pointer.lock:
+                    if (session.pointer.held or session.pointer.held_mods or session.text_task
+                            or session.unavailable):
+                        return False
+            self.disconnect()
+            return True
+
     def revoke(self) -> None:
         with self.lock:
             self._key = ""

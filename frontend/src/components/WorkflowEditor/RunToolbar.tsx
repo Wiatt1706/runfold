@@ -1,4 +1,4 @@
-import { checkRun } from '../../api/remote'
+import { checkRun, routeTakeover } from '../../api/remote'
 import { useEffect, useState } from 'react'
 import {
   AlertCircle, CheckCircle2, CircleDot, Clock3, Crosshair, Hourglass, LocateFixed, Pause,
@@ -74,9 +74,11 @@ export function RunToolbar({ run, follow, setFollow, openApprovals, onOpenLogs, 
   const reason = run.paused_reason
   const error = reason === 'error'
   const assist = run.assistance
+  const phone = reason === 'approval' && run.phone_task
   const approval = reason === 'approval' || !!assist
   const canSkip = error || reason === 'breakpoint' || reason === 'step_over'
-  const status = assist ? tr('等待协助','Assistance') : error ? tr('执行出错', 'Failed') : approval ? tr('等待审批', 'Approval pending')
+  const status = phone ? phone.local ? tr('电脑处理中','On PC') : phone.connected ? tr('手机正在操作','On phone') : tr('等待手机处理','Waiting for phone')
+    : assist ? tr('等待协助','Assistance') : error ? tr('执行出错', 'Failed') : approval ? tr('等待审批', 'Approval pending')
     : reason === 'human_intervention' ? tr('人工介入', 'Manual input')
     : reason === 'breakpoint' ? tr('断点暂停', 'Breakpoint')
     : reason === 'step_over' ? tr('单步暂停', 'Stepping')
@@ -141,7 +143,16 @@ export function RunToolbar({ run, follow, setFollow, openApprovals, onOpenLogs, 
           <span className="mx-1 h-4 border-l border-slate-300/80" />
           {assist && <Button size="xs" variant="brand" disabled={blocked} onClick={()=>send(()=>checkRun(run))}>
             {assist.retry?'确认重试':'处理后复查'}</Button>}
-          {approval && !assist && <Button size="xs" variant="brand" onClick={async () => {
+          {phone && <Button size="xs" variant="outline" disabled={blocked}
+            onClick={()=>send(id=>routeTakeover(id,phone.id,!phone.local))}>
+            {phone.local?tr('交回手机','Return to phone'):tr('我在电脑处理','Handle on PC')}
+          </Button>}
+          {phone && phone.local && phone.resume!=='auto' && <Button size="xs" variant="brand" disabled={blocked}
+            onClick={()=>send(async ()=>{
+              const result = await api.resolveApproval(phone.id,{approved:true,text:'remote_takeover_done'})
+              return {ok:result.status==='approved'}
+            })}>{phone.resume==='verify'?tr('处理后复查','Verify'):tr('已处理，继续','Done, resume')}</Button>}
+          {approval && !assist && !phone && <Button size="xs" variant="brand" onClick={async () => {
             if (!dirty || await save()) openApprovals()
           }}>{tr('查看审批', 'Review')}</Button>}
           {!approval && (error

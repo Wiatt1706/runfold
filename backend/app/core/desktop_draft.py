@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from app.core.ai_bridge import empty_usage_summary
 from app.core.code_sync import steps_to_python
 from app.database import db
 from app.models import WorkflowStep
@@ -49,6 +50,7 @@ def desktop_draft(prompt: str, model_role: str) -> dict | None:
             "apply_mode": "create_new",
         },
         "artifacts": {"created_tables": [], "updated_tables": [], "created_workflows": [],
-                      "created_schedules": [], "planned_schedules": []},
+                      "created_schedules": [], "updated_schedules": [], "planned_schedules": []},
         "tool_trace": [],
+        "usage": empty_usage_summary(),
     }

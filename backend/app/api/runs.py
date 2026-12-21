@@ -43,7 +43,8 @@ def mobile_snapshot(response: Response, view: Literal["approvals", "workers", "p
     fields = ("run_id", "workflow_id", "workflow_name", "lane", "paused", "paused_reason",
               "current_step_name", "current_step_id", "assistance", "step_index", "step_total",
               "waiting", "elapsed_sec", "version_id", "version_number")
-    stats["active_runs"] = [{k: run[k] for k in fields if k in run} for run in runner.active_runs_info()]
+    active_runs = runner.active_runs_info()
+    stats["active_runs"] = [{k: run[k] for k in fields if k in run} for run in active_runs]
     result = {"stats": stats}
     if view == "approvals" and summary:
         # Other computers only need the inbox index, never screenshots or prior answers.
@@ -52,12 +53,16 @@ def mobile_snapshot(response: Response, view: Literal["approvals", "workers", "p
             for item in db.list_approvals(status="pending", limit=60)
         ]
     elif view == "approvals":
+        local_tickets = {task["id"] for run in active_runs
+                         if (task := run.get("phone_task")) and task.get("local")}
         # History only displays the title, time and response. Avoid returning
         # previous screenshots, image metadata or input values from other steps.
         history = 0
         approvals = []
         for item in db.list_approvals(limit=60):
             if item["status"] == "pending":
+                if item["id"] in local_tickets:
+                    item["image_meta"]["local"] = True
                 approvals.append(item)
             elif history < 15:
                 history += 1
