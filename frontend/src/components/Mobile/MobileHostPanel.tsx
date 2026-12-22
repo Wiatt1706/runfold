@@ -23,6 +23,11 @@ export function MobileHostPanel({
   const [permanentTrust, setPermanentTrust] = useState(true)
   const [advancedOpen, setAdvancedOpen] = useState(!host.identity.relayUrl)
   const [styleOpen, setStyleOpen] = useState(false)
+  const status = !host.hosting
+    ? t('开启后电脑中控画布可实时查看并操控此手机', 'Enable so Runfold PC Canvas can view & control this phone')
+    : host.relayConnected
+      ? t('已上线，电脑输入下方 9 位码即可直连操控', 'Online — connect from PC using the 9-digit code')
+      : host.relayError ? t('本机尚未上线', 'Device offline') : t('正在连接云中继…', 'Connecting to relay…')
 
   async function copy(key: string, val: string) {
     try {
@@ -50,11 +55,7 @@ export function MobileHostPanel({
             <DeviceIdentityBadge logo={host.identity.logo} color={host.identity.color} size={34} />
             <div>
               <h2 className="text-[15px] font-semibold text-[#1d1d1f] tracking-[-0.01em]">{t('允许电脑连接本机', 'Allow PC Remote Control')}</h2>
-              <p className="text-[11.5px] text-[#6e6e73]">
-                {host.hosting
-                  ? (host.relayConnected ? t('已上线，电脑输入下方 9 位码即可直连操控', 'Online — connect from PC using the 9-digit code') : t('正在连接云中继…', 'Connecting to relay…'))
-                  : t('开启后电脑中控画布可实时查看并操控此手机', 'Enable so Runfold PC Canvas can view & control this phone')}
-              </p>
+              <p role="status" className="text-[11.5px] text-[#6e6e73]">{status}</p>
             </div>
           </div>
           <button
@@ -170,6 +171,18 @@ export function MobileHostPanel({
               </div>
             </div>
 
+            {host.relayConnected && host.publicShareUrl && (
+              <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-[#6e6e73]">{t('中控画布连接地址', 'Control Canvas address')}</div>
+                  <div className="break-all select-all font-mono text-[11.5px]">{host.publicShareUrl}</div>
+                </div>
+                <button type="button" className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500"
+                  aria-label={t('复制连接地址', 'Copy connection address')} onClick={() => void copy('address', host.publicShareUrl)}>
+                  {copied === 'address' ? <Check size={14} className="text-emerald-600" /> : <Copy size={14} />}
+                </button>
+              </div>
+            )}
             {host.hosting && typeof navigator.mediaDevices?.getDisplayMedia === 'function' && (
               <div className="flex items-center justify-between pt-2.5 border-t border-slate-100">
                 <span className="text-[11.5px] text-[#6e6e73]">
@@ -186,7 +199,21 @@ export function MobileHostPanel({
                 )}
               </div>
             )}
-            {host.relayError && <div className="text-[11.5px] text-red-600 bg-red-50 rounded-xl px-3 py-2">{host.relayError}</div>}
+            {host.relayError && (
+              <div role="alert" className="text-[11.5px] text-red-600 bg-red-50 rounded-xl px-3 py-2">
+                {host.relayError}
+                {host.registerNewDevice && (
+                  <button type="button" className="block mt-2 font-medium underline" onClick={() => {
+                    if (window.confirm(t(
+                      '将更换中继设备 ID，保留 9 位识别码和访问验证码。电脑需重新添加本机，原设备套餐不会自动迁移。确认继续？',
+                      'Change the relay device ID and keep the 9-digit code and PIN? Add this phone again on the PC. The previous plan will not transfer automatically.',
+                    ))) host.registerNewDevice?.()
+                  }}>
+                    {t('按新设备注册', 'Register as new device')}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Trusted Controllers List */}
@@ -295,8 +322,14 @@ export function MobileHostPanel({
                 <input
                   className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] font-mono text-xs text-[#1d1d1f] outline-none"
                   placeholder={t('云中继地址，如 wss://relay.example.com/ws/device', 'Cloud relay URL')}
-                  value={host.identity.relayUrl}
-                  onChange={e => host.updateIdentity({ relayUrl: e.target.value })}
+                  key={host.identity.relayUrl}
+                  defaultValue={host.identity.relayUrl}
+                  onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur() }}
+                  onBlur={e => {
+                    // Never send the saved secret to a partially typed domain.
+                    const relayUrl = e.currentTarget.value.trim()
+                    if (relayUrl !== host.identity.relayUrl) host.updateIdentity({ relayUrl })
+                  }}
                 />
                 <input
                   type="password"

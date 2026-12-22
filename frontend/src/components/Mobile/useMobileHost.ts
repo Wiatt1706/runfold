@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RemoteCursorInfo } from '../../types'
+import { connectHostRelay, relayEndpoint, type HostRelayState } from './mobileHostRelay'
 
 const STORAGE_KEY = 'runfold_mobile_host_identity_v1'
 const TRUSTED_KEY = 'runfold_mobile_host_trusted_v1'
@@ -120,24 +121,6 @@ function saveTrustedPeers(peers: MobileTrustedPeer[]) {
   } catch { /* ignore */ }
 }
 
-function wsToHttpBase(wsUrl: string): string {
-  const clean = wsUrl.trim().replace(/\/+$/, '').replace(/\/ws\/device$/, '')
-  if (clean.startsWith('wss://')) return 'https://' + clean.slice(6)
-  if (clean.startsWith('ws://')) return 'http://' + clean.slice(5)
-  if (clean.startsWith('http://') || clean.startsWith('https://')) return clean
-  return 'https://' + clean
-}
-
-function normalizeWsDeviceUrl(raw: string): string {
-  const s = raw.trim().replace(/\/+$/, '')
-  if (!s) return ''
-  let ws = s
-  if (ws.startsWith('https://')) ws = 'wss://' + ws.slice(8)
-  else if (ws.startsWith('http://')) ws = 'ws://' + ws.slice(7)
-  else if (!ws.startsWith('ws://') && !ws.startsWith('wss://')) ws = 'wss://' + ws
-  return ws.endsWith('/ws/device') ? ws : `${ws}/ws/device`
-}
-
 /**
  * Bidirectional Mobile Host Engine:
  * Registers this phone on Cloud Relay as a connectable Runfold Host (`mob_xxxx` + 9-digit code),
@@ -149,8 +132,7 @@ export function useMobileHost() {
   const [trusted, setTrusted] = useState<MobileTrustedPeer[]>(loadTrustedPeers)
   const [pendingPairs, setPendingPairs] = useState<MobilePendingPair[]>([])
   const [hosting, setHosting] = useState(false)
-  const [relayConnected, setRelayConnected] = useState(false)
-  const [relayError, setRelayError] = useState('')
+  const [relay, setRelay] = useState<HostRelayState>({ connected: false })
   const [activeSessions, setActiveSessions] = useState(0)
   const [remoteCursors, setRemoteCursors] = useState<RemoteCursorInfo[]>([])
   const [captureSource, setCaptureSource] = useState<'app' | 'screen'>('app')
@@ -172,7 +154,6 @@ export function useMobileHost() {
     closed: boolean
   }>>(new Map())
   const cursorsRef = useRef<Map<string, RemoteCursorInfo & { ts: number }>>(new Map())
-  const wsRef = useRef<WebSocket | null>(null)
   const mediaStreamRef = useRef<MediaStream | null>(null)
   const videoElRef = useRef<HTMLVideoElement | null>(null)
 
@@ -546,79 +527,13 @@ export function useMobileHost() {
   }, [dispatchMobileInput, renderMobileFrameJpeg, syncCursors, syncPendingState])
 
   useEffect(() => {
-    if (!hosting) {
-      wsRef.current?.close()
-      wsRef.current = null
-      setRelayConnected(false)
-      return
-    }
-    const wsDeviceBase = normalizeWsDeviceUrl(identity.relayUrl)
-    if (!wsDeviceBase) {
-      setRelayError('请先填写云中继地址，手机即可通过识别码被其他电脑或手机远程连接')
-      return
-    }
-    setRelayError('')
-    let dead = false
-    let pingTimer = 0
-    const qs = new URLSearchParams({
-      name: identity.deviceName,
-      kind: 'mobile',
-      code: identity.connectCode,
-      logo: identity.logo,
-      color: identity.color,
-    })
-    if (identity.relaySecret) qs.set('secret', identity.relaySecret)
-    const ws = new WebSocket(`${wsDeviceBase}/${encodeURIComponent(identity.deviceId)}?${qs.toString()}`)
-    wsRef.current = ws
+    setRelay({ connected: false })
+    if (!hosting) return
+    return connectHostRelay(identity, handleRelayedHttp, setRelay)
+  }, [hosting, identity, handleRelayedHttp])
 
-    ws.onmessage = async (ev) => {
-      if (dead) return
-      try {
-        const msg = JSON.parse(String(ev.data))
-        if (msg.type === 'registered') {
-          setRelayConnected(true)
-          setRelayError('')
-          pingTimer = window.setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) ws.send('{"type":"ping"}')
-          }, 25_000)
-        } else if (msg.type === 'http_req') {
-          const res = await handleRelayedHttp(msg)
-          let b64 = ''
-          if (res.body.byteLength) {
-            let bin = ''
-            for (let i = 0; i < res.body.byteLength; i++) bin += String.fromCharCode(res.body[i])
-            b64 = btoa(bin)
-          }
-          ws.send(JSON.stringify({
-            type: 'http_res',
-            req_id: msg.req_id,
-            status: res.status,
-            headers: res.headers,
-            body_b64: b64,
-          }))
-        }
-      } catch { /* ignore malformed */ }
-    }
-    ws.onclose = () => {
-      window.clearInterval(pingTimer)
-      if (!dead) {
-        setRelayConnected(false)
-        setRelayError('中继连接已断开，请检查地址与网络')
-      }
-    }
-    ws.onerror = () => {
-      if (!dead) setRelayError('无法连接到云中继')
-    }
-    return () => {
-      dead = true
-      window.clearInterval(pingTimer)
-      ws.close()
-    }
-  }, [hosting, identity.relayUrl, identity.relaySecret, identity.deviceId, identity.deviceName, identity.connectCode, identity.logo, identity.color, handleRelayedHttp])
-
-  const publicShareUrl = identity.relayUrl
-    ? `${wsToHttpBase(identity.relayUrl)}/d/${identity.deviceId}?name=${encodeURIComponent(identity.deviceName)}`
-    : ''
+  const publicBase = relayEndpoint(identity.relayUrl).replace(/^ws/, 'http').replace(/\/ws\/device$/, '')
+  const publicShareUrl = publicBase ? `${publicBase}/d/${identity.deviceId}` : ''
 
   return {
     identity,
@@ -629,8 +544,9 @@ export function useMobileHost() {
     revokeTrusted,
     hosting,
     setHosting,
-    relayConnected,
-    relayError,
+    relayConnected: relay.connected,
+    relayError: relay.error,
+    registerNewDevice: relay.tokenMismatch ? () => updateIdentity({ deviceId: `mob_${randomHex(4)}` }) : undefined,
     activeSessions,
     remoteCursors,
     captureSource,
