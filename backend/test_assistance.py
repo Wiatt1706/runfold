@@ -217,9 +217,25 @@ class RemoteTests(unittest.TestCase):
         self.enterContext(patch.object(overlay_ui, "_apply_google_light_glass"))
         self.enterContext(patch.object(overlay_ui, "_hud_stream", return_value=[]))
         def inspect():
-            controls = [c.cget("text") for c in root.winfo_children()]
-            self.assertIn("断开并撤销",controls)
-            self.assertTrue(any("主屏幕" in text for text in controls))
+            texts = []
+            stack = list(root.winfo_children())
+            while stack:
+                w = stack.pop()
+                try:
+                    t_val = w.cget("text")
+                    if t_val:
+                        texts.append(str(t_val))
+                except Exception:
+                    pass
+                if isinstance(w, tk.Canvas):
+                    for item in w.find_all():
+                        if w.type(item) == "text":
+                            texts.append(str(w.itemcget(item, "text")))
+                stack.extend(w.winfo_children())
+            self.assertIn("断开并撤销", texts)
+            self.assertIn("断开全部", texts)
+            self.assertTrue(any("主屏幕" in text for text in texts))
+            self.assertTrue(any("远端接入" in text for text in texts))
         self.enterContext(patch.object(root,"mainloop",side_effect=inspect))
         self.enterContext(patch.object(root,"after"))
         overlay_ui.main_hud_light("远程桌面","http://127.0.0.1","remote-desktop")

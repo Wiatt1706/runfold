@@ -13,6 +13,7 @@ from cryptography.fernet import Fernet
 
 from app.core.data_tables import ensure_table_schema
 from app.models import WorkflowCreate, WorkflowSettings, WorkflowStep, new_id
+from app.storage.fleet_repo import init_fleet_schema
 from app.storage.pool_claims import init_claim_schema
 from app.storage.schedule_schema import init_schedule_schema
 from app.storage.workflow_versions import init_workflow_version_schema
@@ -383,6 +384,7 @@ class StorageBackend:
             """)
             init_workflow_version_schema(conn)
             init_schedule_schema(conn)
+            init_fleet_schema(conn)
             row = conn.execute("SELECT value_text FROM global_config WHERE key = 'settings'").fetchone()
             if row:
                 data = json.loads(row["value_text"])

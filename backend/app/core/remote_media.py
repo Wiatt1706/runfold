@@ -39,6 +39,7 @@ from app.core.input_engine import (
     set_clipboard_text,
     user32,
 )
+from app.config import SERVER_PORT
 from app.core.overlay_tools import RuntimeHUDProcess
 from app.core.relay_client import relay_client
 from app.core.remote import DesktopUnavailable, Pointer, access
@@ -47,6 +48,69 @@ from app.core.runner import broadcaster, runner
 from app.database import db
 
 log = logging.getLogger(__name__)
+
+_shared_hud_lock = threading.Lock()
+_shared_hud: RuntimeHUDProcess | None = None
+_shared_hud_refs = 0
+
+
+def _hud_summary_payload() -> tuple[str, str]:
+    conns = access.active_connections()
+    count = max(1, len(conns))
+    names = [str(c.get("label") or "远程设备") for c in conns[:4]]
+    detail = json.dumps({"count": count, "devices": conns[:8]}, ensure_ascii=False)
+    label = f"{count} 台设备正在控制主屏幕"
+    return label, detail if names else json.dumps({"count": count, "devices": []}, ensure_ascii=False)
+
+
+def _acquire_remote_hud() -> RuntimeHUDProcess:
+    global _shared_hud, _shared_hud_refs
+    with _shared_hud_lock:
+        if _shared_hud is None or (getattr(_shared_hud, "proc", None) and _shared_hud.proc.poll() is not None):
+            _shared_hud = RuntimeHUDProcess("远程桌面", f"http://127.0.0.1:{SERVER_PORT}", "remote-desktop")
+            _shared_hud_refs = 0
+        _shared_hud_refs += 1
+        hud = _shared_hud
+    step_text, detail = _hud_summary_payload()
+    try:
+        hud.update(step_text, detail=detail)
+    except Exception:
+        pass
+    return hud
+
+
+def _sync_remote_hud() -> None:
+    with _shared_hud_lock:
+        hud = _shared_hud
+    if hud is None:
+        return
+    step_text, detail = _hud_summary_payload()
+    try:
+        hud.update(step_text, detail=detail)
+    except Exception:
+        pass
+
+
+def _release_remote_hud(hud: RuntimeHUDProcess | None) -> None:
+    global _shared_hud, _shared_hud_refs
+    if hud is None:
+        return
+    to_close: RuntimeHUDProcess | None = None
+    with _shared_hud_lock:
+        if _shared_hud is hud:
+            _shared_hud_refs = max(0, _shared_hud_refs - 1)
+            if _shared_hud_refs == 0:
+                to_close = _shared_hud
+                _shared_hud = None
+        else:
+            to_close = hud
+    if to_close is not None:
+        try:
+            to_close.close()
+        except Exception:
+            pass
+    else:
+        _sync_remote_hud()
 
 user32.OpenInputDesktop.restype = ctypes.c_void_p
 user32.CloseDesktop.argtypes = (ctypes.c_void_p,)
@@ -106,6 +170,8 @@ class Screen:
     dxgi = None
     dxgi_failed = False
     origin = (0, 0)
+    _shared_lock = threading.Lock()
+    _shared_cache: dict[tuple[int, int, int, int], tuple[float, int | None, np.ndarray]] = {}
 
     def _grab_dxgi_if_changed(
         self,
@@ -174,6 +240,15 @@ class Screen:
         return ox, oy, w, h
 
     def _capture_bgra_or_mss(self, ox: int, oy: int, w: int, h: int, last_seq: int | None = None) -> tuple[bool, int | None, np.ndarray | None]:
+        key = (ox, oy, w, h)
+        now = time.monotonic()
+        with Screen._shared_lock:
+            cached = Screen._shared_cache.get(key)
+            if cached and now - cached[0] < 0.032:
+                _, c_seq, c_frame = cached
+                if last_seq is not None and c_seq is not None and c_seq == last_seq:
+                    return False, c_seq, None
+                return True, c_seq, c_frame
         seq = None
         frame = None
         if self.handle is None:
@@ -184,6 +259,8 @@ class Screen:
             if not self.handle:
                 self.handle = mss.mss()
             frame = np.asarray(self.handle.grab({"left": ox, "top": oy, "width": w, "height": h}))
+        with Screen._shared_lock:
+            Screen._shared_cache[key] = (time.monotonic(), seq, frame)
         return True, seq, frame
 
     def read(self, size: tuple[int, int], limit: int) -> VideoFrame:
@@ -243,7 +320,14 @@ class Screen:
 
 class DesktopVideo(VideoStreamTrack):
     # Prefer reducing temporal detail to making the desktop unreadable.
-    PROFILES = {"clear": (2560, 30), "balanced": (1440, 20), "economy": (960, 12)}
+    PROFILES = {
+        "clear": (2560, 30),
+        "balanced": (1440, 20),
+        "economy": (960, 12),
+        "preview": (760, 10),
+        "thumb": (420, 5),
+        "micro": (240, 2),
+    }
 
     def __init__(self, session: "Session"):
         super().__init__()
@@ -295,6 +379,16 @@ class DesktopVideo(VideoStreamTrack):
 class Session:
     def __init__(self, key: str, pin: str, ice: list[dict]):
         self.key, self.pin = key, pin
+        self.session_id = secrets.token_hex(8)
+        dev_match = access.device_for_key(key)
+        self.binding = dev_match[0] if dev_match else ""
+        dev_info = dev_match[1] if dev_match else {}
+        self.peer_label = str(dev_info.get("label") or "远程设备")[:40]
+        self.peer_color = str(dev_info.get("color") or "#365ce5")
+        self.peer_logo = str(dev_info.get("logo") or "fold")
+        self.peer_kind = str(dev_info.get("device_kind") or "mobile")
+        self.trust_mode = str(dev_info.get("trust_mode") or "permanent")
+        self.control = bool(dev_info.get("control", True))
         self.loop = asyncio.get_running_loop()
         self.stream = None
         self.rtc_lost = False
@@ -305,7 +399,10 @@ class Session:
         self.monitor_index = 0
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RunfoldScreen")
         self.track = DesktopVideo(self)
-        self.pointer = Pointer(*self.size, keyboard=access.keyboard, shortcuts=access.shortcuts)
+        kb = bool(dev_info.get("keyboard", access.keyboard)) if dev_info else access.keyboard
+        sc = bool(dev_info.get("shortcuts", access.shortcuts)) if dev_info else access.shortcuts
+        cb = bool(dev_info.get("clipboard", access.clipboard)) if dev_info else access.clipboard
+        self.pointer = Pointer(*self.size, keyboard=kb and self.control, shortcuts=sc and self.control)
         self.local_until = 0.0
         self.local_guard = HumanInterventionGuard(self._local_input, lambda: False)
         self.text_ack = {"seq": -1, "status": "idle"}
@@ -313,7 +410,7 @@ class Session:
         self.text_stop = threading.Event()
         self.unavailable = False
         self.input_after = 0.0
-        self.clipboard = access.clipboard
+        self.clipboard = cb
         self.clipboard_task = None
         self.clipboard_baseline: int | None = None
         self.clipboard_seq = -1
@@ -339,11 +436,24 @@ class Session:
         self.heartbeat = 0.0
         self.last_alive = 0.0
         self.idle = False
+        self.paused = False
         self.local_pointer = False
         self.ready = asyncio.Event()
         self.done = asyncio.Event()
         self.pc.on("datachannel", self._channel)
         self.pc.on("connectionstatechange", self._state)
+
+    def apply_device_rights(self, dev: dict) -> None:
+        with self.pointer.lock:
+            self.control = bool(dev.get("control", True))
+            kb = bool(dev.get("keyboard", False)) and self.control
+            self.pointer.keyboard = kb
+            self.pointer.shortcuts = kb and bool(dev.get("shortcuts", False))
+            self.clipboard = bool(dev.get("clipboard", False))
+            self.trust_mode = str(dev.get("trust_mode") or self.trust_mode)
+            if not self.control:
+                self.pointer.interrupt()
+                self.text_stop.set()
 
     def _state(self):
         if self.pc.connectionState in ("failed", "closed"):
@@ -631,23 +741,61 @@ class Session:
             self.heartbeat = now
             self.last_alive = now
             self.idle = data.get("idle") is True
+            self.paused = data.get("paused") is True
             if data.get("local_pointer") is True:
                 self.local_pointer = True
+            ident = data.get("identity")
+            if isinstance(ident, dict):
+                if isinstance(ident.get("label"), str) and ident["label"].strip():
+                    self.peer_label = ident["label"].strip()[:40]
+                if isinstance(ident.get("color"), str) and len(ident["color"].strip()) == 7:
+                    self.peer_color = ident["color"].strip()
+                if isinstance(ident.get("logo"), str) and ident["logo"].strip():
+                    self.peer_logo = ident["logo"].strip()[:120]
+                if isinstance(ident.get("device_kind"), str) and ident["device_kind"] in ("desktop", "mobile", "web"):
+                    self.peer_kind = ident["device_kind"]
             if isinstance(data.get("mods"), list):
                 self.pointer.sync_mods(data["mods"])
             self.track.adapt(data)
             tb = data.get("turn_bytes_delta")
             if type(tb) is int and 0 < tb <= 64 * 1024 * 1024:
                 relay_client.report_turn_bytes(tb)
+        elif op == "cursor":
+            u, v = data.get("x"), data.get("y")
+            if all(type(c) in (float, int) and 0 <= c <= 1 for c in (u, v)):
+                access.update_cursor(
+                    self.session_id,
+                    binding=self.binding,
+                    label=self.peer_label,
+                    color=self.peer_color,
+                    logo=self.peer_logo,
+                    device_kind=self.peer_kind,
+                    x=u,
+                    y=v,
+                    clicking=bool(data.get("clicking")),
+                )
         elif op == "mod_up" and not motion:
             self.pointer.release_late(data)
         elif op == "clipboard" and not motion:
             if allowed and not self.pointer.held and not self.text_task:
                 self._clipboard(data)
         elif op == "text" and not motion:
-            self._text(data, allowed)
-        elif allowed and not self.text_task:
+            self._text(data, allowed and self.control)
+        elif allowed and self.control and not self.text_task:
             self.idle = False
+            u, v = data.get("x"), data.get("y")
+            if op in ("hover", "move", "position", "down", "up", "middle") and all(type(c) in (float, int) and 0 <= c <= 1 for c in (u, v)):
+                access.update_cursor(
+                    self.session_id,
+                    binding=self.binding,
+                    label=self.peer_label,
+                    color=self.peer_color,
+                    logo=self.peer_logo,
+                    device_kind=self.peer_kind,
+                    x=u,
+                    y=v,
+                    clicking=op in ("down", "middle") or bool(self.pointer.held),
+                )
             self.pointer.apply(data, motion)
         elif not motion:
             self.pointer.release_late(data)
@@ -655,9 +803,11 @@ class Session:
     def sample(self) -> dict:
         with self.pointer.lock:
             tick = int(time.monotonic() * 1000)
-            info = {"tick": tick, "keyboard": self.pointer.keyboard,
+            info = {"tick": tick, "control": bool(self.control), "keyboard": self.pointer.keyboard,
                     "shortcuts": self.pointer.shortcuts, "middle": True, "batch_text": True,
                     "smooth_scroll": True, "file_transfer": bool(self.clipboard),
+                    "trust_mode": self.trust_mode, "paused": bool(self.paused),
+                    "remote_cursors": access.active_cursors(self.session_id),
                     "monitors": len(self.monitors), "monitor": self.monitor_index,
                     "desktop_width": self.size[0], "desktop_height": self.size[1],
                     "local_busy": tick < self.local_until * 1000, "text_ack": self.text_ack,
@@ -719,7 +869,7 @@ class Session:
         try:
             await self.ready.wait()
             if not self.closed.is_set():
-                self.indicator = await asyncio.to_thread(RuntimeHUDProcess, "远程桌面", "http://127.0.0.1", "remote-desktop")
+                self.indicator = await asyncio.to_thread(_acquire_remote_hud)
                 self.local_guard.start()
                 self.local_guard.arm_grace(0)
             last_check = 0.0
@@ -728,7 +878,7 @@ class Session:
                 if now - last_check > 1:
                     last_check = now
                     config = await asyncio.to_thread(db.get_global_config)
-                    if self.pin != config.mobile_pin.strip():
+                    if self.pin and self.pin != config.mobile_pin.strip():
                         access.revoke()
                         break
                 if (not self.stream and not self.rtc_lost and self.command and self.command.readyState == "open"
@@ -748,7 +898,8 @@ class Session:
             if self.text_task:
                 await self.text_task
             if self.indicator:
-                self.indicator.close()
+                _release_remote_hud(self.indicator)
+                self.indicator = None
             try:
                 await self.pc.close()
                 await self.loop.run_in_executor(self.pool, self.screen.close)
@@ -763,12 +914,14 @@ class Session:
                 if no_more_sessions:
                     runner.release_remote(access.disconnect)
                     runner.release_remote(self.release)
-                broadcaster.emit("remote_changed", {"busy": not no_more_sessions})
+                _sync_remote_hud()
+                broadcaster.emit("remote_changed", access.remote_changed_payload())
                 self.done.set()
                 log.info("远程桌面会话已结束")
 
     def end(self):
         self.closed.set()
+        access.remove_cursor(self.session_id)
         self.pointer.close()
         if self.clipboard_meta_task and not self.clipboard_meta_task.done():
             self.clipboard_meta_task.cancel()

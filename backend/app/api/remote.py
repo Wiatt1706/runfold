@@ -29,43 +29,112 @@ log = logging.getLogger(__name__)
 
 
 def pin_required(request: Request) -> str:
-    pin = db.get_global_config().mobile_pin.strip()
+    cfg = db.get_global_config()
+    pin = (cfg.mobile_pin or "").strip()
     provided = request.headers.get("x-autoforge-pin", "")
-    if not pin or not hmac.compare_digest(pin.encode(), provided.encode()):
-        raise HTTPException(403, "请先设置并验证手机访问口令")
-    return pin
+    if pin and provided and hmac.compare_digest(pin.encode(), provided.encode()):
+        return pin
+    # Permanently or actively paired peers may authenticate directly via their persisted binding
+    # (every session & operation still requires cryptographic HMAC-SHA256 proof with the device key).
+    binding = (request.headers.get("x-runfold-binding") or "").strip()
+    if binding and access.has_binding(binding):
+        return ""
+    raise HTTPException(403, "请先设置并验证手机访问口令")
+
+
+def _host_identity_dict(cfg) -> dict:
+    from app.core.relay_client import ensure_device_identity
+    try:
+        dev_id, dev_name = ensure_device_identity()
+        cfg = db.get_global_config()
+    except Exception:
+        dev_id = getattr(cfg, "device_id", "") or ""
+        dev_name = getattr(cfg, "device_name", "") or dev_id
+    return {
+        "device_id": dev_id,
+        "device_name": dev_name,
+        "connect_code": getattr(cfg, "connect_code", "") or "",
+        "device_logo": getattr(cfg, "device_logo", "fold") or "fold",
+        "device_color": getattr(cfg, "device_color", "#365ce5") or "#365ce5",
+        "device_kind": "desktop",
+    }
 
 
 @router.get("/local", dependencies=[Depends(local_only)])
 def status():
     cfg = db.get_global_config()
-    return {**access.status(), "turn": any("credential" in s for s in ice_servers()),
-            "hotkey": getattr(cfg, "emergency_stop_hotkey", "")}
+    return {
+        **access.status(),
+        **_host_identity_dict(cfg),
+        "turn": any("credential" in s for s in ice_servers()),
+        "hotkey": getattr(cfg, "emergency_stop_hotkey", ""),
+    }
 
 
 class Grant(BaseModel):
-    action: Literal["pair", "invite", "permissions", "disconnect", "revoke", "approve_pair", "reject_pair", "revoke_device"]
+    action: Literal[
+        "pair", "invite", "permissions", "disconnect", "revoke",
+        "approve_pair", "reject_pair", "revoke_device",
+        "update_device", "disconnect_device",
+    ]
     binding: str = Field(default="", max_length=64)
     pending_id: str = Field(default="", max_length=64)
+    label: str = Field(default="", max_length=40)
     direct: bool = True
+    control: bool = True
     keyboard: bool = True
     shortcuts: bool = True
     clipboard: bool = True
+    trust_mode: Literal["permanent", "session", "timed"] = "permanent"
+    ttl_hours: int = Field(default=0, ge=0, le=8760)
 
 
 @router.post("/local", dependencies=[Depends(local_only)])
 def grant(req: Grant):
     if req.action in ("approve_pair", "reject_pair"):
         try:
-            access.approve_pair(req.pending_id, approve=(req.action == "approve_pair"))
+            fields = req.model_fields_set
+            access.approve_pair(
+                req.pending_id,
+                approve=(req.action == "approve_pair"),
+                direct=req.direct if "direct" in fields else None,
+                control=req.control if "control" in fields else None,
+                keyboard=req.keyboard if "keyboard" in fields else None,
+                shortcuts=req.shortcuts if "shortcuts" in fields else None,
+                clipboard=req.clipboard if "clipboard" in fields else None,
+                trust_mode=req.trust_mode if "trust_mode" in fields else None,
+                ttl_hours=req.ttl_hours,
+            )
         except LookupError as exc:
             raise HTTPException(404, str(exc))
         except OSError:
             raise HTTPException(503, "保存授权失败，请检查数据目录写入权限")
         return status()
+    if req.action == "update_device":
+        fields = req.model_fields_set
+        if not req.binding or not access.update_device(
+            req.binding,
+            label=req.label if "label" in fields else None,
+            direct=req.direct if "direct" in fields else None,
+            control=req.control if "control" in fields else None,
+            keyboard=req.keyboard if "keyboard" in fields else None,
+            shortcuts=req.shortcuts if "shortcuts" in fields else None,
+            clipboard=req.clipboard if "clipboard" in fields else None,
+            trust_mode=req.trust_mode if "trust_mode" in fields else None,
+            ttl_hours=req.ttl_hours,
+        ):
+            raise HTTPException(404, "未找到该绑定设备")
+        broadcaster.emit("remote_changed", access.remote_changed_payload())
+        return status()
+    if req.action == "disconnect_device":
+        if not req.binding or not access.disconnect_device(req.binding):
+            raise HTTPException(404, "未找到该绑定设备")
+        broadcaster.emit("remote_changed", access.remote_changed_payload())
+        return status()
     if req.action == "revoke_device":
         if not req.binding or not access.revoke_device(req.binding):
             raise HTTPException(404, "未找到该绑定设备")
+        broadcaster.emit("remote_changed", access.remote_changed_payload())
         return status()
     if req.action == "permissions":
         try:
@@ -129,7 +198,21 @@ async def redeem_local_license(req: LicenseRedeem):
 def device(binding: str = ""):
     state = status()
     matched = binding if (binding and access.has_binding(binding)) else state["binding"]
-    return {"binding": matched, "direct": state["direct"], "turn": state["turn"], "pairing": state["pairing"]}
+    dev = access.device_for_binding(matched) if matched else None
+    return {
+        "binding": matched,
+        "direct": dev["direct"] if dev else state["direct"],
+        "control": dev.get("control", True) if dev else True,
+        "trust_mode": dev.get("trust_mode", "permanent") if dev else "permanent",
+        "turn": state["turn"],
+        "pairing": state["pairing"],
+        "device_id": state.get("device_id", ""),
+        "device_name": state.get("device_name", ""),
+        "connect_code": state.get("connect_code", ""),
+        "device_logo": state.get("device_logo", "fold"),
+        "device_color": state.get("device_color", "#365ce5"),
+        "device_kind": state.get("device_kind", "desktop"),
+    }
 
 
 class ChallengeReq(BaseModel):
@@ -207,6 +290,10 @@ class PairRequest(BaseModel):
     client: str = Field(default="", max_length=128)
     label: str = Field(default="手机设备", max_length=40)
     pin: str = Field(default="", max_length=16)
+    device_kind: Literal["desktop", "mobile", "web"] = "mobile"
+    logo: str = Field(default="fold", max_length=120)
+    color: str = Field(default="#365ce5", max_length=16)
+    want_permanent: bool = True
 
 
 @router.post("/pair-request")
@@ -219,7 +306,13 @@ def pair_request(req: PairRequest):
         cfg.mobile_pin_auto = True
         db.save_global_config(cfg)
     try:
-        res = access.request_pair(req.client, req.label, req.pin, expected_pin)
+        res = access.request_pair(
+            req.client, req.label, req.pin, expected_pin,
+            device_kind=req.device_kind,
+            logo=req.logo,
+            color=req.color,
+            want_permanent=req.want_permanent,
+        )
     except ValueError as exc:
         raise HTTPException(403, str(exc))
     except RuntimeError as exc:
@@ -228,11 +321,16 @@ def pair_request(req: PairRequest):
         raise HTTPException(503, "电脑无法保存绑定，请检查数据目录写入权限")
     if res.get("status") == "approved":
         res["pin"] = expected_pin
+        res["host"] = _host_identity_dict(cfg)
     elif res.get("status") == "pending":
         broadcaster.emit("pair_requested", {
             "pending_id": res["pending_id"],
             "verify_code": res["verify_code"],
             "label": req.label,
+            "device_kind": req.device_kind,
+            "logo": req.logo,
+            "color": req.color,
+            "want_permanent": req.want_permanent,
         })
     return res
 
@@ -251,7 +349,9 @@ def cancel_pair(pending_id: str, req: CancelPair):
 def pair_status(pending_id: str):
     res = access.poll_pair(pending_id)
     if res.get("status") == "approved":
-        res["pin"] = (db.get_global_config().mobile_pin or "").strip()
+        cfg = db.get_global_config()
+        res["pin"] = (cfg.mobile_pin or "").strip()
+        res["host"] = _host_identity_dict(cfg)
     return res
 
 
@@ -293,24 +393,31 @@ class Offer(DesktopRequest):
 
 def claim(req: DesktopRequest, key: str, pin: str, servers: list):
     from app.core.remote_media import Session
+    max_sessions = max(4, min(64, int(os.getenv("RUNFOLD_MAX_REMOTE_SESSIONS", "16") or "16")))
     with access.lock:
         if req.resume:
             if req.resume != access.resume_id:
                 raise HTTPException(409, "原连接已结束，请手动重新连接")
             if req.resume in access._sessions or access._legacy_session is not None:
                 raise HTTPException(423, "正在等待原连接释放")
-        if not access.valid(key):
-            raise HTTPException(409, "授权已撤销，请重新扫码")
+        dev_match = access.device_for_key(key)
+        if not dev_match:
+            if not access.valid(key):
+                raise HTTPException(409, "授权已撤销或已过期，请重新连接")
+            dev_info = {"direct": access.direct}
+        else:
+            _, dev_info = dev_match
         if (req.run_id and access.busy) or any(getattr(s, "run_id", "") for s in access._sessions.values()):
             raise HTTPException(409, "已有控制者正在协助此流程")
-        if not req.run_id and not access.direct:
-            raise HTTPException(403, "这台电脑仅允许响应流程协助")
-        if len(access._sessions) >= 4:
-            raise HTTPException(409, "同时连接的设备已达上限（4台）")
+        if not req.run_id and not bool(dev_info.get("direct", access.direct)):
+            raise HTTPException(403, "这台设备仅允许响应流程协助")
+        if len(access._sessions) >= max_sessions:
+            raise HTTPException(409, f"同时连接的设备已达上限（{max_sessions}台）")
         already_leased = bool(access._sessions or access._legacy_session)
         session = Session(key, pin, servers)
         session.run_id = req.run_id
         session.nonce = req.nonce
+        session.session_id = req.nonce[:16]
         access.resume_id = req.resume or req.nonce
         access.add_session(req.nonce, session)
     session.task = asyncio.create_task(session.supervise())
@@ -328,7 +435,7 @@ def claim(req: DesktopRequest, key: str, pin: str, servers: list):
         except RuntimeError as exc:
             session.end()
             raise HTTPException(409, str(exc))
-    broadcaster.emit("remote_changed", {"busy": True})
+    broadcaster.emit("remote_changed", access.remote_changed_payload())
     log.info("已接受远程桌面连接，关联运行 %s", req.run_id or "无")
     return session
 
@@ -414,8 +521,9 @@ class FrameRequest(Proof):
     index: int = Field(ge=1, le=2**53 - 1)
     frame: int = Field(default=0, ge=0, le=2**53 - 1)
     tick: int = Field(default=0, ge=0, le=2**53 - 1)
-    profile: Literal["clear", "balanced", "economy"] = "balanced"
+    profile: Literal["clear", "balanced", "economy", "preview", "thumb", "micro"] = "balanced"
     idle: bool = False
+    paused: bool = False
     partial: bool = False
     atlas: bool = False
     local_pointer: bool = False
@@ -438,9 +546,14 @@ async def stream_frame(req: FrameRequest):
     if req.frame:
         stream.heartbeat({"op": "alive", "tick": req.tick, "frame": req.frame,
                           "profile": req.profile, "idle": req.idle, "reuse": True,
+                          **({"paused": True} if req.paused else {}),
                           **({"partial": True} if req.partial else {}),
                           **({"atlas": True} if req.atlas else {}),
                           **({"local_pointer": True} if req.local_pointer else {})})
+    elif req.paused != (getattr(stream.session, "paused", False) is True):
+        stream.session.paused = req.paused
+        if not req.paused:
+            stream.wake_now()
     try:
         packet = await stream.frame()
     except PermissionError:

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ChevronLeft, QrCode, RefreshCw, Settings2 } from 'lucide-react'
+import { ChevronLeft, QrCode, Radio, RefreshCw, Settings2 } from 'lucide-react'
 import {
   getBrowserPin, isRelayEndpoint, listSavedHosts, saveHostsList, setActiveHost, setBrowserPin, type SavedPCHost,
 } from '../../api/connection'
@@ -20,6 +20,9 @@ import { PageCache } from './pageCache'
 import { useConnections } from './useConnections'
 import { useDeviceActions } from './useDeviceActions'
 import { initialDevice, useMobileSync, type DeviceAlert, type DevicePage, type DeviceTab } from './useMobileSync'
+import { MobileHostPanel } from './MobileHostPanel'
+import { useMobileHost } from './useMobileHost'
+import { RemoteMultiplayerCursor } from '../ui/DeviceIdentityMark'
 import './console.css'
 
 // The browser connection has its own PIN and no saved-host ID. A direct
@@ -45,6 +48,19 @@ export function MobileApp() {
   const [page, setPage] = useState(() => pageFromHistory(hosts))
   const [remote, setRemote] = useState<{run?: ActiveRunInfo; approval?: ApprovalItem; code?: string} | null>(null)
   const [detailVersion, setDetailVersion] = useState(0)
+  const [showHostPanel, setShowHostPanel] = useState(false)
+  const mobileHost = useMobileHost()
+  // Auto-inherit Cloud Relay URL from any saved relay-connected PC host so PC->Mobile control works out-of-the-box!
+  useEffect(() => {
+    if (mobileHost.identity.relayUrl) return
+    const relayHost = hosts.find(h => isRelayEndpoint(h.baseUrl))
+    if (!relayHost) return
+    try {
+      const u = new URL(relayHost.baseUrl)
+      const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:'
+      mobileHost.updateIdentity({ relayUrl: `${wsProto}//${u.host}/ws/device` })
+    } catch { /* ignore */ }
+  }, [hosts, mobileHost.identity.relayUrl])
   const [toast, setToast] = useState<{msg:string; ok:boolean} | null>(null)
   const timer = useRef<number>()
   const [alerts, setAlerts] = useState(() => typeof Notification !== 'undefined' && Notification.permission === 'granted')
@@ -221,12 +237,33 @@ export function MobileApp() {
           <RefreshCw className={syncing ? 'animate-spin' : ''}/>
         </button>
         {!detail && <>
+          <button
+            className="mc-icon relative"
+            aria-label={t('本机被控与标识', 'Mobile host & identity')}
+            title={t('本机被控与标识', 'Mobile host & identity')}
+            onClick={() => setShowHostPanel(true)}
+          >
+            <Radio className={mobileHost.relayConnected ? 'text-emerald-600' : ''} />
+            {mobileHost.pendingPairs.length > 0 && (
+              <span className="absolute top-1 right-1 size-2 rounded-full bg-red-500" />
+            )}
+          </button>
           <button className="mc-icon" aria-label={t('扫一扫','Scan code')} onClick={connections.scan}><QrCode/></button>
           <button className="mc-icon" aria-label={t('管理电脑','Manage PCs')} onClick={connections.manage}><Settings2/></button>
         </>}
       </div>
     </header>
     {feedback}
+    {mobileHost.activeSessions > 0 && !remote && (
+      <button
+        type="button"
+        onClick={() => setShowHostPanel(true)}
+        className="mx-3 mt-2 mb-1 px-3 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[12px] font-medium flex items-center justify-center gap-2 shadow-xs"
+      >
+        <span className="size-2 rounded-full bg-emerald-500 animate-pulse" />
+        <span>{t(`电脑端正在远程连接本机（${mobileHost.activeSessions} 台）· 点击管理`, `PC connected (${mobileHost.activeSessions}) · Tap to manage`)}</span>
+      </button>
+    )}
     {host && device.status === 'offline' && !remote && <div className="rf-link-warning" role="status">
       <span>{!navigator.onLine ? t('网络已断开','No network') : device.unreachable
         ? isRelayEndpoint(host.baseUrl)
@@ -242,6 +279,14 @@ export function MobileApp() {
       {content()}
     </MobileContent>
     {navigation && <MobileNav key={navigation.id} active={navigation.tab} count={count} select={switchTab}/>}
+    {showHostPanel && <MobileHostPanel host={mobileHost} onClose={() => setShowHostPanel(false)} />}
+    {mobileHost.remoteCursors.length > 0 && (
+      <div className="pointer-events-none fixed inset-0 z-[70] overflow-hidden">
+        {mobileHost.remoteCursors.map(c => (
+          <RemoteMultiplayerCursor key={c.id} cursor={c} />
+        ))}
+      </div>
+    )}
     {connections.overlays}
   </div>
 }

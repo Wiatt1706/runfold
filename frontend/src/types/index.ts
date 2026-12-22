@@ -404,6 +404,10 @@ export interface MobileInfo {
   mobile_pin?: string
   device_id?: string
   device_name?: string
+  connect_code?: string
+  device_logo?: string
+  device_color?: string
+  device_kind?: 'desktop' | 'mobile'
   tunnel?: {
     enabled: boolean
     ready: boolean
@@ -620,6 +624,90 @@ export interface GlobalConfig {
   cloud_relay_secret?: string
   device_id?: string
   device_name?: string
+  connect_code?: string
+  device_logo?: string
+  device_color?: string
+}
+
+export type StreamLodTier = 'paused' | 'micro' | 'thumb' | 'preview' | 'economy' | 'balanced' | 'clear'
+
+export interface RemoteCursorInfo {
+  id: string
+  binding?: string
+  label: string
+  color: string
+  logo: string
+  device_kind?: 'desktop' | 'mobile' | 'web'
+  x: number
+  y: number
+  clicking?: boolean
+  self?: boolean
+}
+
+export interface DeviceIdentity {
+  device_id: string
+  device_name: string
+  connect_code: string
+  device_logo: string
+  device_color: string
+  device_kind: 'desktop' | 'mobile'
+  port?: number
+}
+
+export interface RemotePeer {
+  id: string
+  name: string
+  device_kind: 'desktop' | 'mobile'
+  connect_code: string
+  base_url: string
+  binding: string
+  has_key: boolean
+  has_pin: boolean
+  logo: string
+  color: string
+  group_id: string
+  canvas_x: number
+  canvas_y: number
+  canvas_w: number
+  canvas_h: number
+  z_index: number
+  trust_mode: 'permanent' | 'session' | 'timed'
+  permissions: {
+    direct?: boolean
+    control?: boolean
+    keyboard?: boolean
+    shortcuts?: boolean
+    clipboard?: boolean
+  }
+  notes: string
+  last_seen_at: string
+  created_at: string
+  updated_at: string
+}
+
+export interface CanvasGroup {
+  id: string
+  name: string
+  color: string
+  x: number
+  y: number
+  width: number
+  height: number
+  collapsed: boolean
+  z_index: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface CanvasPrefs {
+  x: number
+  y: number
+  zoom: number
+  snap_enabled: boolean
+  show_grid: boolean
+  show_cursors: boolean
+  show_minimap: boolean
+  bandwidth_mode: 'auto' | 'eco' | 'high'
 }
 
 export interface CDPStatus {

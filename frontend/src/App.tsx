@@ -35,10 +35,14 @@ if (clientRoute.mobile) {
   }
 }
 
+import { ErrorBoundary } from './components/ui/ErrorBoundary'
+
 export default function App() {
   return (
-    <Suspense fallback={clientRoute.runo ? null : <div role="status" className="grid place-content-center justify-items-center h-full gap-2 text-sm text-slate-500"><img src="./icon.svg" alt="Runfold" width="58" height="58"/>{t('正在载入…','Loading…')}</div>}>
-      <Client />
-    </Suspense>
+    <ErrorBoundary label="Runfold">
+      <Suspense fallback={clientRoute.runo ? null : <div role="status" className="grid place-content-center justify-items-center h-full gap-2 text-sm text-slate-500"><img src="./icon.svg" alt="Runfold" width="58" height="58"/>{t('正在载入…','Loading…')}</div>}>
+        <Client />
+      </Suspense>
+    </ErrorBoundary>
   )
 }

@@ -2,8 +2,8 @@ import { t } from '../locale'
 import { useEffect, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
-  LayoutDashboard, Workflow, CalendarClock, ScanEye, History,
-  Database, Inbox, Settings, X, PanelLeftClose, PanelLeftOpen, Menu, ChevronDown, ChevronRight, type LucideIcon,
+  LayoutDashboard, LayoutGrid, Workflow, CalendarClock, ScanEye, History,
+  Database, Settings, X, PanelLeftClose, PanelLeftOpen, Menu, ChevronDown, ChevronRight, type LucideIcon,
 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { RunfoldIcon } from './ui/BrandIcons'
@@ -11,7 +11,7 @@ import { RunfoldIcon } from './ui/BrandIcons'
 export const destinations = {
   dashboard: {label:t('首页','Home'), icon:LayoutDashboard, desc:t('对话执行、演示录制与我的任务','Chat, record and run tasks')},
   editor: {label:t('流程工坊','Workflow editor'), icon:Workflow, desc:t('查看与精细编辑步骤流程','Inspect and edit workflow steps')},
-  approvals: {label:t('人工协助','Approvals'), icon:Inbox, desc:t('待确认操作与手机接管','Pending confirmations and phone takeover')},
+  approvals: {label:t('中控画布','Control Canvas'), icon:LayoutGrid, desc:t('多设备实时中控画布与流程协助','Real-time multi-device control canvas and approvals')},
   pools: {label:t('数据池','Data pools'), icon:Database, desc:t('批量数据与多维表格','Manage workflow input tables')},
   scheduler: {label:t('定时任务','Schedules'), icon:CalendarClock, desc:t('自动运行计划与触发记录','Manage scheduled runs')},
   runs: {label:t('运行记录','Run history'), icon:History, desc:t('执行历史、队列与日志','Inspect queue, errors and logs')},

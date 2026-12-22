@@ -15,6 +15,7 @@ import {
 import { parsePairingString, readDesktopQr } from '../../utils/pairing'
 import { QrScannerModal } from './QrScannerModal'
 import { RunfoldIcon } from '../ui/BrandIcons'
+import { loadMobileIdentity } from './useMobileHost'
 import type { Toast } from './useDeviceActions'
 
 const invitation=takeInvitation()
@@ -129,7 +130,13 @@ export function useConnections({hosts, activeHostId, save, select, remove, showT
         if (bind && !parsed.grant) {
           const timeout = window.setTimeout(() => ctrl.abort('timeout'), 180_000)
           try {
-            const request = await requestPair(parsed.baseUrl, detectPhoneLabel(), finalPin, ctrl.signal)
+            const mobId = loadMobileIdentity()
+            const request = await requestPair(parsed.baseUrl, mobId.deviceName || detectPhoneLabel(), finalPin, ctrl.signal, {
+              device_kind: 'mobile',
+              logo: mobId.logo,
+              color: mobId.color,
+              want_permanent: true,
+            })
             if (ctrl.signal.aborted) return
             let result: Awaited<ReturnType<typeof pollPair>> = request
             if (request.status === 'pending') {

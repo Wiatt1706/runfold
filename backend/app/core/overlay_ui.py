@@ -146,30 +146,298 @@ def main_hud_light(workflow_name: str, api_base: str, run_id: str) -> None:
     small = tkfont.Font(family=face, size=-px(12))
     badge_font = tkfont.Font(family=face, size=-px(12), weight="bold")
     if run_id == "remote-desktop":
-        # An independent, always-visible exit even when Studio is minimized.
-        root.title("Runfold 远程桌面")
-        root.configure(highlightthickness=1, highlightbackground=C_BORDER_STRONG)
-        tk.Label(root, text="●  手机正在控制主屏幕", font=badge_font, bg=C_BG,
-                 fg=C_BLUE_INK, padx=px(12), pady=px(8)).pack(side="left")
-        tk.Button(root, text="断开并撤销", font=badge_font, bg=C_RED_TINT, fg=C_RED_INK,
-                  relief="flat", command=root.quit, padx=px(8)).pack(side="left", padx=(0, px(6)))
-        root.update_idletasks()
-        root.geometry(f"+{max(0, sw-root.winfo_reqwidth()-px(16))}+{px(12)}")
+        # Unified Windows native floating presence card (matches Runfold's minimalist web pill design):
+        # draggable, magnetic 4-corner docking (persisted), live controller count + colored dots,
+        # expandable roster with per-device disconnect, disconnect-all, and emergency revoke exit.
+        from app.config import DATA_DIR
+
+        root.title("Runfold 远程接入")
+        root.configure(bg=C_BG)
+        remote_http = _LocalHttp(api_base)
+        corner_file = DATA_DIR / "remote_hud_corner.json"
+
+        def _load_corner() -> str:
+            try:
+                saved = json.loads(corner_file.read_text("utf-8")).get("corner", "tr")
+                if saved in ("tl", "tr", "bl", "br"):
+                    return saved
+            except Exception:
+                pass
+            return "tr"
+
+        def _save_corner(c: str) -> None:
+            try:
+                corner_file.write_text(json.dumps({"corner": c}), encoding="utf-8")
+            except Exception:
+                pass
+
+        remote_state: dict[str, Any] = {
+            "count": 1,
+            "devices": [],
+            "expanded": False,
+            "corner": _load_corner(),
+        }
+        pending_updates = deque(maxlen=6)
+
+        outer = tk.Frame(root, bg=C_BG, highlightbackground="#D5DDE8", highlightthickness=1)
+        outer.pack(fill="both", expand=True)
+
+        # --- Compact Pill Bar (always visible) ---
+        bar = tk.Frame(outer, bg=C_BG, padx=px(8), pady=px(6))
+        bar.pack(fill="x")
+
+        grip = tk.Canvas(bar, width=px(10), height=px(20), bg=C_BG, highlightthickness=0, cursor="fleur")
+        grip.pack(side="left", padx=(0, px(5)))
+        for gx in (2, 6):
+            for gy in (4, 9, 14):
+                grip.create_oval(px(gx), px(gy), px(gx + 2), px(gy + 2), fill="#94A3B8", outline="")
+
+        pulse = tk.Canvas(bar, width=px(14), height=px(14), bg=C_BG, highlightthickness=0, cursor="fleur")
+        pulse.pack(side="left", padx=(0, px(5)))
+        pulse.create_oval(px(1), px(1), px(13), px(13), fill="#D1FAE5", outline="")
+        pulse.create_oval(px(3.5), px(3.5), px(10.5), px(10.5), fill="#10B981", outline="")
+
+        count_lbl = tk.Label(
+            bar, text="1 台远端接入", font=badge_font, bg=C_BG, fg=C_INK,
+            padx=px(2), pady=0, cursor="hand2",
+        )
+        count_lbl.pack(side="left")
+
+        dots_canvas = tk.Canvas(bar, width=px(18), height=px(16), bg=C_BG, highlightthickness=0, cursor="hand2")
+        dots_canvas.pack(side="left", padx=(px(5), px(2)))
+
+        chev_lbl = tk.Label(bar, text="▾", font=small, bg=C_BG, fg=C_MUTED, padx=px(3), cursor="hand2")
+        chev_lbl.pack(side="left")
+
+        def _post_local(payload: dict[str, Any]) -> None:
+            def _do() -> None:
+                try:
+                    remote_http.post_json("/api/remote/local", payload, timeout=4)
+                except Exception:
+                    pass
+            threading.Thread(target=_do, daemon=True).start()
+
+        quick_drop_btn = CanvasPillButton(
+            bar, "断开", lambda: _post_local({"action": "disconnect"}),
+            height=px(24), radius=px(12), padx=px(9), font_size=9,
+            bg="#F1F5F9", hover_bg="#FEF2F2", fg="#475569",
+            border="#E2E8F0", hover_border="#FECACA", parent_bg=C_BG, bold=True,
+        )
+        quick_drop_btn.pack(side="left", padx=(px(4), 0))
+
+        # --- Expandable Live Controllers Roster Drawer ---
+        drawer = tk.Frame(outer, bg=C_BG)
+        tk.Frame(drawer, bg="#E6EBF2", height=1).pack(fill="x")
+
+        drawer_head = tk.Frame(drawer, bg="#F8FAFC", padx=px(12), pady=px(7))
+        drawer_head.pack(fill="x")
+        drawer_title = tk.Label(
+            drawer_head, text="正在连接本机（主屏幕）· 1 台", font=badge_font,
+            bg="#F8FAFC", fg=C_INK, anchor="w",
+        )
+        drawer_title.pack(side="left")
+        tk.Label(
+            drawer_head, text="Ctrl+Shift+F12 急停", font=(MONO_FONT, -px(10)),
+            bg="#F8FAFC", fg="#94A3B8", anchor="e",
+        ).pack(side="right", padx=(px(10), 0))
+
+        tk.Frame(drawer, bg="#EEF2F7", height=1).pack(fill="x")
+        roster_box = tk.Frame(drawer, bg=C_BG)
+        roster_box.pack(fill="x")
+
+        tk.Frame(drawer, bg="#EEF2F7", height=1).pack(fill="x")
+        drawer_foot = tk.Frame(drawer, bg="#F8FAFC", padx=px(10), pady=px(7))
+        drawer_foot.pack(fill="x")
+
+        CanvasPillButton(
+            drawer_foot, "断开全部", lambda: _post_local({"action": "disconnect"}),
+            height=px(26), radius=px(8), padx=px(10), font_size=9,
+            bg="#EEF2FF", hover_bg="#DBEAFE", fg="#2542BE",
+            border="#C7D2FE", hover_border="#93C5FD", parent_bg="#F8FAFC", bold=True,
+        ).pack(side="left")
+
+        CanvasPillButton(
+            drawer_foot, "断开并撤销", root.quit,
+            height=px(26), radius=px(8), padx=px(10), font_size=9,
+            bg="#FEF2F2", hover_bg="#FEE2E2", fg="#DC2626",
+            border="#FECACA", hover_border="#FCA5A5", parent_bg="#F8FAFC", bold=True,
+        ).pack(side="right")
+
+        def _safe_color(raw: Any) -> str:
+            s = str(raw or "").strip()
+            return s if re.fullmatch(r"#[0-9a-fA-F]{6}", s) else "#365CE5"
+
+        def _dock_to_corner(corner: str, persist: bool = False) -> None:
+            remote_state["corner"] = corner
+            if persist:
+                _save_corner(corner)
+            root.update_idletasks()
+            w = max(root.winfo_reqwidth(), px(196))
+            h = max(root.winfo_reqheight(), px(36))
+            mx, my, taskbar_h = px(16), px(14), px(58)
+            x = mx if corner in ("tl", "bl") else max(mx, sw - w - mx)
+            y = my if corner in ("tl", "tr") else max(my, sh - h - taskbar_h)
+            root.geometry(f"{w}x{h}+{x}+{y}")
+
+        def _render_dots() -> None:
+            dots_canvas.delete("all")
+            devs = remote_state["devices"] or [{"color": "#365CE5"}]
+            shown = devs[:3]
+            d = px(12)
+            step = px(9)
+            total_w = max(px(14), d + step * (len(shown) - 1) + px(2))
+            dots_canvas.configure(width=total_w)
+            for idx, dev in enumerate(shown):
+                ox = idx * step + 1
+                oy = px(2)
+                col = _safe_color(dev.get("color"))
+                dots_canvas.create_oval(ox, oy, ox + d, oy + d, fill=col, outline="#FFFFFF", width=max(1, px(1.5)))
+
+        def _render_roster() -> None:
+            for child in list(roster_box.winfo_children()):
+                child.destroy()
+            devs: list[dict[str, Any]] = remote_state["devices"]
+            if not devs:
+                tk.Label(
+                    roster_box, text="远端会话正在控制当前主屏幕", font=small,
+                    bg=C_BG, fg=C_MUTED, padx=px(12), pady=px(10), anchor="w",
+                ).pack(fill="x")
+                return
+            for idx, dev in enumerate(devs[:6]):
+                if idx > 0:
+                    tk.Frame(roster_box, bg="#F1F5F9", height=1).pack(fill="x")
+                row = tk.Frame(roster_box, bg=C_BG, padx=px(11), pady=px(7))
+                row.pack(fill="x")
+                col = _safe_color(dev.get("color"))
+                av = tk.Canvas(row, width=px(24), height=px(24), bg=C_BG, highlightthickness=0)
+                av.pack(side="left", padx=(0, px(8)))
+                av.create_oval(1, 1, px(23), px(23), fill=col, outline="")
+                kind_glyph = "PC" if dev.get("device_kind") == "desktop" else "M"
+                av.create_text(px(12), px(12), text=kind_glyph, fill="#FFFFFF", font=(MONO_FONT, -px(9), "bold"))
+
+                info_col = tk.Frame(row, bg=C_BG)
+                info_col.pack(side="left", fill="x", expand=True)
+                raw_name = str(dev.get("label") or "远程设备")
+                tk.Label(
+                    info_col, text=_fit_hud_text(badge_font, raw_name, px(150)),
+                    font=badge_font, bg=C_BG, fg=C_INK, anchor="w",
+                ).pack(anchor="w")
+                ctrl_on = dev.get("control", True) is not False
+                trust_txt = "长期信任" if dev.get("trust_mode", "permanent") == "permanent" else "临时授权"
+                sub_txt = f"{'键鼠控制中' if ctrl_on else '仅观看'} · {trust_txt}"
+                tk.Label(
+                    info_col, text=sub_txt, font=(face, -px(10)),
+                    bg=C_BG, fg="#059669" if ctrl_on else "#D97706", anchor="w",
+                ).pack(anchor="w")
+
+                binding = str(dev.get("binding") or "")
+                if binding:
+                    CanvasPillButton(
+                        row, "断开", lambda b=binding: _post_local({"action": "disconnect_device", "binding": b}),
+                        height=px(22), radius=px(6), padx=px(8), font_size=8,
+                        bg="#FFFFFF", hover_bg="#FEF2F2", fg="#475569",
+                        border="#E2E8F0", hover_border="#FECACA", parent_bg=C_BG,
+                    ).pack(side="right", padx=(px(6), 0))
+
+        def _render_remote_hud() -> None:
+            cnt = max(1, int(remote_state["count"]))
+            count_lbl.configure(text=f"{cnt} 台远端接入")
+            drawer_title.configure(text=f"正在连接本机（主屏幕）· {cnt} 台")
+            chev_lbl.configure(text="▴" if remote_state["expanded"] else "▾")
+            _render_dots()
+            _render_roster()
+            if remote_state["expanded"]:
+                drawer.pack_forget()
+                if remote_state["corner"] in ("bl", "br"):
+                    drawer.pack(fill="x", before=bar)
+                else:
+                    drawer.pack(fill="x", after=bar)
+            else:
+                drawer.pack_forget()
+            _dock_to_corner(remote_state["corner"])
+
+        def _toggle_expand() -> None:
+            remote_state["expanded"] = not remote_state["expanded"]
+            _render_remote_hud()
+
+        drag_ctx: dict[str, int] = {}
+
+        def _drag_start(e) -> None:
+            drag_ctx.update(
+                sx=e.x_root, sy=e.y_root,
+                ox=e.x_root - root.winfo_x(), oy=e.y_root - root.winfo_y(),
+                moved=0,
+            )
+
+        def _drag_move(e) -> None:
+            if not drag_ctx:
+                return
+            if abs(e.x_root - drag_ctx["sx"]) > 4 or abs(e.y_root - drag_ctx["sy"]) > 4:
+                drag_ctx["moved"] = 1
+            if not drag_ctx["moved"]:
+                return
+            w = max(root.winfo_reqwidth(), root.winfo_width())
+            h = max(root.winfo_reqheight(), root.winfo_height())
+            nx, ny, _ = _snap_window_coords(
+                e.x_root - drag_ctx["ox"], e.y_root - drag_ctx["oy"], w, h, sw, sh,
+                margin=px(14), snap_dist=px(28), taskbar_h=px(58),
+            )
+            root.geometry(f"+{nx}+{ny}")
+
+        def _drag_end(_e, allow_toggle: bool = False) -> None:
+            if not drag_ctx:
+                return
+            moved = drag_ctx.get("moved", 0)
+            drag_ctx.clear()
+            if moved:
+                cx = root.winfo_x() + root.winfo_width() / 2
+                cy = root.winfo_y() + root.winfo_height() / 2
+                horiz = "l" if cx < sw / 2 else "r"
+                vert = "t" if cy < sh / 2 else "b"
+                remote_state["corner"] = vert + horiz
+                _save_corner(remote_state["corner"])
+                _render_remote_hud()
+            elif allow_toggle:
+                _toggle_expand()
+
+        for w_drag, can_toggle in (
+            (bar, True), (grip, False), (pulse, True), (count_lbl, True),
+            (dots_canvas, True), (chev_lbl, True), (drawer_head, False), (drawer_title, False),
+        ):
+            w_drag.bind("<Button-1>", _drag_start)
+            w_drag.bind("<B1-Motion>", _drag_move)
+            w_drag.bind("<ButtonRelease-1>", lambda ev, tgl=can_toggle: _drag_end(ev, allow_toggle=tgl))
+
+        _render_remote_hud()
         _apply_google_light_glass(root, no_activate=True)
         ended = threading.Event()
 
-        def listen_for_exit():
+        def listen_for_exit() -> None:
             try:
-                for _ in _hud_messages(_hud_stream()):
-                    pass
+                for msg in _hud_messages(_hud_stream()):
+                    pending_updates.append(msg)
             finally:
                 ended.set()
 
-        def check_connection():
+        def check_connection() -> None:
+            while pending_updates:
+                msg = pending_updates.popleft()
+                detail_raw = msg.get("detail") or ""
+                if isinstance(detail_raw, str) and detail_raw.startswith("{"):
+                    try:
+                        parsed = json.loads(detail_raw)
+                        if isinstance(parsed.get("count"), int):
+                            remote_state["count"] = max(1, parsed["count"])
+                        devs = parsed.get("devices")
+                        if isinstance(devs, list):
+                            remote_state["devices"] = [d for d in devs if isinstance(d, dict)]
+                        _render_remote_hud()
+                    except Exception:
+                        pass
             if ended.is_set():
                 root.quit()
             else:
-                root.after(300, check_connection)
+                root.after(220, check_connection)
 
         threading.Thread(target=listen_for_exit, daemon=True).start()
         check_connection()

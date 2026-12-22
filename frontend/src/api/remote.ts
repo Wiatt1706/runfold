@@ -7,20 +7,46 @@ const local = { 'X-Runfold-Local': 'studio' }
 export interface PairedDeviceInfo {
   binding: string
   label: string
+  device_kind?: 'desktop' | 'mobile' | 'web'
+  logo?: string
+  color?: string
+  trust_mode?: 'permanent' | 'session' | 'timed'
+  expires_at?: number
   paired_at: number
+  last_seen?: number
   online: boolean
   direct: boolean
+  control?: boolean
+  keyboard?: boolean
+  shortcuts?: boolean
+  clipboard?: boolean
 }
 export interface PendingPairInfo {
   pending_id: string
   verify_code: string
   label: string
+  device_kind?: 'desktop' | 'mobile' | 'web'
+  logo?: string
+  color?: string
+  want_permanent?: boolean
   created_at: number
+}
+export interface ActiveConnectionInfo {
+  session_id: string
+  binding: string
+  label: string
+  device_kind: 'desktop' | 'mobile' | 'web'
+  logo: string
+  color: string
+  control: boolean
+  trust_mode: 'permanent' | 'session' | 'timed'
 }
 export interface ShareStatus {
   pairing: boolean; paired: boolean; busy: boolean; code?: string; keyboard: boolean; shortcuts?: boolean
   direct: boolean; binding: string; turn: boolean; hotkey?: string; clipboard?:boolean
   device_count?: number; active_sessions?: number
+  active_connections?: ActiveConnectionInfo[]
+  device_id?: string; device_name?: string; connect_code?: string; device_logo?: string; device_color?: string
   devices?: PairedDeviceInfo[]
   pending_pairs?: PendingPairInfo[]
   pair_defaults?: Pick<ShareStatus, 'direct' | 'keyboard' | 'shortcuts' | 'clipboard'>
@@ -30,16 +56,22 @@ export const routeTakeover = (runId:string, ticket:string, onPC:boolean) =>
     {method:'POST',headers:local,signal:AbortSignal.timeout(10000)})
 
 export const localShare = (
-  action?: 'invite'|'permissions'|'disconnect'|'revoke'|'approve_pair'|'reject_pair'|'revoke_device',
+  action?: 'invite'|'permissions'|'disconnect'|'revoke'|'approve_pair'|'reject_pair'|'revoke_device'|'update_device'|'disconnect_device',
   keyboard=true,
   direct=true,
   binding='',
   shortcuts=keyboard,
   clipboard=true,
   pending_id='',
+  extra?: {
+    control?: boolean
+    trust_mode?: 'permanent' | 'session' | 'timed'
+    ttl_hours?: number
+    label?: string
+  },
 ) => req<ShareStatus>('/api/remote/local', {
   headers: local, cache: 'no-store', signal:AbortSignal.timeout(10000),
-  ...(action ? {method:'POST', body: JSON.stringify({action,binding,pending_id,keyboard,direct,shortcuts,clipboard})} : {}),
+  ...(action ? {method:'POST', body: JSON.stringify({action,binding,pending_id,keyboard,direct,shortcuts,clipboard,...extra})} : {}),
 })
 
 export const redeemLicense = (code: string) => req<{
@@ -203,7 +235,13 @@ function pairingClient(baseUrl: string) {
   }
 }
 
-export async function requestPair(baseUrl: string, label: string, pin: string, signal: AbortSignal) {
+export async function requestPair(
+  baseUrl: string,
+  label: string,
+  pin: string,
+  signal: AbortSignal,
+  meta?: { device_kind?: 'desktop' | 'mobile' | 'web'; logo?: string; color?: string; want_permanent?: boolean },
+) {
   const target = {baseUrl: baseUrl.replace(/\/+$/, ''), pin: ''}
   const client = pairingClient(target.baseUrl)
   return req<{
@@ -213,12 +251,21 @@ export async function requestPair(baseUrl: string, label: string, pin: string, s
     binding?: string
     key?: string
     pin?: string
+    trust_mode?: 'permanent' | 'session' | 'timed'
   }>('/api/remote/pair-request', {
     method: 'POST',
     signal,
     redirect: 'error',
     cache: 'no-store',
-    body: JSON.stringify({ client, label, pin }),
+    body: JSON.stringify({
+      client,
+      label,
+      pin,
+      device_kind: meta?.device_kind ?? 'mobile',
+      logo: meta?.logo ?? 'fold',
+      color: meta?.color ?? '#365ce5',
+      want_permanent: meta?.want_permanent ?? true,
+    }),
   }, target)
 }
 

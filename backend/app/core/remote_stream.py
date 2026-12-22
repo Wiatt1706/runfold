@@ -20,6 +20,10 @@ _PROFILES = {
     "clear": (1920, 80, 24, 1_200_000),
     "balanced": (1360, 72, 20, 750_000),
     "economy": (960, 62, 14, 280_000),
+    # Canvas LOD tiers: ultra-low bandwidth for 100-device overview while staying live & snappy.
+    "preview": (760, 64, 10, 180_000),
+    "thumb": (420, 52, 5, 55_000),
+    "micro": (240, 42, 2, 18_000),
     # Free-tier soft floor: keeps remote takeover readable & responsive when high-speed relay quota is spent.
     "floor": (720, 56, 10, 65_000),
 }
@@ -98,8 +102,19 @@ class DesktopStream:
         self._compact = False
         self._frame_seq: int | None = None
         self._frame_limit = 0
+        self._last_profile = ""
+        self._wake = asyncio.Event()
         self.capturing = asyncio.Lock()
         self.socket = False
+
+    def wake_now(self) -> None:
+        """Immediately wake a paused or low-FPS canvas stream on zoom-in / focus upgrade."""
+        self._pacing = 0.0
+        self._refresh = 0.0
+        try:
+            self._wake.set()
+        except Exception:
+            pass
 
     def active(self):
         return not self.session.closed.is_set() and access.valid(self.session.key)
@@ -129,9 +144,15 @@ class DesktopStream:
             # A slow JPEG can arrive after the input deadline. Honour a
             # request for a smaller next frame even then, without renewing
             # the input lease or accepting a late click.
-            if data.get("profile") == "economy":
+            if data.get("profile") in _PROFILES:
+                prev_profile = self.session.track.profile
                 self.session.track.adapt(data)
+                if self.session.track.profile != prev_profile:
+                    self.wake_now()
+        was_paused = getattr(self.session, "paused", False) is True
         self.session.receive(data, False)
+        if was_paused and getattr(self.session, "paused", False) is not True:
+            self.wake_now()
 
     def receive(self, packet: bytes):
         if not self.active() or not 28 <= len(packet) <= 32768:
@@ -207,9 +228,43 @@ class DesktopStream:
                 if self._compact:
                     limit, quality = 720, 58
             if self.session.idle:
-                fps = 5
+                fps = min(fps, 5)
+            # Off-screen canvas card hibernation: zero pixel capture, zero JPEG bandwidth!
+            if getattr(self.session, "paused", False) is True:
+                self._wake.clear()
+                wait_for = max(0.0, self.last_frame + 1.2 - time.monotonic())
+                if wait_for > 0:
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=wait_for)
+                    except asyncio.TimeoutError:
+                        pass
+                if not self.active():
+                    raise PermissionError
+                if getattr(self.session, "paused", False) is True:
+                    self.last_frame = time.monotonic()
+                    self.sent += 1
+                    iv = self.sent.to_bytes(12, "big")
+                    info = {**self.session.sample(), "image": self._image, "inline_ack": True,
+                            "partial": True, "atlas": True, "profile": profile, "paused": True,
+                            **({"floor": True} if floor_active else {})}
+                    meta = json.dumps(info, ensure_ascii=False, separators=(",", ":")).encode()
+                    packet = iv + self.video.encrypt(iv, meta + b"\n", None)
+                    self._sent_at[self.sent] = time.monotonic()
+                    self._sent_at.pop(self.sent - 3, None)
+                    self._pacing = 0.0
+                    return packet
+            if self._last_profile and self._last_profile != profile:
+                self._pacing = 0.0
+                self._refresh = 0.0
+            self._last_profile = profile
             gap = max(1 / fps, self._pacing)
-            await asyncio.sleep(max(0, self.last_frame + gap - time.monotonic()))
+            wait_sec = max(0.0, self.last_frame + gap - time.monotonic())
+            if wait_sec > 0:
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=wait_sec)
+                except asyncio.TimeoutError:
+                    pass
             # A disconnect during pacing may have already stopped the
             # capture thread. Do not enqueue a final read after screen.close.
             if not self.active():

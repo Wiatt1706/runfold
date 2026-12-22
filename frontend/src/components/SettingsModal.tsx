@@ -37,6 +37,13 @@ import { Button } from './ui/button'
 import { Badge } from './ui/badge'
 import { Switch } from './ui/switch'
 import { SimpleSelect } from './ui/select'
+import {
+  DEVICE_COLOR_PRESETS,
+  DEVICE_LOGO_PRESETS,
+  DeviceLogoGlyph,
+  RemoteMultiplayerCursor,
+  formatConnectCode,
+} from './ui/DeviceIdentityMark'
 import { cn } from '../lib/utils'
 
 export type SettingsSection = 'general' | 'network' | 'vault' | 'ai' | 'updates'
@@ -523,12 +530,109 @@ export const SettingsModal: React.FC<Props> = ({
                       />
                     </div>
                     <div>
-                      <label className="af-label">手机 PIN（公网访问时留空自动生成）</label>
+                      <label className="af-label">访问验证码 / PIN（留空自动生成）</label>
                       <input
                         className="af-input font-mono text-xs"
                         type="password" autoComplete="off" value={cfg.mobile_pin || ''}
                         onChange={(e) => setCfg({ ...cfg, mobile_pin: e.target.value })}
-                        placeholder="6 位数字口令"
+                        placeholder="6 位数字验证码"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Custom Device Logo & Remote Multiplayer Cursor Color */}
+                  <div className="rounded-xl border border-[#e4e4e7] bg-[#fafafa] p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <div className="text-xs font-semibold text-[#18181b]">{tr('设备标识与远程光标样式', 'Device identity & remote cursor')}</div>
+                        <div className="text-[11px] text-[#71717a]">
+                          {tr('远程连接其他电脑或手机时，对方画面将按此 Logo 与配色渲染你的专属光标', 'Shown on remote screens as your colored multiplayer cursor and badge')}
+                        </div>
+                      </div>
+                      {cfg.connect_code && (
+                        <Badge variant="outline" className="font-mono text-[11px] bg-white">
+                          {tr('识别码', 'ID')} {formatConnectCode(cfg.connect_code)}
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <span className="af-label">{tr('本机 Logo 图标', 'Device logo')}</span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {DEVICE_LOGO_PRESETS.map((preset) => {
+                            const active = (cfg.device_logo || 'fold') === preset.id
+                            const accent = cfg.device_color || '#365ce5'
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                aria-label={preset.label}
+                                aria-pressed={active}
+                                onClick={() => setCfg({ ...cfg, device_logo: preset.id })}
+                                className={cn(
+                                  'h-8 px-2 rounded-lg border text-[11px] inline-flex items-center gap-1.5 transition',
+                                  active
+                                    ? 'bg-white border-[#365ce5] text-[#18181b] shadow-sm font-medium'
+                                    : 'bg-white/70 border-[#e4e4e7] text-[#52525b] hover:border-[#cbd5e1]',
+                                )}
+                              >
+                                <DeviceLogoGlyph logo={preset.id} size={13} color={active ? accent : '#52525b'} />
+                                <span>{preset.label}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <span className="af-label">{tr('专属主题与光标配色', 'Theme & cursor color')}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {DEVICE_COLOR_PRESETS.map((c) => {
+                            const active = (cfg.device_color || '#365ce5').toLowerCase() === c.hex
+                            return (
+                              <button
+                                key={c.hex}
+                                type="button"
+                                aria-label={c.name}
+                                aria-pressed={active}
+                                title={c.name}
+                                onClick={() => setCfg({ ...cfg, device_color: c.hex })}
+                                className={cn(
+                                  'size-6 rounded-full transition-transform border-2',
+                                  active ? 'scale-110 border-slate-900 shadow-sm' : 'border-white shadow-xs hover:scale-105',
+                                )}
+                                style={{ backgroundColor: c.hex }}
+                              />
+                            )
+                          })}
+                          <label className="inline-flex items-center gap-1 ml-1 px-2 h-7 rounded-lg border border-[#e4e4e7] bg-white text-[11px] font-mono text-[#52525b] cursor-pointer">
+                            <input
+                              type="color"
+                              aria-label={tr('自定义颜色', 'Custom color')}
+                              className="size-4 border-0 p-0 bg-transparent cursor-pointer"
+                              value={/^#[0-9a-f]{6}$/i.test(cfg.device_color || '') ? cfg.device_color : '#365ce5'}
+                              onChange={(e) => setCfg({ ...cfg, device_color: e.target.value.toLowerCase() })}
+                            />
+                            <span>{(cfg.device_color || '#365ce5').toUpperCase()}</span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Live Remote Cursor Preview */}
+                    <div className="relative h-16 rounded-lg border border-dashed border-[#cbd5e1] bg-white overflow-hidden flex items-center px-3">
+                      <span className="text-[11px] text-[#94a3b8] select-none">{tr('远端实时光标预览', 'Live remote cursor preview')}</span>
+                      <RemoteMultiplayerCursor
+                        cursor={{
+                          id: 'preview',
+                          label: cfg.device_name?.trim() || tr('本机工作站', 'This Workstation'),
+                          color: cfg.device_color || '#365ce5',
+                          logo: cfg.device_logo || 'fold',
+                          x: 0.56,
+                          y: 0.18,
+                          clicking: false,
+                        }}
                       />
                     </div>
                   </div>

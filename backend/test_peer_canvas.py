@@ -1,0 +1,322 @@
+"""Comprehensive tests for peer-to-peer persistent trust, multi-controller cursors, LOD streaming,
+Sunlogin connect codes, cloud-relay resolution, and Control Canvas fleet storage."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+from av import VideoFrame
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.core.remote import DesktopAccess, signature
+from app.database import Database
+from app.models import GlobalConfig
+
+
+class PeerTrustAndCursorTests(unittest.TestCase):
+    def test_permanent_vs_session_vs_timed_persistence_and_single_revoke(self):
+        temp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store_path = temp_dir / ".remote-device"
+        acc = DesktopAccess(store_path)
+
+        # 1. Permanent desktop peer with custom logo/color & view-only control=False
+        p1 = acc.request_pair(
+            "desktop-alpha", "设计主机",
+            device_kind="desktop", logo="spark", color="#e11d48", want_permanent=True,
+        )
+        self.assertEqual(p1["status"], "pending")
+        acc.approve_pair(
+            p1["pending_id"], approve=True,
+            direct=True, control=False, keyboard=False, clipboard=False, trust_mode="permanent",
+        )
+        res1 = acc.poll_pair(p1["pending_id"])
+        self.assertEqual(res1["status"], "approved")
+        self.assertEqual(res1["trust_mode"], "permanent")
+
+        # 2. One-time session mobile peer
+        p2 = acc.request_pair(
+            "mobile-temp", "临时手机",
+            device_kind="mobile", logo="terminal", color="#059669", want_permanent=False,
+        )
+        acc.approve_pair(p2["pending_id"], approve=True, trust_mode="session")
+        res2 = acc.poll_pair(p2["pending_id"])
+        self.assertEqual(res2["trust_mode"], "session")
+
+        # 3. Timed 24h peer
+        p3 = acc.request_pair("desktop-timed", "访客电脑", device_kind="desktop")
+        acc.approve_pair(p3["pending_id"], approve=True, trust_mode="timed", ttl_hours=24)
+        res3 = acc.poll_pair(p3["pending_id"])
+        self.assertEqual(res3["trust_mode"], "timed")
+
+        # Simulate full process restart / software upgrade (reload from disk!)
+        reloaded = DesktopAccess(store_path)
+        self.assertTrue(reloaded.valid(res1["key"]))
+        self.assertFalse(reloaded.valid(res2["key"]))  # session grant does NOT survive restart
+        self.assertTrue(reloaded.valid(res3["key"]))   # unexpired timed grant survives restart
+
+        dev1 = reloaded.device_for_binding(res1["binding"])
+        self.assertIsNotNone(dev1)
+        self.assertEqual(dev1["device_kind"], "desktop")
+        self.assertEqual(dev1["logo"], "spark")
+        self.assertEqual(dev1["color"], "#e11d48")
+        self.assertFalse(dev1["control"])
+
+        # Live permission update applies cleanly without dropping peer 3
+        self.assertTrue(reloaded.update_device(res1["binding"], control=True, keyboard=True, clipboard=True))
+        dev1_after = reloaded.device_for_binding(res1["binding"])
+        self.assertTrue(dev1_after["control"])
+        self.assertTrue(dev1_after["keyboard"])
+
+        # Single-device revoke kicks ONLY target device's active session while keeping other devices alive
+        s1 = Mock(key=res1["key"], nonce="n1", session_id="s1")
+        s3 = Mock(key=res3["key"], nonce="n3", session_id="s3")
+        reloaded.add_session("n1", s1)
+        reloaded.add_session("n3", s3)
+        self.assertTrue(reloaded.revoke_device(res1["binding"]))
+        s1.end.assert_called_once()
+        s3.end.assert_not_called()
+        self.assertFalse(reloaded.valid(res1["key"]))
+        self.assertTrue(reloaded.valid(res3["key"]))
+
+    def test_multiplayer_cursors_and_per_session_control_enforcement(self):
+        from app.core import remote_media as media
+        from app.core.remote_stream import DesktopStream
+
+        acc = DesktopAccess()
+        r_view = acc.request_pair("viewer-a", "观摩主机", device_kind="desktop", logo="orbit", color="#7c3aed")
+        acc.approve_pair(r_view["pending_id"], control=False, keyboard=False, clipboard=False, trust_mode="permanent")
+        k_view = acc.poll_pair(r_view["pending_id"])["key"]
+
+        r_ctrl = acc.request_pair("ctrl-b", "主控手机", device_kind="mobile", logo="bolt", color="#059669")
+        acc.approve_pair(r_ctrl["pending_id"], control=True, keyboard=True, shortcuts=True, clipboard=True, trust_mode="permanent")
+        k_ctrl = acc.poll_pair(r_ctrl["pending_id"])["key"]
+
+        fake_engine = Mock()
+
+        class FakeInput:
+            def __new__(cls, **kwargs):
+                return fake_engine
+
+        async def run_check():
+            with (
+                patch.object(media, "access", acc),
+                patch("app.core.remote_stream.access", acc),
+                patch("app.core.remote.InputEngine", FakeInput),
+                patch.object(media, "desktop_size", return_value=(640, 360)),
+                patch.object(media, "interactive_desktop", return_value=True),
+                patch.object(media, "get_cursor_pos", return_value=(100, 100)),
+                patch.object(media.Screen, "read", return_value=VideoFrame.from_ndarray(np.zeros((360, 640, 3), dtype=np.uint8), format="bgr24")) as mock_read,
+            ):
+                s_view = media.Session(k_view, "", [])
+                s_ctrl = media.Session(k_ctrl, "", [])
+                s_view.session_id = "sv1"
+                s_ctrl.session_id = "sc2"
+                s_view.nonce = "a" * 32
+                s_ctrl.nonce = "b" * 32
+                acc.add_session(s_view.nonce, s_view)
+                acc.add_session(s_ctrl.nonce, s_ctrl)
+
+                now_ms = int(time.monotonic() * 1000)
+                s_view.receive({"op": "alive", "tick": now_ms, "profile": "thumb", "local_pointer": True}, False)
+                s_ctrl.receive({"op": "alive", "tick": now_ms, "profile": "micro", "local_pointer": True}, False)
+
+                # View-only session CANNOT click or move the physical OS mouse!
+                s_view.receive({"op": "down", "seq": 1, "gesture": 1, "tick": now_ms, "x": 0.25, "y": 0.25}, False)
+                fake_engine.mouse_down.assert_not_called()
+
+                # View-only session CAN emit its colored cursor indicator
+                s_view.receive({"op": "cursor", "seq": 2, "gesture": 1, "tick": now_ms, "x": 0.2, "y": 0.3}, False)
+
+                # Full-control session CAN click and broadcasts its colored cursor
+                s_ctrl.receive({"op": "down", "seq": 1, "gesture": 1, "tick": now_ms, "x": 0.75, "y": 0.5}, False)
+                fake_engine.mouse_down.assert_called_once_with("left")
+
+                sample_for_view = s_view.sample()
+                cursors = {c["id"]: c for c in sample_for_view["remote_cursors"]}
+                self.assertIn("sv1", cursors)
+                self.assertIn("sc2", cursors)
+                self.assertTrue(cursors["sv1"]["self"])
+                self.assertFalse(cursors["sc2"]["self"])
+                self.assertEqual(cursors["sv1"]["color"], "#7c3aed")
+                self.assertEqual(cursors["sv1"]["logo"], "orbit")
+                self.assertEqual(cursors["sc2"]["color"], "#059669")
+                self.assertEqual(cursors["sc2"]["logo"], "bolt")
+                self.assertTrue(cursors["sc2"]["clicking"])
+
+                # Test LOD profiles + paused zero-pixel hibernation on DesktopStream
+                stream = DesktopStream(s_ctrl)
+                s_ctrl.stream = stream
+                self.assertEqual(s_ctrl.track.profile, "micro")
+                s_ctrl.paused = True
+                mock_read.reset_mock()
+                paused_pkt = await stream.frame()
+                self.assertGreater(len(paused_pkt), 28)
+                self.assertLess(len(paused_pkt), 2048)
+                mock_read.assert_not_called()  # Zero screen capture while paused!
+
+                # Ending s_ctrl removes its cursor from active_cursors
+                s_ctrl.end()
+                remaining_ids = [c["id"] for c in acc.active_cursors()]
+                self.assertNotIn("sc2", remaining_ids)
+                s_view.end()
+                await s_view.pc.close()
+                await s_ctrl.pc.close()
+
+        asyncio.run(run_check())
+
+    def test_binding_header_allows_permanent_peer_without_pin(self):
+        from app.api import remote
+
+        app = FastAPI()
+        app.include_router(remote.router)
+        acc = DesktopAccess()
+        req = acc.request_pair("pc-perm", "总部主机", device_kind="desktop", logo="shield", color="#365ce5")
+        acc.approve_pair(req["pending_id"], trust_mode="permanent")
+        approved = acc.poll_pair(req["pending_id"])
+
+        with (
+            TestClient(app) as client,
+            patch.object(remote, "access", acc),
+            patch.object(remote, "ice_servers", return_value=[]),
+            patch.object(remote.db, "get_global_config", return_value=GlobalConfig(mobile_pin="998877", connect_code="482917305")),
+        ):
+            # Anonymous without PIN or binding -> 403
+            self.assertEqual(client.post("/api/remote/challenge", json={}).status_code, 403)
+            # Permanent trusted binding header -> 200 without re-sending PIN!
+            ch = client.post(
+                "/api/remote/challenge",
+                json={"binding": approved["binding"]},
+                headers={"X-Runfold-Binding": approved["binding"]},
+            )
+            self.assertEqual(ch.status_code, 200, ch.text)
+            self.assertEqual(ch.json()["binding"], approved["binding"])
+
+
+class FleetStorageAndRelayResolutionTests(unittest.TestCase):
+    def test_fleet_repo_encryption_groups_layout_and_peers_api(self):
+        from app.api import peers
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        orig_connect = sqlite3.connect
+
+        def test_conn(*args, **kwargs):
+            c = orig_connect(*args, **kwargs)
+            self.addCleanup(c.close)
+            return c
+
+        self.enterContext(patch("app.database.sqlite3.connect", side_effect=test_conn))
+        self.enterContext(patch("app.database.DB_PATH", root / "db.sqlite"))
+        self.enterContext(patch("app.database.SECRET_KEY_PATH", root / ".key"))
+        store = Database()
+
+        app = FastAPI()
+        app.include_router(peers.router)
+        local_headers = {"X-Runfold-Local": "studio"}
+        with (
+            TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client,
+            patch.object(peers, "db", store),
+            patch("app.core.relay_client.db", store),
+        ):
+            # Remote callers are blocked from /api/peers
+            self.assertEqual(client.get("/api/peers/canvas", headers={"X-Forwarded-For": "8.8.8.8"}).status_code, 403)
+
+            # Create group & 2 peers (1 desktop, 1 mobile) with encrypted credentials
+            g = client.post("/api/peers/groups", headers=local_headers, json={"name": "运营矩阵", "color": "#059669"}).json()
+            p_pc = client.post("/api/peers", headers=local_headers, json={
+                "name": "主控 PC-01",
+                "base_url": "http://192.168.1.50:18765",
+                "device_kind": "desktop",
+                "connect_code": "482917305",
+                "pin": "654321",
+                "binding": "b" * 32,
+                "device_key": "f" * 64,
+                "group_id": g["id"],
+            }).json()
+            p_mob = client.post("/api/peers", headers=local_headers, json={
+                "name": "测试手机-01",
+                "base_url": "https://relay.example/d/mob_1234",
+                "device_kind": "mobile",
+                "group_id": g["id"],
+            }).json()
+
+            # Verify secrets are NEVER leaked in canvas list or stored plaintext in SQLite!
+            canvas = client.get("/api/peers/canvas", headers=local_headers).json()
+            self.assertEqual(len(canvas["peers"]), 2)
+            self.assertNotIn("654321", json.dumps(canvas))
+            self.assertNotIn("f" * 64, json.dumps(canvas))
+            with store._connect() as conn:
+                raw_row = conn.execute("SELECT pin_enc, device_key_enc FROM remote_peers WHERE id = ?", (p_pc["id"],)).fetchone()
+                self.assertNotIn("654321", raw_row["pin_enc"])
+                self.assertNotIn("f" * 64, raw_row["device_key_enc"])
+
+            # Local credentials endpoint decrypts cleanly for local Control Canvas
+            creds = client.get(f"/api/peers/{p_pc['id']}/credentials", headers=local_headers).json()
+            self.assertEqual(creds["pin"], "654321")
+            self.assertEqual(creds["device_key"], "f" * 64)
+
+            # Batch layout commit persists coordinates & preferences
+            layout_res = client.post("/api/peers/layout", headers=local_headers, json={
+                "peers": [{"id": p_pc["id"], "canvas_x": 120, "canvas_y": 240}],
+                "groups": [{"id": g["id"], "collapsed": True}],
+                "prefs": {"zoom": 0.65, "bandwidth_mode": "eco"},
+            }).json()
+            self.assertTrue(layout_res["ok"])
+            self.assertEqual(layout_res["prefs"]["zoom"], 0.65)
+            self.assertEqual(layout_res["prefs"]["bandwidth_mode"], "eco")
+            self.assertTrue(layout_res["groups"][0]["collapsed"])
+            self.assertEqual(next(p for p in layout_res["peers"] if p["id"] == p_pc["id"])["canvas_x"], 120.0)
+
+            # Deleting group preserves member peers cleanly
+            self.assertEqual(client.delete(f"/api/peers/groups/{g['id']}", headers=local_headers).status_code, 200)
+            after_del = client.get("/api/peers/canvas", headers=local_headers).json()
+            self.assertEqual(len(after_del["groups"]), 0)
+            self.assertEqual(len(after_del["peers"]), 2)
+            self.assertEqual(after_del["peers"][0]["group_id"], "")
+            self.assertEqual(p_mob["device_kind"], "mobile")
+
+    def test_cloud_relay_sunlogin_code_resolution_for_pc_and_mobile(self):
+        path = Path(__file__).resolve().parent.parent / "cloud-relay" / "server.py"
+        with patch.dict(os.environ, {"AUTOFORGE_RELAY_SECRET": "mesh-secret", "RUNFOLD_ADMIN_SECRET": "mesh-admin"}):
+            hub = runpy.run_path(str(path))
+            with TestClient(hub["app"]) as client:
+                with (
+                    client.websocket_connect(
+                        "/ws/device/pc_office01?name=办公主机&kind=desktop&code=482917305&logo=cpu&color=%23365ce5",
+                        headers={"x-runfold-relay-key": "mesh-secret"},
+                    ) as ws_pc,
+                    client.websocket_connect(
+                        "/ws/device/mob_pixel9?name=测试手机&kind=mobile&code=771234568&logo=bolt&color=%23059669",
+                        headers={"x-runfold-relay-key": "mesh-secret"},
+                    ) as ws_mob,
+                ):
+                    self.assertEqual(ws_pc.receive_json()["type"], "registered")
+                    self.assertEqual(ws_mob.receive_json()["type"], "registered")
+
+                    r_pc = client.get("/api/resolve/482917305")
+                    self.assertEqual(r_pc.status_code, 200)
+                    self.assertEqual(r_pc.json()["device_id"], "pc_office01")
+                    self.assertEqual(r_pc.json()["device_kind"], "desktop")
+                    self.assertEqual(r_pc.json()["logo"], "cpu")
+
+                    r_mob = client.get("/api/resolve/771%20234%20568")
+                    self.assertEqual(r_mob.status_code, 200)
+                    self.assertEqual(r_mob.json()["device_id"], "mob_pixel9")
+                    self.assertEqual(r_mob.json()["device_kind"], "mobile")
+                    self.assertEqual(r_mob.json()["color"], "#059669")
+
+                # Once disconnected, code resolution cleanly returns 404
+                self.assertEqual(client.get("/api/resolve/482917305").status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

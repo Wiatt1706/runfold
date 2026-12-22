@@ -1,0 +1,567 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  AppWindow,
+  ArrowLeft,
+  Camera,
+  ClipboardPaste,
+  Eye,
+  Home,
+  Keyboard,
+  Layers,
+  Link2,
+  Maximize,
+  Minimize,
+  Monitor,
+  MonitorUp,
+  Play,
+  Power,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  WifiOff,
+} from 'lucide-react'
+import type { PeerStreamHandle, PeerStreamTelemetry } from '../../api/peers'
+import type { RemotePeer, StreamLodTier } from '../../types'
+import { DeviceIdentityBadge, RemoteMultiplayerCursor } from '../ui/DeviceIdentityMark'
+import { t } from '../../locale'
+
+interface Props {
+  peer: RemotePeer
+  streamHandle?: PeerStreamHandle
+  telemetry?: PeerStreamTelemetry
+  started: boolean
+  onStartStream: (peer: RemotePeer) => void
+  onStopStream: (peer: RemotePeer) => void
+  onPair: (peer: RemotePeer) => void
+  onExit: () => void
+  onReconnect: (peer: RemotePeer) => void
+  onQualityOverride: (tier: StreamLodTier) => void
+  onNotify: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void
+}
+
+const KEY_MAP: Record<string, string> = {
+  Enter: 'enter',
+  Tab: 'tab',
+  Backspace: 'backspace',
+  Escape: 'esc',
+  Delete: 'delete',
+  Insert: 'insert',
+  Home: 'home',
+  End: 'end',
+  PageUp: 'pageup',
+  PageDown: 'pagedown',
+  ArrowLeft: 'left',
+  ArrowRight: 'right',
+  ArrowUp: 'up',
+  ArrowDown: 'down',
+  ' ': 'space',
+}
+
+function fmtBitrate(bytesPerSec: number): string {
+  if (!bytesPerSec) return '0 KB/s'
+  if (bytesPerSec < 1024 * 1024) return `${Math.round(bytesPerSec / 1024)} KB/s`
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
+}
+
+export const FocusedRemoteStage: React.FC<Props> = ({
+  peer,
+  streamHandle,
+  telemetry,
+  started,
+  onStartStream,
+  onStopStream,
+  onPair,
+  onExit,
+  onReconnect,
+  onQualityOverride,
+  onNotify,
+}) => {
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const stageBoxRef = useRef<HTMLDivElement | null>(null)
+  const [quality, setQuality] = useState<'clear' | 'balanced' | 'economy'>('clear')
+  const [fullscreen, setFullscreen] = useState(false)
+  const [fsBarExpanded, setFsBarExpanded] = useState(false)
+  const fsHideTimer = useRef(0)
+  const [clipOpen, setClipOpen] = useState(false)
+  const [clipText, setClipText] = useState('')
+  const [windowsOpen, setWindowsOpen] = useState(false)
+  const [windowsList, setWindowsList] = useState<Array<{ hwnd: number; title: string; process: string; foreground: boolean }>>([])
+  const [kbCaptured, setKbCaptured] = useState(true)
+  const dragging = useRef(false)
+  const lastMoveAt = useRef(0)
+
+  useEffect(() => {
+    onQualityOverride(quality)
+  }, [quality, onQualityOverride])
+
+  useEffect(() => {
+    if (streamHandle && canvasRef.current) {
+      streamHandle.attachCanvas(canvasRef.current)
+    }
+    return () => {
+      streamHandle?.attachCanvas(null)
+    }
+  }, [streamHandle])
+
+  useEffect(() => {
+    const onFs = () => {
+      const active = Boolean(document.fullscreenElement)
+      setFullscreen(active)
+      if (!active) setFsBarExpanded(false)
+    }
+    document.addEventListener('fullscreenchange', onFs)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFs)
+      window.clearTimeout(fsHideTimer.current)
+    }
+  }, [])
+
+  const openFsBar = () => {
+    window.clearTimeout(fsHideTimer.current)
+    setFsBarExpanded(true)
+  }
+
+  const scheduleHideFsBar = () => {
+    window.clearTimeout(fsHideTimer.current)
+    fsHideTimer.current = window.setTimeout(() => setFsBarExpanded(false), 420)
+  }
+
+  const status = !peer.has_key
+    ? 'unpaired'
+    : !started
+      ? 'idle'
+      : (telemetry?.status || 'connecting')
+  const isLive = status === 'live'
+  const controlAllowed = telemetry?.controlAllowed !== false
+  const isMobile = peer.device_kind === 'mobile'
+  const remoteCursors = telemetry?.remoteCursors || []
+
+  // Physical keyboard forwarding while stage is active
+  useEffect(() => {
+    if (!kbCaptured || !isLive || !streamHandle || !controlAllowed) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+      if (e.key === 'Escape' && e.shiftKey) {
+        e.preventDefault()
+        onExit()
+        return
+      }
+      const mods: string[] = []
+      if (e.ctrlKey) mods.push('ctrl')
+      if (e.altKey) mods.push('alt')
+      if (e.shiftKey) mods.push('shift')
+      if (e.metaKey) mods.push('win')
+
+      const mapped = KEY_MAP[e.key] || (/^F([1-9]|1[0-2])$/.test(e.key) ? e.key.toLowerCase() : '')
+      if (mods.length > 0 && (mapped || /^[\x20-\x7e]$/.test(e.key))) {
+        const keyStr = mapped || e.key.toLowerCase()
+        if (keyStr.length === 1 || mapped) {
+          e.preventDefault()
+          streamHandle.sendInput('chord', { modifiers: mods, key: keyStr })
+          return
+        }
+      }
+      if (mapped) {
+        e.preventDefault()
+        streamHandle.sendInput('chord', { modifiers: [], key: mapped })
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault()
+        streamHandle.sendInput('key', { key: e.key })
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [kbCaptured, isLive, streamHandle, controlAllowed, onExit])
+
+  const normCoords = (e: React.PointerEvent | React.WheelEvent) => {
+    const el = canvasRef.current
+    if (!el) return null
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return null
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    }
+  }
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (!isLive || !streamHandle) return
+    const pt = normCoords(e)
+    if (!pt) return
+    if (controlAllowed) {
+      dragging.current = true
+      ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+      if (e.button === 1) {
+        streamHandle.sendInput('middle', { x: pt.x, y: pt.y })
+      } else {
+        streamHandle.sendInput('down', { x: pt.x, y: pt.y, right: e.button === 2 })
+      }
+    } else {
+      streamHandle.sendCursor(pt.x, pt.y, true)
+    }
+  }
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!isLive || !streamHandle) return
+    const now = performance.now()
+    if (now - lastMoveAt.current < 16) return
+    lastMoveAt.current = now
+    const pt = normCoords(e)
+    if (!pt) return
+    if (dragging.current && controlAllowed) {
+      streamHandle.sendInput('move', { x: pt.x, y: pt.y })
+    } else if (controlAllowed) {
+      streamHandle.sendInput('hover', { x: pt.x, y: pt.y })
+    } else {
+      streamHandle.sendCursor(pt.x, pt.y, false)
+    }
+  }
+
+  const onPointerUp = (e: React.PointerEvent) => {
+    if (!dragging.current) return
+    dragging.current = false
+    try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* ignore */ }
+    const pt = normCoords(e)
+    if (pt && streamHandle) {
+      streamHandle.sendInput('up', { x: pt.x, y: pt.y })
+    }
+  }
+
+  const onWheel = (e: React.WheelEvent) => {
+    if (!isLive || !streamHandle || !controlAllowed) return
+    e.preventDefault()
+    const pt = normCoords(e)
+    if (!pt) return
+    const delta = Math.max(-600, Math.min(600, Math.round(-e.deltaY)))
+    if (delta !== 0) {
+      streamHandle.sendInput('scroll', { x: pt.x, y: pt.y, delta, horizontal: e.shiftKey })
+    }
+  }
+
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await rootRef.current?.requestFullscreen()
+    } catch { /* ignore */ }
+  }
+
+  const saveScreenshot = () => {
+    const cv = canvasRef.current
+    if (!cv || !cv.width || !cv.height) return
+    cv.toBlob((blob) => {
+      if (!blob) return
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${peer.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}-${Date.now()}.png`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+      onNotify(t('已保存当前远端截图', 'Screenshot saved'), 'success')
+    }, 'image/png')
+  }
+
+  const openWindows = async () => {
+    if (!streamHandle) return
+    if (windowsOpen) {
+      setWindowsOpen(false)
+      return
+    }
+    try {
+      const res = await streamHandle.listWindows()
+      setWindowsList(res.windows || [])
+      setWindowsOpen(true)
+    } catch (e: any) {
+      onNotify(e?.message || t('无法读取远端窗口列表', 'Failed to list windows'), 'warn')
+    }
+  }
+
+  const switchNextMonitor = async () => {
+    if (!streamHandle || !telemetry || telemetry.monitors <= 1) return
+    const next = (telemetry.monitor + 1) % telemetry.monitors
+    try {
+      const res = await streamHandle.switchMonitor(next)
+      onNotify(t(`已切换至屏幕 ${res.monitor + 1}/${res.monitors}`, `Monitor ${res.monitor + 1}/${res.monitors}`), 'info')
+    } catch (e: any) {
+      onNotify(e?.message || t('切换显示器失败', 'Monitor switch failed'), 'error')
+    }
+  }
+
+  const sendClip = async (paste: boolean) => {
+    if (!streamHandle || !clipText.trim()) return
+    try {
+      await streamHandle.pushClipboard(clipText, paste)
+      onNotify(paste ? t('已发送到远端并粘贴', 'Pasted to remote') : t('已写入远端剪贴板', 'Copied to remote clipboard'), 'success')
+      setClipText('')
+      setClipOpen(false)
+    } catch (e: any) {
+      onNotify(e?.message || t('发送失败', 'Clipboard push failed'), 'error')
+    }
+  }
+
+  return (
+    <div ref={rootRef} className="cc-focus-stage" data-fullscreen={fullscreen} role="region" aria-label={t('单设备远程操控', 'Single device remote control')}>
+      {/* Fullscreen Top Hover Trigger Zone & Compact Auto-Retracting Handle Pill */}
+      {fullscreen && !fsBarExpanded && (
+        <div
+          className="cc-fs-trigger-zone"
+          onMouseEnter={openFsBar}
+          onClick={openFsBar}
+        >
+          <div className="cc-fs-pill">
+            <span className="cc-dot-live" />
+            <span className="truncate max-w-[160px]">{peer.name}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Crisp Pragmatic Control Bar (Auto-retracts into top pill in fullscreen!) */}
+      <header
+        className="cc-focus-bar"
+        data-fullscreen={fullscreen}
+        data-expanded={!fullscreen || fsBarExpanded}
+        onMouseEnter={fullscreen ? openFsBar : undefined}
+        onMouseLeave={fullscreen ? scheduleHideFsBar : undefined}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            className="cc-focus-back"
+            onClick={onExit}
+            aria-label={t('返回中控画布', 'Back to control canvas')}
+          >
+            <ArrowLeft size={15} />
+            <span>{t('返回画布', 'Back to canvas')}</span>
+          </button>
+
+          <span className="h-4 w-px bg-slate-200" />
+          <DeviceIdentityBadge logo={peer.logo} color={peer.color} size={24} />
+          <div className="min-w-0">
+            <div className="cc-focus-title flex items-center gap-1.5 text-[13px] font-semibold truncate">
+              {isMobile ? <Smartphone size={12} className="opacity-60" /> : <Monitor size={12} className="opacity-60" />}
+              <span className="truncate">{peer.name}</span>
+              {peer.trust_mode === 'permanent' && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
+                  <ShieldCheck size={10} />{t('长期信任', 'Trusted')}
+                </span>
+              )}
+              {!controlAllowed && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
+                  <Eye size={10} />{t('仅观看', 'View only')}
+                </span>
+              )}
+            </div>
+            <div className="cc-focus-sub text-[10.5px] font-mono truncate">
+              {isLive
+                ? `${telemetry?.width || 0}×${telemetry?.height || 0} · ${telemetry?.fps || 0} fps · ${fmtBitrate(telemetry?.bytesPerSec || 0)}`
+                : status === 'idle'
+                  ? t('已就绪 · 点击启动连接', 'Ready · click Start to connect')
+                  : status === 'unpaired'
+                    ? t('尚未完成配对', 'Not paired yet')
+                    : telemetry?.error || t('正在建立高清会话…', 'Establishing clear stream…')}
+            </div>
+          </div>
+        </div>
+
+        {/* Center Minimal 3-Way Quality Selector */}
+        <div className="cc-focus-seg" role="group" aria-label={t('画面清晰度', 'Stream quality')}>
+          {(['clear', 'balanced', 'economy'] as const).map((tier) => (
+            <button
+              key={tier}
+              type="button"
+              aria-pressed={quality === tier}
+              onClick={() => setQuality(tier)}
+            >
+              {tier === 'clear' ? t('高清', 'Clear') : tier === 'balanced' ? t('均衡', 'Bal') : t('省流', 'Eco')}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {peer.has_key && (
+            <button
+              type="button"
+              className="cc-focus-tool"
+              data-active={started}
+              onClick={() => started ? onStopStream(peer) : onStartStream(peer)}
+              title={started ? t('断开当前连接', 'Disconnect') : t('启动连接', 'Start connection')}
+            >
+              <Power size={14} className={started ? 'text-emerald-600' : ''} />
+              <span className="hidden lg:inline">{started ? t('已连接', 'Connected') : t('启动', 'Start')}</span>
+            </button>
+          )}
+
+          {!isMobile && (telemetry?.monitors || 1) > 1 && (
+            <button type="button" className="cc-focus-tool" onClick={() => void switchNextMonitor()} title={t('切换显示器', 'Switch monitor')}>
+              <MonitorUp size={14} />
+              <span>{(telemetry?.monitor || 0) + 1}/{telemetry?.monitors}</span>
+            </button>
+          )}
+
+          {!isMobile && isLive && (
+            <button type="button" className="cc-focus-tool" onClick={() => void openWindows()} title={t('远端窗口列表', 'Remote windows')}>
+              <AppWindow size={14} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="cc-focus-tool"
+            data-active={kbCaptured}
+            onClick={() => setKbCaptured(v => !v)}
+            title={t('物理键盘透传开关（Shift+Esc 返回画布）', 'Keyboard forwarding')}
+          >
+            <Keyboard size={14} />
+          </button>
+
+          <button
+            type="button"
+            className="cc-focus-tool"
+            data-active={clipOpen}
+            onClick={() => setClipOpen(v => !v)}
+            title={t('发送文字到远端剪贴板/粘贴', 'Push text to clipboard')}
+          >
+            <ClipboardPaste size={14} />
+          </button>
+
+          <button type="button" className="cc-focus-tool" onClick={saveScreenshot} title={t('保存远端截图', 'Save screenshot')}>
+            <Camera size={14} />
+          </button>
+
+          <button type="button" className="cc-focus-tool" onClick={() => void toggleFullscreen()} title={fullscreen ? t('退出全屏', 'Exit fullscreen') : t('全屏', 'Fullscreen')}>
+            {fullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
+          </button>
+        </div>
+      </header>
+
+      {/* Popover: Remote Clipboard Text Push */}
+      {clipOpen && (
+        <div className="cc-focus-popover">
+          <textarea
+            rows={3}
+            className="w-full rounded-xl border border-slate-200 bg-[#f5f5f7] focus:bg-white p-2.5 text-xs text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20"
+            placeholder={t('输入或粘贴文字，一键写入远端剪贴板或直接粘贴…', 'Enter text to push or paste remotely…')}
+            value={clipText}
+            onChange={(e) => setClipText(e.target.value)}
+          />
+          <div className="flex justify-end gap-2 mt-2.5">
+            <button type="button" className="cc-focus-tool" onClick={() => void sendClip(false)}>{t('写入剪贴板', 'Copy only')}</button>
+            <button type="button" className="cc-focus-primary" onClick={() => void sendClip(true)}>{t('发送并粘贴', 'Send & paste')}</button>
+          </div>
+        </div>
+      )}
+
+      {/* Popover: Remote Window Switcher */}
+      {windowsOpen && (
+        <div className="cc-focus-popover">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-[#1d1d1f]">{t('远端活动窗口', 'Remote windows')}</span>
+            <button type="button" className="text-[11px] text-slate-400 hover:text-slate-700" onClick={() => setWindowsOpen(false)}>✕</button>
+          </div>
+          <div className="max-h-56 overflow-y-auto space-y-1">
+            {windowsList.map((w) => (
+              <button
+                key={w.hwnd}
+                type="button"
+                className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-100 text-xs text-[#1d1d1f] flex items-center justify-between gap-2"
+                onClick={async () => {
+                  try {
+                    await streamHandle?.focusWindow(w.hwnd)
+                    setWindowsOpen(false)
+                  } catch { /* ignore */ }
+                }}
+              >
+                <span className="truncate">{w.title}</span>
+                <span className="text-[10px] text-slate-400 font-mono shrink-0">{w.process}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Main Light Studio Viewport Canvas */}
+      <div ref={stageBoxRef} className="cc-focus-viewport">
+        <div className="cc-focus-canvas-wrap" data-mobile={isMobile} data-live={isLive}>
+          <canvas
+            ref={canvasRef}
+            className="cc-focus-canvas"
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+            onWheel={onWheel}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+          {/* Multiplayer Cursors Layer */}
+          {isLive && remoteCursors.length > 0 && (
+            <div className="pointer-events-none absolute inset-0 overflow-hidden">
+              {remoteCursors.map((c) => (
+                <RemoteMultiplayerCursor key={c.id} cursor={c} />
+              ))}
+            </div>
+          )}
+
+          {!isLive && (
+            <div className="cc-focus-wait">
+              {status === 'unpaired' ? (
+                <>
+                  <div className="cc-overlay-emblem"><Link2 size={20} className="text-[#0071e3]" /></div>
+                  <div className="text-[15px] font-semibold text-[#1d1d1f]">{t('设备尚未完成配对', 'Device not paired yet')}</div>
+                  <p className="text-[12px] text-[#6e6e73] max-w-[280px]">{t('完成一次安全配对后即可在此享受高清低延迟远程操控', 'Pair once to unlock clear low-latency remote control')}</p>
+                  <button type="button" className="cc-focus-primary" onClick={() => onPair(peer)}>
+                    <Link2 size={13} />{t('立即连接配对', 'Pair device')}
+                  </button>
+                </>
+              ) : status === 'idle' ? (
+                <>
+                  <div className="cc-overlay-emblem cc-emblem-ready">
+                    {isMobile ? <Smartphone size={20} className="text-[#0071e3]" /> : <Monitor size={20} className="text-[#0071e3]" />}
+                  </div>
+                  <div className="text-[15px] font-semibold text-[#1d1d1f]">{t('设备已就绪 · 待启动连接', 'Ready to connect')}</div>
+                  <p className="text-[12px] text-[#6e6e73] max-w-[280px]">{t('启动后将保持高清实时画面与键鼠操控，随时可点击右上角断开', 'Start streaming to view and control this device in full detail')}</p>
+                  <button type="button" className="cc-focus-primary" onClick={() => onStartStream(peer)}>
+                    <Play size={13} fill="currentColor" />{t('启动连接', 'Start connection')}
+                  </button>
+                </>
+              ) : status === 'connecting' ? (
+                <>
+                  <div className="cc-overlay-emblem cc-emblem-loading">
+                    <DeviceIdentityBadge logo={peer.logo} color={peer.color} size={24} />
+                  </div>
+                  <div className="text-[14px] font-semibold text-[#1d1d1f]">{t('正在建立高清安全通道…', 'Establishing secure clear stream…')}</div>
+                  <div className="cc-loading-track w-[180px]" aria-hidden="true">
+                    <div className="cc-loading-bar" />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="cc-overlay-emblem"><WifiOff size={20} className="text-amber-600" /></div>
+                  <div className="text-[14px] font-semibold text-[#1d1d1f]">{telemetry?.error || t('设备暂未响应', 'Device unavailable')}</div>
+                  <button type="button" className="cc-focus-primary" onClick={() => onReconnect(peer)}>
+                    <RefreshCw size={13} />{t('重新连接', 'Reconnect')}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Mobile navigation dock when controlling a Phone */}
+        {isMobile && isLive && controlAllowed && (
+          <div className="cc-mobile-nav-dock">
+            <button type="button" onClick={() => streamHandle?.sendInput('key', { key: 'esc' })} title={t('返回', 'Back')}>
+              <ArrowLeft size={16} />
+            </button>
+            <button type="button" onClick={() => streamHandle?.sendInput('chord', { modifiers: [], key: 'home' })} title={t('主页', 'Home')}>
+              <Home size={16} />
+            </button>
+            <button type="button" onClick={() => streamHandle?.sendInput('chord', { modifiers: ['alt'], key: 'tab' })} title={t('多任务', 'Recent apps')}>
+              <Layers size={16} />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

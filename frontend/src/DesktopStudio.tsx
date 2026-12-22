@@ -91,11 +91,11 @@ export default function DesktopStudioApp() {
   const [consoleHeight, setConsoleHeight] = useState(176)
   const [toasts, setToasts] = useState<ToastItem[]>([])
 
-  // Mobile QR Pairing Modal
+  // Remote Access Modal (live presence is handled exclusively by the Windows native floating card)
   const [showMobileModal, setShowMobileModal] = useState(false)
-  const [sharing, setSharing] = useState(false)
-  const refreshShare = () => { void localShare().then(s=>setSharing(s.busy)).catch(()=>{}) }
-  useEffect(()=>{refreshShare()},[])
+  const refreshShare = useCallback(() => {
+    void localShare().catch(() => {})
+  }, [])
   const [mobileInfo, setMobileInfo] = useState<MobileInfo | null>(null)
   // Command palette & Ctrl+, Settings Modal
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -264,7 +264,12 @@ export default function DesktopStudioApp() {
     const connect = () => {
       ws = createEventSocket((evt) => {
         if (evt.type === 'remote_changed') {
-          setSharing(evt.data.busy)
+          // Live inbound presence is displayed by the unified Windows native floating HUD
+        } else if (evt.type === 'pair_requested') {
+          notify(
+            `收到「${evt.data.label || '远程设备'}」连接申请（核对码 ${evt.data.verify_code || '----'}），请点右上角连接图标审批`,
+            'info',
+          )
         } else if (evt.type === 'run_started') {
           setSelectedRunId(evt.data.run_id)
           refreshAll()
@@ -459,8 +464,8 @@ export default function DesktopStudioApp() {
       {
         id: 'act_mobile',
         group: t('快捷工具','Tools'),
-        title: t('扫码连接手机','Pair phone'),
-        sub: t('随时在手机端回复截图反馈与补充数据池','Handle approvals and add data from your phone'),
+        title: t('远程互联与设备授权','Remote access & pairing'),
+        sub: t('查看 9 位识别码、固定连接二维码及已授权设备权限','View 9-digit ID, QR pairing and authorized devices'),
         icon: Smartphone,
         action: () => openMobileModal(),
       },
@@ -543,10 +548,6 @@ export default function DesktopStudioApp() {
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
-        {sharing && <div className="flex items-center justify-center gap-4 bg-blue-700 text-white py-2 text-xs">
-          手机正在控制主屏幕 · Ctrl + Shift + F12 急停
-          <button className="rounded-full bg-white px-3 py-1 text-blue-800" onClick={()=>localShare('disconnect').then(refreshShare).catch(e=>notify(e.message,'error'))}>断开本次连接</button>
-        </div>}
         {/* Top Global Header Bar — Slim Architectural Header */}
         <header className="studio-header h-[52px] shrink-0 px-2 sm:px-3.5 bg-white border-b border-slate-200 flex items-center justify-between gap-1 sm:gap-3">
           <div className="flex items-center gap-1 sm:gap-3 min-w-0">
@@ -615,13 +616,13 @@ export default function DesktopStudioApp() {
                   <Button
                     variant="ghost"
                     size="icon"
-                    aria-label={t('连接手机','Pair phone')} onClick={openMobileModal}
+                    aria-label={t('远程互联','Remote access')} onClick={openMobileModal}
                     className="relative h-8 w-8 rounded-lg text-[#52525b] hover:text-[#18181b] hover:bg-[#f4f4f5]"
                   >
                     <Smartphone className="w-4 h-4" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>{t('连接手机','Pair phone')}</TooltipContent>
+                <TooltipContent>{t('远程互联与授权', 'Remote access')}</TooltipContent>
               </Tooltip>
 
               <Tooltip>

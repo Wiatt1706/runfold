@@ -13,6 +13,7 @@ from app.api import (
     blueprints,
     copilot,
     mcp,
+    peers,
     pools,
     presets,
     remote,
@@ -191,7 +192,14 @@ async def lan_pin_guard(request: Request, call_next):
                 return JSONResponse(status_code=403, content={"detail": "请先在电脑端设置手机访问口令"})
             if pin:
                 provided = request.headers.get("X-AutoForge-Pin") or request.query_params.get("pin") or ""
-                if provided != pin:
+                binding_hdr = (request.headers.get("X-Runfold-Binding") or "").strip()
+                trusted_remote = (
+                    path.startswith("/api/remote/")
+                    and not path.startswith("/api/remote/local")
+                    and bool(binding_hdr)
+                    and remote.access.has_binding(binding_hdr)
+                )
+                if provided != pin and not trusted_remote:
                     return JSONResponse(status_code=401, content={"detail": "需要访问口令 (PIN)", "pin_required": True})
     return await call_next(request)
 
@@ -208,6 +216,7 @@ app.add_middleware(
 
 app.include_router(workflows.router)
 app.include_router(remote.router)
+app.include_router(peers.router)
 app.include_router(schedules.router)
 app.include_router(tools.router)
 app.include_router(updates.router)

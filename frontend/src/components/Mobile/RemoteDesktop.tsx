@@ -24,7 +24,9 @@ import { readDesktopQr } from '../../utils/pairing'
 import { drawTiles, type DesktopSample } from '../../api/desktopStream'
 import { t } from '../../locale'
 import { checkRun, deviceState, pairDevice, forgetDevice, requestPause, connectDesktop, transientRemoteError, type DesktopLink } from '../../api/remote'
-import type { ActiveRunInfo, ApprovalItem, RunLogEntry } from '../../types'
+import type { ActiveRunInfo, ApprovalItem, RemoteCursorInfo, RunLogEntry } from '../../types'
+import { RemoteMultiplayerCursor } from '../ui/DeviceIdentityMark'
+import { loadMobileIdentity } from './useMobileHost'
 import './remote.css'
 
 const center = {x:.5,y:.5}
@@ -64,6 +66,7 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
   const [windowSheet,setWindowSheet]=useState(false)
   const [monitors,setMonitors]=useState(1)
   const [monitorIdx,setMonitorIdx]=useState(0)
+  const [peerCursors,setPeerCursors]=useState<RemoteCursorInfo[]>([])
   const [desktop,setDesktop]=useState({width:0,height:0})
   const [collapsed,setCollapsed]=useState(false)
   const [menu,setMenu]=useState(false)
@@ -635,7 +638,12 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
         const {resting:idle,mode}=preferences.current
         const profile=mode==='auto'?quality.profile:mode
         const turnDelta=link.current?.kind==='rtc'?quality.takeTurnBytesDelta():0
-        if(!send('alive',turnDelta>0?{low:profile!=='clear',profile,idle,auto:mode==='auto',local_pointer:!!data.local_pointer,turn_bytes_delta:turnDelta}:{low:profile!=='clear',profile,idle,auto:mode==='auto',local_pointer:!!data.local_pointer}))return
+        const mobId = loadMobileIdentity()
+        const identity = { label: mobId.deviceName, color: mobId.color, logo: mobId.logo, device_kind: 'mobile' }
+        if(!send('alive',turnDelta>0?{low:profile!=='clear',profile,idle,auto:mode==='auto',local_pointer:!!data.local_pointer,turn_bytes_delta:turnDelta,identity}:{low:profile!=='clear',profile,idle,auto:mode==='auto',local_pointer:!!data.local_pointer,identity}))return
+        if(Array.isArray(data.remote_cursors)){
+          setPeerCursors(data.remote_cursors.filter(c=>!c.self))
+        }
         setKeyboard(!!data.keyboard)
         setBatchText(!!data.batch_text)
         setShortcuts(!!data.shortcuts)
@@ -648,7 +656,7 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
           setDesktop(prev=>prev.width===width&&prev.height===height?prev:{width,height})
         }
         setSignal(lagRef.current>=220?'poor':lagRef.current>=95?'fair':'good')
-        currentProfile=data.profile
+        currentProfile=(data.profile==='clear'||data.profile==='balanced'||data.profile==='economy')?data.profile:undefined
         if(!hadPicture.current){
           hadPicture.current=true
           pointer.seed(data)
@@ -892,6 +900,7 @@ export function RemoteDesktop({host,run,approval,logs,exit,paused,onResolved,ini
           transform:'translate3d('+((.5-origin.x)*size.width*zoom)+'px,'+((.5-origin.y)*size.height*zoom)+'px,0) scale('+zoom+')'}}>
           <video autoPlay playsInline muted ref={video} onResize={resize} hidden={streaming}/>
           <canvas ref={canvas} hidden={!streaming}/>
+          {peerCursors.map(c => <RemoteMultiplayerCursor key={c.id} cursor={c} />)}
         </div>
         <div ref={cursor} className="rf-remote-cursor" hidden={pointer.outside||pausedView}>
           <PointerArrow pulse={gestures.pulse} netState={netState} syncPending={syncPending} arming={!!gestures.arming}/>

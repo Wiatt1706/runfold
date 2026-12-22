@@ -305,7 +305,7 @@ def check_workspace(db):
         assert len(resolutions) == 3 and resolutions[-1][0]["decision"] == "release" and resolutions[-1][1] == 200
         assert db.get_pool(pool_id, status="available")["items"][0]["seq"] == 2
         check_grid(page, db, click, preview)
-        click("Approvals · 1")
+        click("Control Canvas · 1")
         click("Yes")
         preview("approval")
         click("Approve")
@@ -637,7 +637,7 @@ def check_workspace(db):
         click("← 返回模板列表")
         page.keyboard.press("Escape")
         page.set_viewport_size({"width": 1320, "height": 800})
-        click("人工协助 · 2")
+        click("中控画布 · 2")
         page.get_by_placeholder("输入回复").fill("T-001")
         page.locator(".ops-row").filter(has_text="标记位置测试").click()
         page.locator(".review-image img").click()

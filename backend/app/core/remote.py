@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import threading
 import time
@@ -15,6 +16,26 @@ from typing import Any
 from app.config import DATA_DIR
 from app.database import VaultCipher
 from app.core.input_engine import InputEngine
+
+
+def _sanitize_color(raw: Any, default: str = "#365ce5") -> str:
+    val = str(raw or "").strip()
+    return val.lower() if re.fullmatch(r"#[0-9a-fA-F]{6}", val) else default
+
+
+def _sanitize_logo(raw: Any, default: str = "fold") -> str:
+    val = str(raw or "").strip()[:120]
+    return val or default
+
+
+def _sanitize_kind(raw: Any, default: str = "mobile") -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in ("desktop", "mobile", "web") else default
+
+
+def _sanitize_trust_mode(raw: Any, default: str = "permanent") -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in ("permanent", "session", "timed") else default
 
 
 def signature(key: str, *parts: str) -> str:
@@ -49,23 +70,39 @@ class DesktopAccess:
         self._sessions: dict[str, Any] = {}
         self._legacy_session: Any = None
         self._pending_pairs: dict[str, dict[str, Any]] = {}
+        self._cursors: dict[str, dict[str, Any]] = {}
         if path and path.exists():
             try:
                 saved = json.loads(self._cipher.decrypt(path.read_text("ascii")))
+                now_ts = int(time.time())
+                pruned = False
                 if isinstance(saved.get("devices"), dict):
                     if not saved["devices"]:
                         self._pair_defaults = {key: saved.get(key) is True for key in self._pair_defaults}
                     for b, info in saved["devices"].items():
                         if isinstance(b, str) and b and isinstance(info, dict) and len(str(info.get("key") or "")) == 64:
+                            trust_mode = _sanitize_trust_mode(info.get("trust_mode"), "permanent")
+                            expires_at = int(info.get("expires_at") or 0)
+                            # Session-scoped grants never survive a process restart; expired timed grants are pruned.
+                            if trust_mode == "session" or (expires_at > 0 and now_ts >= expires_at):
+                                pruned = True
+                                continue
                             kb = info.get("keyboard") is True
                             self._devices[b] = {
                                 "key": info["key"],
                                 "direct": info.get("direct", True) is True,
+                                "control": info.get("control", True) is True,
                                 "keyboard": kb,
                                 "shortcuts": kb and info.get("shortcuts") is True,
                                 "clipboard": info.get("clipboard", True) is True,
                                 "label": str(info.get("label") or "")[:40],
+                                "device_kind": _sanitize_kind(info.get("device_kind"), "mobile"),
+                                "logo": _sanitize_logo(info.get("logo"), "fold"),
+                                "color": _sanitize_color(info.get("color"), "#365ce5"),
+                                "trust_mode": trust_mode,
+                                "expires_at": expires_at,
                                 "paired_at": int(info.get("paired_at") or 0),
+                                "last_seen": int(info.get("last_seen") or 0),
                             }
                     latest = str(saved.get("latest") or "")
                     if latest not in self._devices and self._devices:
@@ -78,6 +115,11 @@ class DesktopAccess:
                         self.keyboard = cur["keyboard"]
                         self.shortcuts = cur["shortcuts"]
                         self.clipboard = cur["clipboard"]
+                    if pruned and self._devices:
+                        try:
+                            self._save(self.binding, self._key, self.direct, self.keyboard, self.shortcuts, self.clipboard)
+                        except OSError:
+                            pass
                 elif len(saved.get("key", "")) == 64 and saved.get("binding"):
                     b = saved["binding"]
                     kb = saved["keyboard"] is True
@@ -87,9 +129,15 @@ class DesktopAccess:
                     self._devices[b] = {
                         "key": saved["key"],
                         "direct": dr,
+                        "control": True,
                         "keyboard": kb,
                         "shortcuts": sc,
                         "clipboard": cb,
+                        "device_kind": "mobile",
+                        "logo": "fold",
+                        "color": "#365ce5",
+                        "trust_mode": "permanent",
+                        "expires_at": 0,
                     }
                     self.binding = b
                     self.keyboard = kb
@@ -135,9 +183,36 @@ class DesktopAccess:
         with self.lock:
             if self._legacy_session is sess:
                 self._legacy_session = None
+            removed_keys: list[str] = []
             for k, v in list(self._sessions.items()):
                 if v is sess:
                     self._sessions.pop(k, None)
+                    removed_keys.append(k)
+            sid = getattr(sess, "session_id", "") or getattr(sess, "nonce", "")
+            if sid:
+                self._cursors.pop(sid, None)
+            for rk in removed_keys:
+                self._cursors.pop(rk, None)
+            # If this was a one-time session-scoped grant and no active sessions use it anymore, expire it.
+            sess_key = getattr(sess, "key", "")
+            if sess_key:
+                still_active = any(getattr(s, "key", "") == sess_key for s in self._sessions.values())
+                if not still_active and (self._legacy_session is None or getattr(self._legacy_session, "key", "") != sess_key):
+                    for b, info in list(self._devices.items()):
+                        if info.get("key") == sess_key and info.get("trust_mode") == "session":
+                            self._devices.pop(b, None)
+                            if self.binding == b:
+                                nxt_b = next(iter(self._devices), "")
+                                self.binding = nxt_b
+                                self._key = self._devices[nxt_b]["key"] if nxt_b else ""
+                            try:
+                                if self._devices:
+                                    self._save(self.binding, self._key, self.direct, self.keyboard, self.shortcuts, self.clipboard)
+                                elif self._path:
+                                    self._path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            break
             return not self.busy
 
     @property
@@ -145,8 +220,110 @@ class DesktopAccess:
         with self.lock:
             return self._legacy_session is not None or bool(self._sessions)
 
+    def _is_device_active_locked(self, info: dict[str, Any]) -> bool:
+        exp = int(info.get("expires_at") or 0)
+        return exp <= 0 or time.time() < exp
+
+    def _prune_expired_devices_locked(self) -> None:
+        now_ts = time.time()
+        expired = [b for b, info in self._devices.items() if int(info.get("expires_at") or 0) > 0 and now_ts >= int(info["expires_at"])]
+        if not expired:
+            return
+        for b in expired:
+            self._devices.pop(b, None)
+        if self.binding not in self._devices:
+            nxt_b = next(iter(self._devices), "")
+            self.binding = nxt_b
+            self._key = self._devices[nxt_b]["key"] if nxt_b else ""
+        try:
+            if self._devices:
+                self._save(self.binding, self._key, self.direct, self.keyboard, self.shortcuts, self.clipboard)
+            elif self._path:
+                self._path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def device_for_key(self, key: str) -> tuple[str, dict[str, Any]] | None:
+        if not key:
+            return None
+        with self.lock:
+            self._prune_expired_devices_locked()
+            for b, info in self._devices.items():
+                if info.get("key") == key and self._is_device_active_locked(info):
+                    return b, dict(info)
+            return None
+
+    def device_for_binding(self, binding: str) -> dict[str, Any] | None:
+        if not binding:
+            return None
+        with self.lock:
+            self._prune_expired_devices_locked()
+            info = self._devices.get(binding)
+            if info and self._is_device_active_locked(info):
+                return dict(info)
+            return None
+
+    def update_cursor(
+        self,
+        session_id: str,
+        *,
+        binding: str = "",
+        label: str = "",
+        color: str = "#365ce5",
+        logo: str = "fold",
+        device_kind: str = "desktop",
+        x: float = 0.5,
+        y: float = 0.5,
+        clicking: bool = False,
+    ) -> None:
+        if not session_id:
+            return
+        now = time.monotonic()
+        with self.lock:
+            self._cursors[session_id] = {
+                "id": session_id,
+                "binding": binding,
+                "label": (label or "远程设备")[:40],
+                "color": _sanitize_color(color),
+                "logo": _sanitize_logo(logo),
+                "device_kind": _sanitize_kind(device_kind, "desktop"),
+                "x": max(0.0, min(1.0, float(x))),
+                "y": max(0.0, min(1.0, float(y))),
+                "clicking": bool(clicking),
+                "updated_at": now,
+            }
+
+    def remove_cursor(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self.lock:
+            self._cursors.pop(session_id, None)
+
+    def active_cursors(self, self_session_id: str = "") -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self.lock:
+            stale = [sid for sid, item in self._cursors.items() if now - item["updated_at"] > 4.5]
+            for sid in stale:
+                self._cursors.pop(sid, None)
+            return [
+                {
+                    "id": item["id"],
+                    "binding": item["binding"],
+                    "label": item["label"],
+                    "color": item["color"],
+                    "logo": item["logo"],
+                    "device_kind": item["device_kind"],
+                    "x": round(item["x"], 4),
+                    "y": round(item["y"], 4),
+                    "clicking": item["clicking"],
+                    "self": item["id"] == self_session_id,
+                }
+                for item in self._cursors.values()
+            ]
+
     def list_devices(self) -> list[dict[str, Any]]:
         with self.lock:
+            self._prune_expired_devices_locked()
             active_keys = {getattr(s, "key", "") for s in self._sessions.values()}
             if self._legacy_session is not None:
                 active_keys.add(getattr(self._legacy_session, "key", ""))
@@ -155,9 +332,19 @@ class DesktopAccess:
                 rows.append({
                     "binding": b,
                     "label": info.get("label") or f"设备 · {b[-6:]}",
+                    "device_kind": _sanitize_kind(info.get("device_kind"), "mobile"),
+                    "logo": _sanitize_logo(info.get("logo"), "fold"),
+                    "color": _sanitize_color(info.get("color"), "#365ce5"),
+                    "trust_mode": _sanitize_trust_mode(info.get("trust_mode"), "permanent"),
+                    "expires_at": int(info.get("expires_at") or 0),
                     "paired_at": int(info.get("paired_at") or 0),
+                    "last_seen": int(info.get("last_seen") or 0),
                     "online": info["key"] in active_keys,
                     "direct": bool(info.get("direct", True)),
+                    "control": bool(info.get("control", True)),
+                    "keyboard": bool(info.get("keyboard", True)),
+                    "shortcuts": bool(info.get("shortcuts", True)),
+                    "clipboard": bool(info.get("clipboard", True)),
                 })
             rows.sort(key=lambda r: (not r["online"], -r["paired_at"]))
             return rows
@@ -177,6 +364,10 @@ class DesktopAccess:
                     "pending_id": pid,
                     "verify_code": p["verify_code"],
                     "label": p["label"],
+                    "device_kind": p.get("device_kind", "mobile"),
+                    "logo": p.get("logo", "fold"),
+                    "color": p.get("color", "#365ce5"),
+                    "want_permanent": bool(p.get("want_permanent", True)),
                     "created_at": p["created_at"],
                 }
                 for pid, p in self._pending_pairs.items() if p["status"] == "pending"
@@ -192,9 +383,24 @@ class DesktopAccess:
             if p and p["status"] == "pending" and p["binding"] == self._pair_binding(client):
                 del self._pending_pairs[pending_id]
 
-    def request_pair(self, client: str, label: str = "", pin: str = "", expected_pin: str = "") -> dict[str, Any]:
+    def request_pair(
+        self,
+        client: str,
+        label: str = "",
+        pin: str = "",
+        expected_pin: str = "",
+        *,
+        device_kind: str = "mobile",
+        logo: str = "fold",
+        color: str = "#365ce5",
+        want_permanent: bool = True,
+    ) -> dict[str, Any]:
         clean_client = (client or "").strip() or secrets.token_hex(32)
-        clean_label = (label or "手机设备").strip()[:40] or "手机设备"
+        clean_kind = _sanitize_kind(device_kind, "mobile")
+        default_label = "远程电脑" if clean_kind == "desktop" else "手机设备"
+        clean_label = (label or default_label).strip()[:40] or default_label
+        clean_logo = _sanitize_logo(logo)
+        clean_color = _sanitize_color(color)
         binding = self._pair_binding(clean_client)
         with self.lock:
             now = time.monotonic()
@@ -202,12 +408,16 @@ class DesktopAccess:
                 if not expected_pin or not hmac.compare_digest(pin.strip().encode(), expected_pin.strip().encode()):
                     raise ValueError("连接口令不正确，请核对电脑端口令")
                 key = secrets.token_hex(32)
-                self._commit_device_locked(binding, key, clean_label)
+                self._commit_device_locked(
+                    binding, key, clean_label,
+                    device_kind=clean_kind, logo=clean_logo, color=clean_color,
+                    trust_mode="permanent" if want_permanent else "session",
+                )
                 # A late approval of the original scan would rotate the new key again.
                 self._pending_pairs = {
                     pid: p for pid, p in self._pending_pairs.items() if p["binding"] != binding
                 }
-                return {"status": "approved", "binding": binding, "key": key}
+                return {"status": "approved", "binding": binding, "key": key, "trust_mode": self._devices[binding]["trust_mode"]}
             self._expire_pairs_locked(now)
             for pid, p in self._pending_pairs.items():
                 if p.get("binding") == binding and p.get("status") == "pending":
@@ -219,6 +429,10 @@ class DesktopAccess:
             self._pending_pairs[pid] = {
                 "binding": binding,
                 "label": clean_label,
+                "device_kind": clean_kind,
+                "logo": clean_logo,
+                "color": clean_color,
+                "want_permanent": bool(want_permanent),
                 "verify_code": verify_code,
                 "status": "pending",
                 "created_at": int(time.time()),
@@ -227,12 +441,24 @@ class DesktopAccess:
             }
             return {"status": "pending", "pending_id": pid, "verify_code": verify_code}
 
-    def approve_pair(self, pending_id: str, approve: bool = True) -> dict[str, Any]:
+    def approve_pair(
+        self,
+        pending_id: str,
+        approve: bool = True,
+        *,
+        direct: bool | None = None,
+        control: bool | None = None,
+        keyboard: bool | None = None,
+        shortcuts: bool | None = None,
+        clipboard: bool | None = None,
+        trust_mode: str | None = None,
+        ttl_hours: int = 0,
+    ) -> dict[str, Any]:
         with self.lock:
             p = self._pending_pairs.get(pending_id)
             if not p or p.get("expires", 0) <= time.monotonic():
                 self._pending_pairs.pop(pending_id, None)
-                raise LookupError("配对请求已过期，请让手机重新发起连接")
+                raise LookupError("配对请求已过期，请让对方设备重新发起连接")
             if p["status"] != "pending":
                 raise LookupError("配对请求已处理")
             if not approve:
@@ -241,11 +467,30 @@ class DesktopAccess:
                 return {"ok": True, "status": "rejected"}
             key = secrets.token_hex(32)
             binding = p["binding"]
-            self._commit_device_locked(binding, key, p["label"])
+            resolved_mode = _sanitize_trust_mode(
+                trust_mode if trust_mode is not None else ("permanent" if p.get("want_permanent", True) else "session"),
+                "permanent",
+            )
+            expires_at = (int(time.time()) + max(1, int(ttl_hours)) * 3600) if (resolved_mode == "timed" and ttl_hours > 0) else 0
+            self._commit_device_locked(
+                binding,
+                key,
+                p["label"],
+                device_kind=p.get("device_kind", "mobile"),
+                logo=p.get("logo", "fold"),
+                color=p.get("color", "#365ce5"),
+                direct=direct,
+                control=control,
+                keyboard=keyboard,
+                shortcuts=shortcuts,
+                clipboard=clipboard,
+                trust_mode=resolved_mode,
+                expires_at=expires_at,
+            )
             p["status"] = "approved"
             p["key"] = key
             p["expires"] = time.monotonic() + 60
-            return {"ok": True, "status": "approved", "binding": binding}
+            return {"ok": True, "status": "approved", "binding": binding, "trust_mode": resolved_mode}
 
     def poll_pair(self, pending_id: str) -> dict[str, Any]:
         with self.lock:
@@ -257,9 +502,15 @@ class DesktopAccess:
             if status == "approved":
                 self._pending_pairs.pop(pending_id, None)
                 # Revocation or a newer approval may have invalidated this grant.
-                if self._devices.get(p["binding"], {}).get("key") != p["key"]:
+                dev = self._devices.get(p["binding"])
+                if not dev or dev.get("key") != p["key"]:
                     return {"status": "expired"}
-                return {"status": "approved", "binding": p["binding"], "key": p["key"]}
+                return {
+                    "status": "approved",
+                    "binding": p["binding"],
+                    "key": p["key"],
+                    "trust_mode": dev.get("trust_mode", "permanent"),
+                }
             if status == "rejected":
                 self._pending_pairs.pop(pending_id, None)
                 return {"status": "rejected"}
@@ -271,13 +522,55 @@ class DesktopAccess:
         current = self._devices.get(self.binding, self._pair_defaults)
         return {k: current[k] for k in self._pair_defaults}
 
-    def _commit_device_locked(self, binding: str, key: str, label: str) -> None:
-        # A rescan rotates the key without re-enabling permissions the PC disabled.
+    def _commit_device_locked(
+        self,
+        binding: str,
+        key: str,
+        label: str,
+        *,
+        device_kind: str = "mobile",
+        logo: str = "fold",
+        color: str = "#365ce5",
+        direct: bool | None = None,
+        control: bool | None = None,
+        keyboard: bool | None = None,
+        shortcuts: bool | None = None,
+        clipboard: bool | None = None,
+        trust_mode: str = "permanent",
+        expires_at: int = 0,
+    ) -> None:
+        # A rescan rotates the key without re-enabling permissions the PC disabled unless explicitly passed.
+        existed = binding in self._devices
         device = self._devices.setdefault(binding, {
             **self._new_device_rights(),
+            "control": True,
             "paired_at": int(time.time()),
+            "last_seen": int(time.time()),
         })
-        device.update(key=key, label=label)
+        device.update(
+            key=key,
+            label=label,
+            device_kind=_sanitize_kind(device_kind, device.get("device_kind", "mobile")),
+            logo=_sanitize_logo(logo, device.get("logo", "fold")),
+            color=_sanitize_color(color, device.get("color", "#365ce5")),
+            trust_mode=_sanitize_trust_mode(trust_mode, "permanent"),
+            expires_at=int(expires_at or 0),
+            last_seen=int(time.time()),
+        )
+        if direct is not None:
+            device["direct"] = bool(direct)
+        if control is not None:
+            device["control"] = bool(control)
+        elif not existed:
+            device.setdefault("control", True)
+        if keyboard is not None:
+            device["keyboard"] = bool(keyboard)
+        if shortcuts is not None:
+            device["shortcuts"] = bool(device["keyboard"] and shortcuts)
+        else:
+            device["shortcuts"] = bool(device["keyboard"] and device.get("shortcuts", False))
+        if clipboard is not None:
+            device["clipboard"] = bool(clipboard)
         self.binding = binding
         self._key = key
         self.direct = device["direct"]
@@ -285,6 +578,80 @@ class DesktopAccess:
         self.shortcuts = device["shortcuts"]
         self.clipboard = device["clipboard"]
         self._save(binding, key, self.direct, self.keyboard, self.shortcuts, self.clipboard)
+
+    def update_device(
+        self,
+        binding: str,
+        *,
+        label: str | None = None,
+        direct: bool | None = None,
+        control: bool | None = None,
+        keyboard: bool | None = None,
+        shortcuts: bool | None = None,
+        clipboard: bool | None = None,
+        trust_mode: str | None = None,
+        ttl_hours: int = 0,
+    ) -> bool:
+        """Update an individual device's permissions & trust durability live without disconnecting other peers."""
+        with self.lock:
+            dev = self._devices.get(binding)
+            if not dev:
+                return False
+            if label is not None and label.strip():
+                dev["label"] = label.strip()[:40]
+            if direct is not None:
+                dev["direct"] = bool(direct)
+            if control is not None:
+                dev["control"] = bool(control)
+            if keyboard is not None:
+                dev["keyboard"] = bool(keyboard)
+            if shortcuts is not None:
+                dev["shortcuts"] = bool(dev["keyboard"] and shortcuts)
+            else:
+                dev["shortcuts"] = bool(dev["keyboard"] and dev.get("shortcuts", False))
+            if clipboard is not None:
+                dev["clipboard"] = bool(clipboard)
+            if trust_mode is not None:
+                mode = _sanitize_trust_mode(trust_mode, "permanent")
+                dev["trust_mode"] = mode
+                if mode == "permanent":
+                    dev["expires_at"] = 0
+                elif mode == "timed" and ttl_hours > 0:
+                    dev["expires_at"] = int(time.time()) + max(1, int(ttl_hours)) * 3600
+                elif mode == "session":
+                    dev["expires_at"] = 0
+            if binding == self.binding:
+                self.direct = dev["direct"]
+                self.keyboard = dev["keyboard"]
+                self.shortcuts = dev["shortcuts"]
+                self.clipboard = dev["clipboard"]
+            self._save(self.binding, self._key, self.direct, self.keyboard, self.shortcuts, self.clipboard)
+            # Propagate updated permissions live to active sessions owned by this binding!
+            target_key = dev["key"]
+            for s in list(self._sessions.values()):
+                if getattr(s, "key", "") == target_key and hasattr(s, "apply_device_rights"):
+                    s.apply_device_rights(dev)
+            if self._legacy_session is not None and getattr(self._legacy_session, "key", "") == target_key:
+                if hasattr(self._legacy_session, "apply_device_rights"):
+                    self._legacy_session.apply_device_rights(dev)
+            return True
+
+    def disconnect_device(self, binding: str) -> bool:
+        """Disconnect active sessions for a single device while preserving its trust binding."""
+        target_sessions: list[Any] = []
+        with self.lock:
+            dev = self._devices.get(binding)
+            if not dev:
+                return False
+            target_key = dev["key"]
+            for s in list(self._sessions.values()):
+                if getattr(s, "key", "") == target_key:
+                    target_sessions.append(s)
+            if self._legacy_session is not None and getattr(self._legacy_session, "key", "") == target_key:
+                target_sessions.append(self._legacy_session)
+        for s in target_sessions:
+            s.end()
+        return True
 
     def revoke_device(self, binding: str) -> bool:
         target_sessions: list[Any] = []
@@ -316,12 +683,51 @@ class DesktopAccess:
             s.end()
         return True
 
+    def active_connections(self) -> list[dict[str, Any]]:
+        """Return live connected inbound remote controllers with identity and mode."""
+        with self.lock:
+            sessions: list[Any] = list(self._sessions.values())
+            if self._legacy_session is not None and self._legacy_session not in sessions:
+                sessions.append(self._legacy_session)
+            out: list[dict[str, Any]] = []
+            for s in sessions:
+                key = getattr(s, "key", "")
+                binding = getattr(s, "binding", "")
+                dev = self._devices.get(binding) if binding else None
+                if not dev and key:
+                    for b, info in self._devices.items():
+                        if info.get("key") == key:
+                            binding = b
+                            dev = info
+                            break
+                out.append({
+                    "session_id": str(getattr(s, "session_id", "") or getattr(s, "nonce", "")[:16]),
+                    "binding": binding,
+                    "label": str(getattr(s, "peer_label", "") or (dev.get("label") if dev else "") or "远程设备")[:40],
+                    "device_kind": str(getattr(s, "peer_kind", "") or (dev.get("device_kind") if dev else "") or "mobile"),
+                    "logo": str(getattr(s, "peer_logo", "") or (dev.get("logo") if dev else "") or "fold"),
+                    "color": str(getattr(s, "peer_color", "") or (dev.get("color") if dev else "") or "#365ce5"),
+                    "control": bool(getattr(s, "control", dev.get("control", True) if dev else True)),
+                    "trust_mode": str(getattr(s, "trust_mode", "") or (dev.get("trust_mode") if dev else "") or "permanent"),
+                })
+            return out
+
+    def remote_changed_payload(self) -> dict[str, Any]:
+        conns = self.active_connections()
+        return {
+            "busy": bool(conns),
+            "active_sessions": len(conns),
+            "active_connections": conns,
+        }
+
     def status(self) -> dict:
         with self.lock:
+            conns = self.active_connections()
             return {"pairing": bool(self._code and self._expires > time.monotonic()),
                     "paired": bool(self._devices), "busy": self.busy, "binding": self.binding,
                     "device_count": len(self._devices),
-                    "active_sessions": len(self._sessions) + (1 if self._legacy_session is not None else 0),
+                    "active_sessions": len(conns),
+                    "active_connections": conns,
                     "devices": self.list_devices(),
                     "pending_pairs": self.pending_pairs(),
                     "pair_defaults": self._new_device_rights(),
@@ -451,24 +857,33 @@ class DesktopAccess:
 
     def has_binding(self, binding: str) -> bool:
         with self.lock:
-            return bool(binding) and binding in self._devices
+            self._prune_expired_devices_locked()
+            info = self._devices.get(binding)
+            return bool(info) and self._is_device_active_locked(info)
 
     def verify(self, nonce: str, proof: str, *parts: str, consume: bool = True) -> str:
         with self.lock:
+            self._prune_expired_devices_locked()
             until = self._nonces.get(nonce, 0)
             if consume:
                 self._nonces.pop(nonce, None)
             if time.monotonic() >= until or not self._devices or not proof.isascii():
                 raise PermissionError("设备校验失败，请检查绑定状态后重连")
             for dev in self._devices.values():
+                if not self._is_device_active_locked(dev):
+                    continue
                 k = dev["key"]
                 if hmac.compare_digest(signature(k, nonce, *parts), proof):
+                    dev["last_seen"] = int(time.time())
                     return k
             raise PermissionError("设备校验失败，请检查绑定状态后重连")
 
     def valid(self, key: str) -> bool:
         with self.lock:
-            return bool(key) and any(d["key"] == key for d in self._devices.values())
+            self._prune_expired_devices_locked()
+            return bool(key) and any(
+                d["key"] == key and self._is_device_active_locked(d) for d in self._devices.values()
+            )
 
 
 access = DesktopAccess(DATA_DIR / ".remote-device")

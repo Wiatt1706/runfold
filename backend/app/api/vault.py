@@ -139,6 +139,18 @@ def save_config(cfg: GlobalConfig):
         if updates.get(name) == _MASK:
             updates.pop(name)
     try:
+        if "device_color" in updates:
+            import re
+            col = str(updates["device_color"] or "").strip()
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", col):
+                raise ValueError("设备标识颜色格式无效，请使用 6 位十六进制颜色如 #365ce5")
+            updates["device_color"] = col.lower()
+        if "device_logo" in updates:
+            logo = str(updates["device_logo"] or "fold").strip()[:120] or "fold"
+            updates["device_logo"] = logo
+        if "connect_code" in updates and not str(updates["connect_code"] or "").strip():
+            # Never erase the persistent connect_code accidentally on generic settings save.
+            updates.pop("connect_code")
         if "cloud_relay_url" in updates:
             url = normalize_relay_url(updates["cloud_relay_url"])
             updates["cloud_relay_url"] = url

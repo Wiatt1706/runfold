@@ -21,11 +21,26 @@ from app.database import VaultCipher, db
 from app.models import GlobalConfig
 
 
+def _generate_connect_code() -> str:
+    """Generate a 9-digit Sunlogin-style identification code (100000000-999999999)."""
+    return str(secrets.randbelow(900_000_000) + 100_000_000)
+
+
 def ensure_device_identity() -> tuple[str, str]:
-    """Ensure this PC has a persistent unique device_id & friendly device_name."""
+    """Ensure this PC has a persistent unique device_id, 9-digit connect_code & friendly device_name."""
     cfg = db.get_global_config()
+    changed = False
     if not (cfg.device_id or "").strip():
         cfg.device_id = f"pc_{secrets.token_hex(4)}"
+        changed = True
+    clean_code = re.sub(r"\D+", "", getattr(cfg, "connect_code", "") or "")
+    if len(clean_code) != 9:
+        cfg.connect_code = _generate_connect_code()
+        changed = True
+    elif clean_code != cfg.connect_code:
+        cfg.connect_code = clean_code
+        changed = True
+    if changed:
         db.save_global_config(cfg)
     name = cfg.device_name.strip()
     if not name:
@@ -291,6 +306,9 @@ class CloudRelayClient:
                 "connected": self._connected,
                 "device_id": dev_id,
                 "device_name": dev_name,
+                "connect_code": getattr(cfg, "connect_code", "") or "",
+                "device_logo": getattr(cfg, "device_logo", "fold") or "fold",
+                "device_color": getattr(cfg, "device_color", "#365ce5") or "#365ce5",
                 "relay_url": self._relay_ws_url or cfg.cloud_relay_url or official_url,
                 "official_available": bool(official_url),
                 "public_device_base": public_base,
@@ -383,7 +401,15 @@ class CloudRelayClient:
                                stop: threading.Event) -> None:
         import websockets
 
-        qs = urlencode({"name": dev_name})
+        cfg = db.get_global_config()
+        params = {"name": dev_name, "kind": "desktop"}
+        if getattr(cfg, "connect_code", ""):
+            params["code"] = cfg.connect_code
+        if getattr(cfg, "device_logo", ""):
+            params["logo"] = cfg.device_logo
+        if getattr(cfg, "device_color", ""):
+            params["color"] = cfg.device_color
+        qs = urlencode(params)
         full_ws = f"{base_ws_url}/{dev_id}?{qs}"
         headers: dict[str, str] = {}
         if secret:

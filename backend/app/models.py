@@ -257,6 +257,9 @@ class GlobalConfig(BaseModel):
     cloud_relay_secret: str = ""
     device_id: str = ""
     device_name: str = ""
+    connect_code: str = ""  # Persistent 9-digit Sunlogin-style identification code
+    device_logo: str = "fold"  # Built-in vector preset or custom short badge glyph
+    device_color: str = "#365ce5"  # Custom theme & multiplayer remote cursor hex color
 
 
 # ---- Human-in-the-Loop Approval Models ----

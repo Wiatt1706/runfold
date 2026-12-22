@@ -123,8 +123,9 @@ export const SimpleSelect: React.FC<{
   options: SimpleSelectOption[]
   placeholder?: string
   className?: string
+  ariaLabel?: string
   disabled?: boolean
-}> = ({ value, onValueChange, options, placeholder = '请选择...', className, disabled }) => {
+}> = ({ value, onValueChange, options, placeholder = '请选择...', className, ariaLabel, disabled }) => {
   const safeValue = value === '' ? EMPTY_SENTINEL : value
   const hasEmptyOption = options.some((o) => o.value === '')
   const boundValue = value === '' && !hasEmptyOption ? undefined : safeValue
@@ -135,7 +136,7 @@ export const SimpleSelect: React.FC<{
       onValueChange={(v) => onValueChange(v === EMPTY_SENTINEL ? '' : v)}
       disabled={disabled}
     >
-      <SelectTrigger className={className}>
+      <SelectTrigger className={className} aria-label={ariaLabel}>
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>

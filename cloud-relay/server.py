@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 RELAY_SECRET = os.environ.get("AUTOFORGE_RELAY_SECRET", "").strip()
 PROXY_TIMEOUT_SEC = float(os.environ.get("AUTOFORGE_PROXY_TIMEOUT", "35"))
 STREAM_HANDSHAKE_TIMEOUT_SEC = float(os.environ.get("RUNFOLD_STREAM_TIMEOUT", "8"))
-MAX_STREAMS_PER_DEVICE = int(os.environ.get("RUNFOLD_MAX_STREAMS_PER_DEVICE", "2"))
+MAX_STREAMS_PER_DEVICE = int(os.environ.get("RUNFOLD_MAX_STREAMS_PER_DEVICE", "16"))
 
 app = FastAPI(title="AutoForge Cloud Relay Hub", version="2.2.0")
 app.add_middleware(
@@ -505,6 +505,10 @@ class ConnectedDevice:
     device_id: str
     device_name: str
     ws: WebSocket
+    device_kind: str = "desktop"
+    connect_code: str = ""
+    logo: str = "fold"
+    color: str = "#365ce5"
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     pending: dict[str, asyncio.Future] = field(default_factory=dict)
@@ -514,6 +518,7 @@ class ConnectedDevice:
 
 
 DEVICES: dict[str, ConnectedDevice] = {}
+CODE_INDEX: dict[str, str] = {}
 
 
 def turn_config(device_id: str) -> dict:
@@ -569,6 +574,29 @@ def relay_metrics():
     }
 
 
+@app.get("/api/resolve/{code_or_id}")
+def resolve_device_code(code_or_id: str):
+    """Resolve a 9-digit Sunlogin-style connect code or device_id into relay endpoint info."""
+    raw = (code_or_id or "").strip()
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    dev_id = CODE_INDEX.get(digits) if len(digits) == 9 else None
+    if not dev_id:
+        dev_id = raw if raw in DEVICES else None
+    dev = DEVICES.get(dev_id) if dev_id else None
+    if not dev:
+        raise HTTPException(404, "目标设备当前不在线或识别码无效")
+    return {
+        "device_id": dev.device_id,
+        "device_name": dev.device_name,
+        "device_kind": dev.device_kind,
+        "connect_code": dev.connect_code,
+        "logo": dev.logo,
+        "color": dev.color,
+        "online": True,
+        "base_path": f"/d/{dev.device_id}",
+    }
+
+
 @app.get("/api/devices/{device_id}/status")
 def device_status(device_id: str):
     dev = DEVICES.get(device_id)
@@ -577,6 +605,10 @@ def device_status(device_id: str):
     return {
         "device_id": dev.device_id,
         "device_name": dev.device_name,
+        "device_kind": dev.device_kind,
+        "connect_code": dev.connect_code,
+        "logo": dev.logo,
+        "color": dev.color,
         "online": True,
         "uptime_sec": int(time.time() - dev.connected_at),
         "mobile_subscribers": len(dev.mobile_clients),
@@ -927,6 +959,13 @@ async def ws_device_tunnel(websocket: WebSocket, device_id: str):
         return
 
     device_name = websocket.query_params.get("name") or device_id
+    raw_kind = (websocket.query_params.get("kind") or "").strip().lower()
+    device_kind = raw_kind if raw_kind in ("desktop", "mobile") else ("mobile" if device_id.startswith("mob_") else "desktop")
+    raw_code = "".join(ch for ch in (websocket.query_params.get("code") or "") if ch.isdigit())
+    connect_code = raw_code if len(raw_code) == 9 else ""
+    device_logo = (websocket.query_params.get("logo") or "fold").strip()[:120] or "fold"
+    raw_color = (websocket.query_params.get("color") or "#365ce5").strip()
+    device_color = raw_color if len(raw_color) == 7 and raw_color.startswith("#") else "#365ce5"
     supplied_tok = websocket.headers.get("x-runfold-device-token") or websocket.query_params.get("token") or ""
     xff = (websocket.headers.get("x-forwarded-for") or "").split(",")[0].strip()
     ws_ip = xff or (websocket.client.host if websocket.client else "unknown")
@@ -937,13 +976,25 @@ async def ws_device_tunnel(websocket: WebSocket, device_id: str):
 
     old = DEVICES.get(device_id)
     if old:
+        if old.connect_code and CODE_INDEX.get(old.connect_code) == device_id:
+            CODE_INDEX.pop(old.connect_code, None)
         try:
             await old.ws.close(code=4000, reason="Replaced by newer session")
         except Exception:
             pass
 
-    dev = ConnectedDevice(device_id=device_id, device_name=device_name, ws=websocket)
+    dev = ConnectedDevice(
+        device_id=device_id,
+        device_name=device_name,
+        ws=websocket,
+        device_kind=device_kind,
+        connect_code=connect_code,
+        logo=device_logo,
+        color=device_color,
+    )
     DEVICES[device_id] = dev
+    if connect_code:
+        CODE_INDEX[connect_code] = device_id
 
     try:
         reg_payload: dict[str, Any] = {
@@ -996,6 +1047,8 @@ async def ws_device_tunnel(websocket: WebSocket, device_id: str):
         _save_usage(force=True)
         if DEVICES.get(device_id) is dev:
             DEVICES.pop(device_id, None)
+            if dev.connect_code and CODE_INDEX.get(dev.connect_code) == device_id:
+                CODE_INDEX.pop(dev.connect_code, None)
         for fut in dev.pending.values():
             if not fut.done():
                 fut.set_exception(RuntimeError("PC device disconnected"))
