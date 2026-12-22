@@ -21,6 +21,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -488,6 +489,10 @@ type HTTPResMsg struct {
 type ConnectedDevice struct {
 	deviceID      string
 	deviceName    string
+	deviceKind    string
+	connectCode   string
+	logo          string
+	color         string
 	ws            *safeWS
 	connectedAt   time.Time
 	mu            sync.Mutex
@@ -500,6 +505,7 @@ type ConnectedDevice struct {
 type Hub struct {
 	mu          sync.RWMutex
 	devices     map[string]*ConnectedDevice
+	byCode      map[string]map[*ConnectedDevice]struct{}
 	usage       map[string]*DeviceUsage
 	licenses    map[string]*LicenseRecord
 	deviceMeta  map[string]*DeviceMeta
@@ -525,6 +531,7 @@ func newHub() *Hub {
 	}
 	h := &Hub{
 		devices:     make(map[string]*ConnectedDevice),
+		byCode:      make(map[string]map[*ConnectedDevice]struct{}),
 		usage:       make(map[string]*DeviceUsage),
 		licenses:    make(map[string]*LicenseRecord),
 		deviceMeta:  make(map[string]*DeviceMeta),
@@ -923,6 +930,65 @@ func (h *Hub) proxyToDevice(dev *ConnectedDevice, method, path, query string, he
 	}
 }
 
+func normalizeConnectCode(value string) string {
+	code := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(value), " ", ""), "-", "")
+	if len(code) != 9 || strings.Trim(code, "0123456789") != "" {
+		return ""
+	}
+	return code
+}
+
+// Both indexes track the same live socket. An old socket's deferred cleanup
+// must not take its replacement offline, even when the code stayed the same.
+func (h *Hub) removeDeviceLocked(dev *ConnectedDevice) {
+	if h.devices[dev.deviceID] != dev {
+		return
+	}
+	delete(h.devices, dev.deviceID)
+	if matches := h.byCode[dev.connectCode]; matches != nil {
+		delete(matches, dev)
+		if len(matches) == 0 {
+			delete(h.byCode, dev.connectCode)
+		}
+	}
+}
+
+func (h *Hub) handleResolve(w http.ResponseWriter, r *http.Request, target string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	code := normalizeConnectCode(target)
+	h.mu.RLock()
+	var dev *ConnectedDevice
+	if code == "" {
+		dev = h.devices[target]
+	} else {
+		matches := h.byCode[code]
+		// Never send a pairing request (and possibly a PIN) to an arbitrary match.
+		if len(matches) > 1 {
+			h.mu.RUnlock()
+			writeJSON(w, http.StatusConflict, map[string]string{"detail": "多个在线设备使用相同识别码，请使用设备连接地址"})
+			return
+		}
+		for match := range matches {
+			dev = match
+		}
+	}
+	h.mu.RUnlock()
+	if dev == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"detail": "目标设备当前不在线或识别码无效"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_id": dev.deviceID, "device_name": dev.deviceName, "device_kind": dev.deviceKind,
+		"connect_code": dev.connectCode, "logo": dev.logo, "color": dev.color,
+		"online": true, "base_path": "/d/" + url.PathEscape(dev.deviceID),
+	})
+}
+
 func (h *Hub) handleDeviceWS(w http.ResponseWriter, r *http.Request, deviceID string) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -934,13 +1000,14 @@ func (h *Hub) handleDeviceWS(w http.ResponseWriter, r *http.Request, deviceID st
 		return
 	}
 	conn.SetReadLimit(16 * 1024 * 1024)
-	name := r.URL.Query().Get("name")
+	query := r.URL.Query()
+	name := query.Get("name")
 	if name == "" {
 		name = deviceID
 	}
 	suppliedTok := r.Header.Get("X-Runfold-Device-Token")
 	if suppliedTok == "" {
-		suppliedTok = r.URL.Query().Get("token")
+		suppliedTok = query.Get("token")
 	}
 	allowed, reason, issuedTok := h.verifyOrBindDevice(deviceID, name, suppliedTok, clientIP(r), true)
 	if !allowed {
@@ -950,9 +1017,28 @@ func (h *Hub) handleDeviceWS(w http.ResponseWriter, r *http.Request, deviceID st
 		sws.CloseCode(4403, reason)
 		return
 	}
+	kind := strings.ToLower(strings.TrimSpace(query.Get("kind")))
+	if kind != "desktop" && kind != "mobile" {
+		kind = "desktop"
+		if strings.HasPrefix(deviceID, "mob_") {
+			kind = "mobile"
+		}
+	}
+	logo := strings.TrimSpace(query.Get("logo"))
+	if logo == "" || len(logo) > 120 {
+		logo = "fold"
+	}
+	color := strings.TrimSpace(query.Get("color"))
+	if len(color) != 7 || color[0] != '#' || strings.Trim(color[1:], "0123456789abcdefABCDEF") != "" {
+		color = "#365ce5"
+	}
 	dev := &ConnectedDevice{
 		deviceID:      deviceID,
 		deviceName:    name,
+		deviceKind:    kind,
+		connectCode:   normalizeConnectCode(query.Get("code")),
+		logo:          logo,
+		color:         color,
 		ws:            sws,
 		connectedAt:   time.Now(),
 		pending:       make(map[string]chan HTTPResMsg),
@@ -962,7 +1048,16 @@ func (h *Hub) handleDeviceWS(w http.ResponseWriter, r *http.Request, deviceID st
 
 	h.mu.Lock()
 	old := h.devices[deviceID]
+	if old != nil {
+		h.removeDeviceLocked(old)
+	}
 	h.devices[deviceID] = dev
+	if code := dev.connectCode; code != "" {
+		if h.byCode[code] == nil {
+			h.byCode[code] = make(map[*ConnectedDevice]struct{})
+		}
+		h.byCode[code][dev] = struct{}{}
+	}
 	h.mu.Unlock()
 	if old != nil {
 		old.ws.CloseCode(4000, "Replaced by newer session")
@@ -970,9 +1065,7 @@ func (h *Hub) handleDeviceWS(w http.ResponseWriter, r *http.Request, deviceID st
 
 	defer func() {
 		h.mu.Lock()
-		if h.devices[deviceID] == dev {
-			delete(h.devices, deviceID)
-		}
+		h.removeDeviceLocked(dev)
 		h.mu.Unlock()
 
 		dev.mu.Lock()
@@ -1932,6 +2025,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleAdminBackup(w, r)
 	case path == "/api/licenses/redeem":
 		h.handleRedeemLicense(w, r)
+	case strings.HasPrefix(path, "/api/resolve/"):
+		h.handleResolve(w, r, strings.TrimPrefix(path, "/api/resolve/"))
 	case strings.HasPrefix(path, "/api/devices/"):
 		rest := strings.TrimPrefix(path, "/api/devices/")
 		parts := strings.Split(rest, "/")

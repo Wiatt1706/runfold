@@ -50,6 +50,21 @@ curl https://<你的域名>/metrics
 
 预期返回 `"status": "ok"` 与 `"service": "Runfold Cloud Relay Hub (Go)"`。
 
+### 中控画布通过 9 位识别码连接手机
+
+手机和电脑需要使用同一中继节点。识别码只在当前中继进程的 WebSocket 连接存续期间有效。反向代理应将 `/ws/device/`、`/api/resolve/` 和 `/d/` 转发到同一实例。
+
+旧版 Go 中继允许手机在线，却未提供识别码查询接口。将更新后的 `cloud-relay/go-relay/` 目录同步到服务器，保留原有的 `.env` 和数据卷。在原部署目录选择与当前节点一致的命令，只重建中继服务。重启期间在线设备会短暂断开。
+
+```bash
+# 国内节点
+docker compose -f docker-compose.cn.yml up -d --no-deps --build relay
+# 海外节点
+docker compose -f docker-compose.global.yml up -d --no-deps --build relay
+```
+
+手机重新上线后，在中控画布输入 9 位识别码并在手机上核对配对请求。若节点尚未升级或有多台在线设备使用相同号码，可将手机上的「中控画布连接地址」粘贴到同一个输入框，无需重置手机凭证。
+
 ---
 
 ## 三、成本监控与防爆账单设置

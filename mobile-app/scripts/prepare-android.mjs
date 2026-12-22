@@ -49,10 +49,27 @@ if (!activity.includes('registerPlugin(ClipVersionPlugin.class)')) {
 `))
 }
 fs.copyFileSync(path.join(__dirname, 'ClipVersionPlugin.java'), path.join(javaDir, 'ClipVersionPlugin.java'))
+for (const file of ['ScreenSharePlugin', 'ScreenShareService', 'RemoteTouchService', 'PhonePeer']) {
+  fs.copyFileSync(path.join(__dirname, file + '.java'), path.join(javaDir, file + '.java'))
+}
+const mainActivity = fs.readFileSync(activityFile, 'utf8')
+if (!mainActivity.includes('registerPlugin(ScreenSharePlugin.class)')) {
+  fs.writeFileSync(activityFile, mainActivity.replace('registerPlugin(ClipVersionPlugin.class);',
+    'registerPlugin(ClipVersionPlugin.class);\n        registerPlugin(ScreenSharePlugin.class);'))
+}
 
 // 1. Write res/xml/network_security_config.xml
 const xmlDir = path.join(resDir, 'xml')
 fs.mkdirSync(xmlDir, { recursive: true })
+fs.writeFileSync(path.join(xmlDir, 'runfold_touch.xml'), `<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/runfold_touch_description"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
+    android:canPerformGestures="true" />`)
+fs.writeFileSync(path.join(resDir, 'values', 'runfold_touch.xml'), `<resources>
+    <string name="runfold_touch_label">Runfold 远程触控</string>
+    <string name="runfold_touch_description">仅在你共享屏幕并允许触控时，接收已授权电脑的点击、滑动和导航操作。可随时在通知中停止共享。</string>
+</resources>`)
 fs.writeFileSync(
   path.join(xmlDir, 'network_security_config.xml'),
   `<?xml version="1.0" encoding="utf-8"?>
@@ -117,6 +134,8 @@ const manifestPath = path.join(mainDir, 'AndroidManifest.xml')
 let manifest = fs.readFileSync(manifestPath, 'utf8')
 
 const requiredPerms = [
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION',
   'android.permission.INTERNET',
   'android.permission.ACCESS_NETWORK_STATE',
   'android.permission.CAMERA',
@@ -150,12 +169,27 @@ if (!manifest.includes('android:networkSecurityConfig')) {
   )
 }
 
+if (!manifest.includes('.ScreenShareService')) {
+  manifest = manifest.replace('</application>', `
+        <service android:name=".ScreenShareService" android:exported="false"
+            android:stopWithTask="true" android:foregroundServiceType="mediaProjection" />
+        <service android:name=".RemoteTouchService" android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:label="@string/runfold_touch_label">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/runfold_touch" />
+        </service>
+    </application>`)
+}
 fs.writeFileSync(manifestPath, manifest, 'utf8')
 console.log('Patched AndroidManifest.xml with cleartext LAN + notification permissions.')
 
 // 5. Patch android/app/build.gradle (versionCode, versionName, and release signing)
 const gradlePath = path.join(appDir, 'build.gradle')
 let gradle = fs.readFileSync(gradlePath, 'utf8')
+if (!gradle.includes('io.github.webrtc-sdk:android:')) {
+  gradle = gradle.replace('dependencies {', "dependencies {\n    implementation 'io.github.webrtc-sdk:android:150.7871.10'")
+}
 
 gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`)
 gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${version}"`)

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.api.local import local_only
 from app.config import SERVER_PORT
-from app.core.relay_client import _ws_to_http_base, ensure_device_identity, relay_client, relay_endpoint
+from app.core.relay_client import _ws_to_http_base, ensure_device_identity, normalize_relay_url, relay_client, relay_endpoint
 from app.core.remote import access
 from app.database import db
 
@@ -100,24 +100,24 @@ async def _resolve_target(raw_target: str, relay_override: str = "") -> dict[str
             "extracted_pin": extracted_pin,
         }
 
-    cfg = db.get_global_config()
     if relay_override.strip():
-        relay_http = relay_override.strip().rstrip("/")
-        if relay_http.startswith(("ws://", "wss://")):
-            relay_http = _ws_to_http_base(relay_http)
-        elif not relay_http.startswith(("http://", "https://")):
-            relay_http = "https://" + relay_http
+        ws_url = normalize_relay_url(relay_override)
     else:
-        ws_url, _ = relay_endpoint(cfg)
-        if not ws_url:
-            raise HTTPException(400, "使用识别码或设备码连接需先连接云中继，或改用局域网 IP / 链接直连")
-        relay_http = _ws_to_http_base(ws_url)
+        ws_url, _ = relay_endpoint(db.get_global_config())
+    if not ws_url:
+        raise HTTPException(400, "使用识别码或设备码连接需先连接云中继，或改用局域网 IP / 链接直连")
+    relay_http = _ws_to_http_base(ws_url)
 
     async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
         try:
             resp = await client.get(f"{relay_http}/api/resolve/{val}")
         except Exception as exc:
             raise HTTPException(502, f"无法连接中继解析识别码：{exc}") from exc
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        unsupported = "当前中继未提供识别码查询，请升级中继或直接粘贴手机上的「中控画布连接地址」"
         if resp.status_code == 404:
             if kind == "device_id":
                 return {
@@ -130,10 +130,16 @@ async def _resolve_target(raw_target: str, relay_override: str = "") -> dict[str
                     "extracted_pin": extracted_pin,
                     "online": False,
                 }
-            raise HTTPException(404, "未找到该识别码对应的在线设备，请确认对方已启动 Runfold 并连上中继")
+            # Older Go relays return net/http's plain 404 for the missing route.
+            if not isinstance(data, dict) or data.get("detail") in (None, "Not Found"):
+                raise HTTPException(502, unsupported)
+            raise HTTPException(404, "此中继未找到该识别码，请核对号码、确认手机已上线且双方使用同一中继，或粘贴手机上的「中控画布连接地址」")
+        if resp.status_code == 409:
+            raise HTTPException(409, "多个在线设备使用相同识别码，请直接粘贴目标设备的连接地址")
         if resp.status_code >= 400:
             raise HTTPException(resp.status_code, "中继解析识别码失败")
-        data = resp.json()
+        if not isinstance(data, dict) or not data.get("base_path"):
+            raise HTTPException(502, unsupported)
         return {
             "base_url": f"{relay_http}{data['base_path']}",
             "device_id": data.get("device_id", ""),

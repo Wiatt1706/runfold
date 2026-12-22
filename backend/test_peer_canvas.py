@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx
 import numpy as np
 from av import VideoFrame
 from fastapi import FastAPI
@@ -203,6 +204,39 @@ class PeerTrustAndCursorTests(unittest.TestCase):
 
 
 class FleetStorageAndRelayResolutionTests(unittest.TestCase):
+    def test_canvas_resolves_mobile_code_and_distinguishes_legacy_hubs(self):
+        from app.api import peers
+
+        app = FastAPI()
+        app.include_router(peers.router)
+        with (
+            TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client,
+            patch.object(peers.httpx.AsyncClient, "get") as lookup,
+        ):
+            def resolve(target="771 234 568"):
+                return client.post("/api/peers/resolve", headers={"X-Runfold-Local": "studio"}, json={
+                    "target": target, "relay_url": "https://relay.example/edge/ws/device/",
+                })
+
+            lookup.return_value = httpx.Response(200, json={
+                "device_id": "mob_test", "device_name": "手机", "device_kind": "mobile",
+                "base_path": "/d/mob_test", "connect_code": "771234568", "online": True,
+            })
+            result = resolve().json()
+            lookup.assert_awaited_once_with("https://relay.example/edge/api/resolve/771234568")
+            self.assertEqual(result["base_url"], "https://relay.example/edge/d/mob_test")
+            self.assertEqual(result["device_kind"], "mobile")
+            lookup.return_value = httpx.Response(404, text="404 page not found\n")
+            self.assertIn("升级中继", resolve().json()["detail"])
+            self.assertEqual(resolve("mob_test").json()["base_url"], result["base_url"])
+            lookup.return_value = httpx.Response(404, json={"detail": "目标设备当前不在线或识别码无效"})
+            self.assertIn("同一中继", resolve().json()["detail"])
+            lookup.return_value = httpx.Response(409)
+            self.assertIn("相同识别码", resolve().json()["detail"])
+            lookup.reset_mock()
+            self.assertEqual(resolve(result["base_url"]).json()["base_url"], result["base_url"])
+            lookup.assert_not_awaited()
+
     def test_fleet_repo_encryption_groups_layout_and_peers_api(self):
         from app.api import peers
 
