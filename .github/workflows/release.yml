@@ -268,6 +268,9 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
+      - name: Setup Gradle dependency cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Build Frontend SPA
         working-directory: frontend
         run: |
@@ -308,7 +311,16 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease --no-daemon; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Gradle build failed (attempt $attempt), retrying in 20s..."
+              sleep 20
+            fi
+          done
+          exit 1
 
       - name: Collect & Verify Signed Android APK
         shell: bash

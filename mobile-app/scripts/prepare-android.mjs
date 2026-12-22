@@ -183,4 +183,25 @@ if (!gradle.includes('AUTOFORGE_RELEASE_SIGNING')) {
 
 fs.writeFileSync(gradlePath, gradle, 'utf8')
 console.log('Patched android/app/build.gradle (versionName, versionCode, signingConfig).')
+
+// 6. Prefer Maven Central mirrors so CI builds never fail with HTTP 429 rate limits.
+// Keep the official mavenCentral() as the final fallback.
+const MAVEN_MIRRORS = [
+  'https://maven-central.storage-download.googleapis.com/maven2/',
+  'https://maven.aliyun.com/repository/public',
+]
+function patchMavenMirrors(file) {
+  if (!fs.existsSync(file)) return
+  const raw = fs.readFileSync(file, 'utf8')
+  if (raw.includes('maven-central.storage-download.googleapis.com')) return
+  const next = raw.replace(/^(\s*)mavenCentral\(\)/gm, (_, indent) =>
+    MAVEN_MIRRORS.map((url) => `${indent}maven { url "${url}" }`).join('\n') + `\n${indent}mavenCentral()`
+  )
+  if (next !== raw) {
+    fs.writeFileSync(file, next, 'utf8')
+    console.log(`Patched ${path.relative(mobileRoot, file)} with Maven Central mirrors.`)
+  }
+}
+patchMavenMirrors(path.join(androidRoot, 'build.gradle'))
+patchMavenMirrors(path.join(androidRoot, 'settings.gradle'))
 console.log('Android preparation complete!')
