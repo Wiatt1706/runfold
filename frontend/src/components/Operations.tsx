@@ -1,16 +1,17 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, RefreshCw, Search, X, type LucideIcon } from 'lucide-react'
+import { ArrowLeft, ChevronLeft, ChevronRight, RefreshCw, Search, X, type LucideIcon } from 'lucide-react'
 import { t } from '../locale'
 
 type Children = { children: ReactNode }
 
-export function Operations({ title, icon: Icon, actions, children }: Children & {
+export function Operations({ title, icon: Icon, actions, children, className = '' }: Children & {
   title: string
   icon: LucideIcon
   actions: ReactNode
+  className?: string
 }) {
-  return <div className="ops ops-ui">
+  return <div className={'ops ops-ui ' + className}>
     <div className="ops-top bar">
       <h2><Icon />{title}</h2>
       <div className="tools">{actions}</div>
@@ -33,6 +34,24 @@ export function SearchBox({ value, change, label }: {
 export function Refresh({ busy, onClick }: { busy: boolean; onClick: () => void }) {
   const label = t('刷新', 'Refresh')
   return <button className="icon-btn" title={label} aria-label={label} disabled={busy} onClick={onClick}><RefreshCw/></button>
+}
+
+export function Pager({ page, pages, change, label, disabled }: {
+  page: number
+  pages?: number
+  disabled?: boolean
+  change: (page: number) => void
+  label: string
+}) {
+  const prev = t('上一页', 'Previous page')
+  const next = t('下一页', 'Next page')
+  return <nav className="tools ops-pager" aria-label={label}>
+    <button className="icon-btn" aria-label={prev} title={prev} disabled={disabled || page <= 1}
+      onClick={() => change(page - 1)}><ChevronLeft /></button>
+    <small>{page}{pages !== undefined && ' / ' + pages}</small>
+    <button className="icon-btn" aria-label={next} title={next} disabled={disabled || (pages !== undefined && page >= pages)}
+      onClick={() => change(page + 1)}><ChevronRight /></button>
+  </nav>
 }
 
 export function Back({ label, onClick }: { label: string; onClick: () => void }) {
@@ -61,7 +80,7 @@ export function OpsDialog({ title, icon: Icon, close, busy, variant = '', childr
       <Dialog.Content aria-describedby={undefined} className={'ops-ui ops-dialog ' + variant}
         onCloseAutoFocus={e => {
           e.preventDefault()
-          if (opener.current instanceof HTMLElement && opener.current.isConnected) opener.current.focus()
+          if (opener.current instanceof HTMLElement && opener.current.isConnected) opener.current.focus({ preventScroll: true })
         }}>
         <div className="ops-dialog-title bar">
           <Dialog.Title><Icon/>{title}</Dialog.Title>

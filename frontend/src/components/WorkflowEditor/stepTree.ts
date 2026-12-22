@@ -542,17 +542,40 @@ export function findStepAtCodeLine(ranges: Map<string, CodeStepRange>, lineNumbe
   return best
 }
 
-// =========================================================================
-// Flat Git-Branch Graph Model (Zero Nested Card Width Shrinkage!)
-// =========================================================================
+export function branchKey(parentId: string, branch: BranchKey) {
+  return `branch:${parentId}:${branch}`
+}
 
-/** Simplified ancestor descriptor used by the sticky parent-chain header */
-export interface FlowAncestor {
-  id: string
-  name: string
-  type: string
-  track: number
-  color: string
+export function revealStepPath(collapsed: Set<string>, path: BreadcrumbItem[]) {
+  const next = new Set(collapsed)
+  path.slice(1).forEach(({ branchFromParent }, index) => {
+    const parentId = path[index].step.id
+    next.delete(parentId)
+    if (branchFromParent) next.delete(branchKey(parentId, branchFromParent))
+  })
+  return next.size === collapsed.size ? collapsed : next
+}
+
+export function collectBreakpoints(steps: WorkflowStep[]) {
+  return collectIds(steps, step => !!step.breakpoint)
+}
+
+export interface FlowBranch {
+  key: string
+  parentStep: WorkflowStep
+  branch: BranchKey
+  label: string
+  count: number
+  depth: number
+  railColor: string
+  isDashed: boolean
+  subWorkflowId?: string
+  subWorkflowName?: string
+  inline: boolean
+  folded: boolean
+  continues: boolean
+  isLoop: boolean
+  showAddElse: boolean
 }
 
 export type FlowRow =
@@ -563,59 +586,19 @@ export type FlowRow =
       index: number
       siblingCount: number
       depth: number
-      track: number
       parentId: string | null
       branch: BranchKey | null
+      scope?: FlowBranch
+      body?: FlowBranch
       lineNumber?: number
-      railColor: string
       hasChildrenOpen: boolean
-      ancestors: FlowAncestor[]
       isReadOnlySubWf?: boolean
       subWorkflowId?: string
       subWorkflowName?: string
-      isDashed?: boolean
     }
-  | {
-      kind: 'branch_header'
-      key: string
-      parentStep: WorkflowStep
-      branch: BranchKey
-      label: string
-      count: number
-      depth: number
-      fromTrack: number
-      toTrack: number
-      railColor: string
-      isDashed?: boolean
-      subWorkflowId?: string
-      subWorkflowName?: string
-    }
-  | {
-      kind: 'branch_empty'
-      key: string
-      parentStep: WorkflowStep
-      branch: BranchKey
-      label: string
-      depth: number
-      track: number
-      railColor: string
-      isDashed?: boolean
-    }
-  | {
-      kind: 'branch_footer'
-      key: string
-      parentStep: WorkflowStep
-      branch: BranchKey
-      isLoop: boolean
-      showAddElse?: boolean
-      depth: number
-      fromTrack: number
-      toTrack: number
-      railColor: string
-      isDashed?: boolean
-      subWorkflowId?: string
-      subWorkflowName?: string
-    }
+  | ({ kind: 'branch_header' } & FlowBranch)
+  | ({ kind: 'branch_empty' } & FlowBranch)
+  | ({ kind: 'branch_footer' } & FlowBranch)
 
 export interface FoldedChildSummary {
   total: number
@@ -656,7 +639,6 @@ export interface BuildFlowRowsOptions {
   expandedSubWfStepIds: Set<string>
   allWorkflows: Workflow[]
   currentWorkflowId: string
-  dragging: boolean
 }
 
 export function buildFlattenedFlowRows({
@@ -665,27 +647,18 @@ export function buildFlattenedFlowRows({
   expandedSubWfStepIds,
   allWorkflows,
   currentWorkflowId,
-  dragging,
 }: BuildFlowRowsOptions): { rows: FlowRow[] } {
   const rows: FlowRow[] = []
   const wfById = new Map(allWorkflows.map((w) => [w.id, w]))
 
-  // One track per nesting level — no clamping, so every ancestor keeps its own rail.
   const lineNumbers = new Map(collectAllStepIds(steps).map((id, i) => [id, i + 1]))
-  const trackForDepth = (d: number) => d
 
   const walkList = (
     list: WorkflowStep[],
     depth: number,
-    parentId: string | null,
-    branch: BranchKey | null,
-    railColor: string,
-    ancestors: FlowAncestor[],
+    scope?: FlowBranch,
     readOnlyCtx?: { subWorkflowId: string; subWorkflowName: string; callerId: string }
   ) => {
-    const ownTrack = trackForDepth(depth)
-
-
     for (let i = 0; i < list.length; i++) {
       const step = list[i]
       const tier = getStepPresentation(step.type)
@@ -706,224 +679,68 @@ export function buildFlattenedFlowRows({
 
       const hasChildrenOpen = (isContainer && !isCollapsed) || isSubWfExpanded
 
-      rows.push({
-        kind: 'step',
-        key: rowKey,
-        step,
-        index: i,
-        siblingCount: list.length,
-        depth,
-        track: ownTrack,
-        parentId,
-        branch,
+      const stepRow: Extract<FlowRow, { kind: 'step' }> = {
+        kind: 'step', key: rowKey, step, index: i, siblingCount: list.length, depth, scope,
+        parentId: scope?.parentStep.id ?? null,
+        branch: scope?.branch ?? null,
         lineNumber: readOnlyCtx ? undefined : lineNumbers.get(step.id),
-        railColor,
         hasChildrenOpen,
-        ancestors,
         isReadOnlySubWf: !!readOnlyCtx,
         subWorkflowId: readOnlyCtx?.subWorkflowId,
         subWorkflowName: readOnlyCtx?.subWorkflowName,
-        isDashed: !!readOnlyCtx,
-      })
+      }
+      rows.push(stepRow)
+      if (!hasChildrenOpen) continue
 
-      // Unfurl container branches along crisp Git side-tracks
-      if (isContainer && !isCollapsed && def?.hasChildren) {
-        const childTrack = trackForDepth(depth + 1)
+      const isLoop = step.type === 'loop' || step.type === 'loop_list'
+      const hasElse = !!def?.hasElse && !!step.else_children?.length
 
-        const isIf = step.type === 'condition_if'
-        const isLoop = step.type === 'loop' || step.type === 'loop_list'
-        const primaryColor = isIf ? '#108168' : isLoop ? '#7956c7' : '#4e71bf'
-        const primaryLabel = step.type === 'random_choice' ? '随机选择'
+      // All branch kinds use the same boundaries for keyboard navigation, layout and drops.
+      const appendBranch = (
+        branch: BranchKey, items: WorkflowStep[], label: string, railColor: string,
+        preview?: Workflow
+      ) => {
+        const key = branchKey(rowKey, branch)
+        const isDashed = !!(readOnlyCtx || preview)
+        const showAddElse = !!def?.hasElse && !hasElse && !isDashed
+        const lane: FlowBranch = {
+          key, branch, parentStep: step, depth: depth + 1, label, railColor, isDashed,
+          count: preview ? countAllSteps(items) : items.length,
+          subWorkflowId: preview?.id, subWorkflowName: preview?.name,
+          inline: !isDashed && !def?.hasElse,
+          folded: !isDashed && !!def?.hasElse && !!items.length && collapsedIds.has(key),
+          continues: isLoop || showAddElse || (branch === 'children' && hasElse),
+          isLoop, showAddElse,
+        }
+        if (branch === 'children') stepRow.body = lane
+        rows.push({ ...lane, kind: 'branch_header' })
+        if (!items.length) {
+          rows.push({ ...lane, kind: 'branch_empty', key: `${key}:empty`,
+            label: isDashed ? '暂无步骤' : '添加步骤' })
+        } else if (!lane.folded) {
+          walkList(items, depth + 1, lane, preview ? {
+            subWorkflowId: preview.id, subWorkflowName: preview.name, callerId: step.id,
+          } : readOnlyCtx)
+        }
+        rows.push({ ...lane, kind: 'branch_footer', key: `${key}:end` })
+      }
+
+      if (isSubWfExpanded && targetSubWf) {
+        appendBranch('children', targetSubWf.steps || [], `组件预览 · ${targetSubWf.name}`, '#526bc0', targetSubWf)
+      } else if (def?.hasChildren) {
+        const label = step.type === 'random_choice' ? '随机选择'
           : step.type === 'step_group' ? '顺序执行'
-          : isIf ? '满足条件'
+          : def.hasElse ? '满足条件'
           : step.type === 'loop_list' ? (step.params?.click_before_children === false ? '卡内操作' : '逐项执行')
           : step.params?.loop_mode === 'data_pool' ? '逐条执行'
           : '每轮执行'
-
-        const thenSteps = step.children || []
-        const elseSteps = step.else_children || []
-        const shouldRenderElse = !!def.hasElse && (elseSteps.length > 0 || (dragging && !readOnlyCtx))
-
-        // Branch 1: THEN or Loop Body
-
-        rows.push({
-          kind: 'branch_header',
-          key: `${step.id}:hdr:children:${readOnlyCtx?.callerId || ''}`,
-          parentStep: step,
-          branch: 'children',
-          label: primaryLabel,
-          count: thenSteps.length,
-          depth: depth + 1,
-          fromTrack: ownTrack,
-          toTrack: childTrack,
-          railColor: primaryColor,
-          isDashed: !!readOnlyCtx,
-        })
-
-        if (thenSteps.length === 0) {
-          rows.push({
-            kind: 'branch_empty',
-            key: `${step.id}:empty:children:${readOnlyCtx?.callerId || ''}`,
-            parentStep: step,
-            branch: 'children',
-            label: readOnlyCtx ? '暂无步骤' : '添加步骤',
-            depth: depth + 1,
-            track: childTrack,
-            railColor: primaryColor,
-            isDashed: !!readOnlyCtx,
-          })
-        } else {
-          walkList(
-            thenSteps,
-            depth + 1,
-            step.id,
-            'children',
-            primaryColor,
-            [...ancestors, { id: step.id, name: step.name, type: step.type, track: ownTrack, color: primaryColor }],
-            readOnlyCtx
-          )
-        }
-
-        rows.push({
-          kind: 'branch_footer',
-          key: `${step.id}:ftr:children:${readOnlyCtx?.callerId || ''}`,
-          parentStep: step,
-          branch: 'children',
-          isLoop,
-          showAddElse: !!def.hasElse && !shouldRenderElse && !readOnlyCtx,
-          depth: depth + 1,
-          fromTrack: childTrack,
-          toTrack: ownTrack,
-          railColor: primaryColor,
-          isDashed: !!readOnlyCtx,
-        })
-
-        // Branch 2: ELSE (rendered cleanly when populated or dragging!)
-        if (shouldRenderElse) {
-          const elseColor = '#b46717'
-
-          rows.push({
-            kind: 'branch_header',
-            key: `${step.id}:hdr:else:${readOnlyCtx?.callerId || ''}`,
-            parentStep: step,
-            branch: 'else_children',
-            label: '否则',
-            count: elseSteps.length,
-            depth: depth + 1,
-            fromTrack: ownTrack,
-            toTrack: childTrack,
-            railColor: elseColor,
-            isDashed: !!readOnlyCtx,
-          })
-
-          if (elseSteps.length === 0) {
-            rows.push({
-              kind: 'branch_empty',
-              key: `${step.id}:empty:else:${readOnlyCtx?.callerId || ''}`,
-              parentStep: step,
-              branch: 'else_children',
-              label: '拖入步骤',
-              depth: depth + 1,
-              track: childTrack,
-              railColor: elseColor,
-              isDashed: !!readOnlyCtx,
-            })
-          } else {
-            walkList(
-              elseSteps,
-              depth + 1,
-              step.id,
-              'else_children',
-              elseColor,
-              [...ancestors, { id: step.id, name: step.name, type: step.type, track: ownTrack, color: elseColor }],
-              readOnlyCtx
-            )
-          }
-
-          rows.push({
-            kind: 'branch_footer',
-            key: `${step.id}:ftr:else:${readOnlyCtx?.callerId || ''}`,
-            parentStep: step,
-            branch: 'else_children',
-            isLoop: false,
-            depth: depth + 1,
-            fromTrack: childTrack,
-            toTrack: ownTrack,
-            railColor: elseColor,
-            isDashed: !!readOnlyCtx,
-          })
-        }
-      }
-
-      // Unfurl inline Sub-Workflow Peek along a crisp dashed indigo Git branch!
-      if (isSubWfExpanded && targetSubWf) {
-        const subTrack = trackForDepth(depth + 1)
-        const subColor = '#526bc0'
-        const subSteps = targetSubWf.steps || []
-
-        rows.push({
-          kind: 'branch_header',
-          key: `${step.id}:subwf:hdr`,
-          parentStep: step,
-          branch: 'children',
-          label: `组件预览 · ${targetSubWf.name}`,
-          count: countAllSteps(subSteps),
-          depth: depth + 1,
-          fromTrack: ownTrack,
-          toTrack: subTrack,
-          railColor: subColor,
-          isDashed: true,
-          subWorkflowId: targetSubWf.id,
-          subWorkflowName: targetSubWf.name,
-        })
-
-        if (subSteps.length === 0) {
-          rows.push({
-            kind: 'branch_empty',
-            key: `${step.id}:subwf:empty`,
-            parentStep: step,
-            branch: 'children',
-            label: '暂无步骤',
-            depth: depth + 1,
-            track: subTrack,
-            railColor: subColor,
-            isDashed: true,
-          })
-        } else {
-          walkList(
-            subSteps,
-            depth + 1,
-            null,
-            null,
-            subColor,
-            [...ancestors, { id: step.id, name: step.name, type: step.type, track: ownTrack, color: subColor }],
-            {
-              subWorkflowId: targetSubWf.id,
-              subWorkflowName: targetSubWf.name,
-              callerId: step.id,
-            }
-          )
-        }
-
-        rows.push({
-          kind: 'branch_footer',
-          key: `${step.id}:subwf:ftr`,
-          parentStep: step,
-          branch: 'children',
-          isLoop: false,
-          depth: depth + 1,
-          fromTrack: subTrack,
-          toTrack: ownTrack,
-          railColor: subColor,
-          isDashed: true,
-          subWorkflowId: targetSubWf.id,
-          subWorkflowName: targetSubWf.name,
-        })
+        appendBranch('children', step.children || [], label, def.hasElse ? '#087d67' : isLoop ? '#6752c4' : '#4463a3')
+        if (hasElse) appendBranch('else_children', step.else_children || [], '否则', '#a15b1b')
       }
     }
   }
 
-  walkList(steps, 0, null, null, '#c5cede', [])
+  walkList(steps, 0)
   return { rows }
 }
 

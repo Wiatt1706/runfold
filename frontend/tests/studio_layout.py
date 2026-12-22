@@ -164,37 +164,54 @@ def check_step_canvas(page, workflows, common, click, preview):
         return canvas.locator(f'[data-step-id="{id}"]')
 
     def rails(expected):
-        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         geometry = canvas.evaluate("""host => {
-            const svg = host.querySelector('.af-flow-rails')
-            const turns = [...host.querySelectorAll('[data-rail-turn]')]
+            const rows = [...host.children].filter(el => !el.matches('.af-branch-guide, .af-branch-path'))
             const stack = [], spans = []
-            turns.forEach(turn => {
-                const mid = turn.offsetTop + turn.offsetHeight / 2
-                if (turn.dataset.railTurn === 'fork') {
-                    const span = {start: mid}
+            for (const row of rows) {
+                const rect = row.getBoundingClientRect()
+                if (row.matches('.af-branch-header')) {
+                    const toggle = row.querySelector('.af-branch-fold') ||
+                        row.previousElementSibling.querySelector('.af-rail-toggle')
+                    const button = toggle.getBoundingClientRect()
+                    const span = {start: rect.top, x: button.left + button.width / 2, links: []}
                     spans.push(span)
                     stack.push(span)
-                } else stack.pop().end = mid
-            })
-            return [...svg.querySelectorAll('path')].map((path, index) => {
-                const {start, end} = spans[index]
-                const d = path.getAttribute('d')
-                const [x,y,a,,b,,child,top,bottom,c,,e,,parent,last] = d.replace(/[MCV]/g, '').split(' ').map(Number)
-                return d.replace(/[^A-Z]/g, '') === 'MCVC' && parent === x && child > x && top < bottom
-                    && a === x && b === child && c === child && e === parent
-                    && (y + top) / 2 === start && (bottom + last) / 2 === end
-                    && Number.isFinite(path.getTotalLength())
+                } else if (row.matches('.af-branch-footer')) {
+                    const span = stack.pop()
+                    span.end = rect
+                } else if (stack.length) {
+                    const link = row.querySelector('.af-branch-elbow').getBoundingClientRect()
+                    stack.at(-1).links.push(link)
+                }
+            }
+            const gutter = host.querySelector('.af-line').getBoundingClientRect()
+            return [...host.querySelectorAll('.af-branch-guide')].map((guide, index) => {
+                const {start, end, x, links} = spans[index]
+                const {left, top, bottom} = guide.getBoundingClientRect()
+                return left > gutter.right && Math.abs(left - x) < 1 && Math.abs(top - start) < 1
+                    && bottom <= end.bottom + 1 && getComputedStyle(guide).pointerEvents === 'none'
+                    && links.every(link => Math.abs(link.left - left) < 1 && link.top <= bottom + 1)
             })
         }""")
         assert len(geometry) == expected and all(geometry), geometry
 
     rails(4)
     preview("editor-branches")
-    paths = canvas.locator(".af-flow-rails path")
-    assert paths.nth(1).get_attribute("stroke") != paths.nth(3).get_attribute("stroke")
+    guides = canvas.locator(".af-branch-guide")
+    colors = guides.evaluate_all("els => els.map(el => getComputedStyle(el).borderLeftColor)")
+    assert colors[1] != colors[3]
+    bp = row("check").locator(".af-line")
+    assert bp.inner_text() == "" and bp.locator(".af-breakpoint").is_visible()
+    bp.hover()
+    assert not row("check").locator(".af-step-dock").count()
+    assert row("check").locator(".af-breakpoint-highlight").is_visible()
+    assert row("lookup").locator(".af-line").inner_text() == "3"
+    assert row("group").locator(".af-line").inner_text() == "5"
     row("ship").locator(".af-step-body").click()
-    assert canvas.locator('.af-flow-rails path[data-current=true]').count() == 3
+    assert canvas.locator('.af-branch-guide[data-current=true]').count() == 3
+    assert row("ship").locator('.af-branch-elbow[data-current=true]').count() == 1
+    assert not row("submit").locator('.af-branch-elbow[data-current=true]').count()
+    assert not row("lookup").locator('.af-branch-elbow[data-current=true]').count()
     page.keyboard.press("ArrowLeft")
     row("group").locator(".af-line.is-selected").wait_for()
     page.keyboard.press("ArrowLeft")
@@ -204,6 +221,7 @@ def check_step_canvas(page, workflows, common, click, preview):
     row("ship").locator(".af-line.is-selected").wait_for()
     canvas.get_by_role("button", name="满足条件", exact=True).click()
     assert row("check").locator(".af-line.is-selected").count() == 1
+    assert row("check").locator(".af-breakpoint-highlight").is_visible()
     page.keyboard.press("Escape")
     page.mouse.move(0, 0)
     rails(4)
@@ -216,16 +234,52 @@ def check_step_canvas(page, workflows, common, click, preview):
     page.set_viewport_size({"width": 1440, "height": 960})
     row("export").locator("[data-rail-cell] button").click()
     rails(6)
-    assert canvas.locator("path[stroke-dasharray]").count() == 2
+    assert guides.evaluate_all("els => els.filter(el => getComputedStyle(el).borderLeftStyle === 'dashed').length") == 2
     preview("editor-component")
     row("batch").locator("[data-rail-cell] button").click()
     rails(2)
     row("batch").locator("[data-rail-cell] button").click()
     row("export").locator("[data-rail-cell] button").click()
     rails(4)
-    bp = row("check").locator(".af-line")
     assert bp.get_attribute("aria-pressed") == "true"
+    # A single arm can be hidden without changing numbers or hiding the alternative.
+    row("ship").locator(".af-line").click()
+    click("折叠「满足条件」")
+    assert not row("group").count() and row("skip").locator(".af-line").inner_text() == "8"
+    rails(3)
+    search = page.get_by_placeholder("筛选步骤 / 变量...")
+    search.fill("写入物流单号")
+    row("ship").wait_for()
+    search.fill("")
+    assert not row("ship").count()
+    canvas.locator(".af-hidden-breakpoints").click()
+    row("ship").locator(".af-line.is-selected").wait_for()
+    page.keyboard.press("Escape")
+    row("batch").locator("[data-rail-cell] button").click()
+    assert row("batch").locator(".af-hidden-breakpoints").inner_text() == "2"
+    row("batch").locator(".af-hidden-breakpoints").click()
+    row("check").locator(".af-line.is-selected").wait_for()
+    page.keyboard.press("Escape")
+    row("ship").locator(".af-line").click()
+    rail = canvas.get_by_role("button", name="返回「遍历待处理订单」 · 逐条执行")
+    rail.hover()
+    rail.locator(".af-branch-hint").wait_for()
+    rail.click()
+    row("batch").locator(".af-line.is-selected").wait_for()
+    page.keyboard.press("Escape")
+    click("折叠「否则」")
+    assert not row("skip").count() and row("group").is_visible()
+    click("展开「否则」")
+    rails(4)
+    wait_line = row("skip").locator(".af-line")
+    before = wait_line.bounding_box()
+    wait_line.click()
+    assert wait_line.bounding_box() == before
+    assert row("skip").locator(".af-breakpoint-highlight").is_visible()
+    page.keyboard.press("F9")
+    assert wait_line.inner_text() == "8" and not row("skip").locator(".af-breakpoint-highlight").count()
     click("多选")
+    rails(4)
 
     def at(id, x=10):
         rect = row(id).bounding_box()
@@ -282,6 +336,7 @@ def check_step_canvas(page, workflows, common, click, preview):
     assert bp.get_attribute("aria-pressed") == "true"
     bp.click()
     assert bp.get_attribute("aria-pressed") == "false"
+    assert bp.inner_text() == "4" and not row("check").locator(".af-breakpoint-highlight").count()
     bp.click()
     assert bp.get_attribute("aria-pressed") == "true"
     click("多选")
@@ -302,6 +357,28 @@ def check_step_canvas(page, workflows, common, click, preview):
     click("退出")
     row("group").get_by_role("button", name="折叠嵌套步骤").wait_for()
     canvas.get_by_role("button", name="向「填写发货信息」添加步骤").wait_for()
+
+    # Parent-level insertion uses this group's own list, including after its last child moved away.
+    for count in (1, 2):
+        canvas.get_by_role("button", name="向「填写发货信息」添加步骤").click()
+        page.get_by_role("dialog").get_by_role("button", name="等待 / 智能等待", exact=True).click()
+        assert canvas.locator('[data-step-id][data-drop-parent="group"]').count() == count
+        page.keyboard.press("Escape")
+
+    # An empty alternative uses the existing footer as a drop target, without moving the other rows.
+    def drag_to(id, target):
+        page.mouse.move(*at(id, 120))
+        page.mouse.down()
+        page.mouse.move(target["x"] + 120, target["y"] + target["height"] / 2, steps=10)
+        page.mouse.up()
+
+    drag_to("skip", canvas.locator("[data-drop-end]").bounding_box())
+    assert row("skip").get_attribute("data-drop-parent") == ""
+    footer = canvas.get_by_role("button", name="添加否则分支").bounding_box()
+    drag_to("skip", footer)
+    assert row("skip").get_attribute("data-drop-parent") == "check"
+    assert row("skip").get_attribute("data-drop-branch") == "else_children"
+    rails(4)
 
 
 def check():

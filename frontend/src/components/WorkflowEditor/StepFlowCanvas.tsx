@@ -5,11 +5,14 @@ import {
   Blocks,
   Check,
   ChevronDown,
+  ChevronRight,
+  CornerDownRight,
   ChevronsDownUp,
   ChevronsUpDown,
   GitBranch,
   GripVertical,
   Layers,
+  Play,
   Plus,
   Power,
   Redo2,
@@ -26,17 +29,19 @@ import { Button } from '../ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip'
 import { ActionPickerPopover } from './ActionPickerPopover'
-import { branchTrail, FlowRails, FLOW_GUTTER_W, getRailIndent } from './GitRailColumn'
+import { branchLeft, branchTrail, BranchGuides, flowInset, HiddenBreakpoints } from './BranchGuides'
 import { DRAG_THRESHOLD, scrollAtEdge, useMarquee } from './useMarquee'
 import { StepNodeCard, type StepFlowCallbacks } from './StepNodeCard'
 import {
+  branchKey,
   buildFlattenedFlowRows,
+  collectBreakpoints,
   collectAllStepIds,
   collectContainerIds,
   findStepInTree,
   findStepLocation,
   findStepBreadcrumb,
-  flattenVisibleStepIds,
+  revealStepPath,
   isDescendantOf,
   stepMatchesQuery,
   subtreeHasMatch,
@@ -191,18 +196,8 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
   } | null>(null)
   const marquee = useMarquee(packMode, packIds, callbacks.onSetPackIds)
 
-  const breakpointIds = useMemo(() => {
-    const ids: string[] = []
-    const walk = (steps: WorkflowStep[]) => {
-      for (const step of steps) {
-        if (step.breakpoint) ids.push(step.id)
-        if (step.children?.length) walk(step.children)
-        if (step.else_children?.length) walk(step.else_children)
-      }
-    }
-    walk(workflow.steps)
-    return ids
-  }, [workflow.steps])
+  const breakpointIds = useMemo(() => collectBreakpoints(workflow.steps), [workflow.steps])
+  const [hoveredBranch, setHoveredBranch] = useState<string>()
   const allContainerIds = useMemo(() => collectContainerIds(workflow.steps), [workflow.steps])
   const allCollapsed = allContainerIds.length > 0 && allContainerIds.every((id) => collapsedIds.has(id))
 
@@ -225,8 +220,13 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
         if (next.has(s.id) && subtreeHasMatch(s, searchQuery)) {
           next.delete(s.id)
         }
-        if (s.children?.length) walk(s.children)
-        if (s.else_children?.length) walk(s.else_children)
+        for (const key of ['children', 'else_children'] as const) {
+          const items = s[key]
+          if (!items?.length) continue
+          const fold = branchKey(s.id, key)
+          if (next.has(fold) && items.some(item => subtreeHasMatch(item, searchQuery))) next.delete(fold)
+          walk(items)
+        }
       }
     }
     walk(workflow.steps)
@@ -272,34 +272,29 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
         expandedSubWfStepIds,
         allWorkflows,
         currentWorkflowId: workflow.id,
-        dragging,
       }),
-    [workflow.steps, effectiveCollapsedIds, expandedSubWfStepIds, allWorkflows, workflow.id, dragging]
+    [workflow.steps, effectiveCollapsedIds, expandedSubWfStepIds, allWorkflows, workflow.id]
   )
 
-  // Top-level rows keep a fixed left edge; nested rows indent by depth
-  const rootRailIndent = getRailIndent(0)
   const focusId = activeRunningStepId || activeMatchId || (packMode ? null : selectedStepId)
   const trail = useMemo(() => branchTrail(flowRows, focusId), [flowRows, focusId])
+  const activeBranch = dragging && dropTarget?.parentId && dropTarget.branch
+    ? branchKey(dropTarget.parentId, dropTarget.branch) : hoveredBranch
+  const connected = (key: string) => key === activeBranch || trail.has(key)
 
   // Scroll selected step into view smoothly when triggered from Code mode or diagnostics
   useEffect(() => {
     if (!selectedStepId || scrollToStepTick === 0) return
-    const container = scrollContainerRef.current
-    if (!container) return
-    const el = container.querySelector<HTMLElement>(`[data-step-id="${CSS.escape(selectedStepId)}"]`)
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    revealAncestors(selectedStepId)
+    const frame = requestAnimationFrame(() => scrollToMatch(selectedStepId))
+    return () => cancelAnimationFrame(frame)
   }, [selectedStepId, scrollToStepTick])
 
   function revealAncestors(id: string) {
     if (!collapsedIds.size) return
     const path = findStepBreadcrumb(workflow.steps, id)
     if (!path) return
-    setCollapsedIds(prev => {
-      const next = new Set(prev)
-      path.slice(0, -1).forEach(({ step }) => next.delete(step.id))
-      return next.size === prev.size ? prev : next
-    })
+    setCollapsedIds(prev => revealStepPath(prev, path))
   }
 
   useEffect(() => {
@@ -388,7 +383,13 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
           toggleCollapseRef.current(selectedStepId)
           return
         }
-        const nextId = left ? current.parentId : current.step.children?.[0]?.id ?? current.step.else_children?.[0]?.id
+        const firstChild = flowRows.find(row => row.kind === 'step' && row.parentId === selectedStepId && !row.isReadOnlySubWf)
+        if (!left && !firstChild && current.body?.folded) {
+          e.preventDefault()
+          toggleCollapseRef.current(current.body.key)
+          return
+        }
+        const nextId = left ? current.parentId : firstChild?.key
         if (nextId) {
           e.preventDefault()
           callbacks.onSelectStep(nextId)
@@ -397,7 +398,7 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
       }
 
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        const visible = flattenVisibleStepIds(workflow.steps, effectiveCollapsedIds, false)
+        const visible = flowRows.filter(row => row.kind === 'step' && !row.isReadOnlySubWf).map(row => row.key)
         const idx = visible.indexOf(selectedStepId)
         if (idx < 0) return
         const nextIdx = e.key === 'ArrowDown' ? idx + 1 : idx - 1
@@ -450,23 +451,26 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
     else setCollapsedIds(new Set(allContainerIds))
   }
 
+  const locateStep = (id: string) => {
+    revealAncestors(id)
+    callbacks.onSelectStep(id)
+    requestAnimationFrame(() => scrollToMatch(id))
+  }
+
   const jumpToNextBreakpoint = () => {
-    const bpIds = breakpointIds
-    if (!bpIds.length) return
-    const curIdx = selectedStepId ? bpIds.indexOf(selectedStepId) : -1
-    const nextId = bpIds[(curIdx + 1) % bpIds.length]
-    revealAncestors(nextId)
-    callbacks.onSelectStep(nextId)
-    requestAnimationFrame(() => scrollToMatch(nextId))
+    if (!breakpointIds.length) return
+    const curIdx = selectedStepId ? breakpointIds.indexOf(selectedStepId) : -1
+    locateStep(breakpointIds[(curIdx + 1) % breakpointIds.length])
   }
 
   const fullCallbacks: StepFlowCallbacks = useMemo(
     () => ({
       ...callbacks,
+      onLocateStep: locateStep,
       onToggleCollapse: handleToggleCollapse,
       onToggleExpandSubWorkflow: handleToggleExpandSubWorkflow,
     }),
-    [callbacks]
+    [callbacks, workflow.steps, collapsedIds]
   )
 
   // ---- 统一拖拽控制器：单选/多选同一套，几何槽位 + rAF 解析，指针事件驱动 ----
@@ -707,6 +711,10 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
       suppressClickRef.current = false
     }, 0)
     if (commit && target) {
+      if (target.parentId && target.branch) {
+        const fold = branchKey(target.parentId, target.branch)
+        if (collapsedIdsRef.current.has(fold)) toggleCollapseRef.current(fold)
+      }
       const cb = callbacksRef.current
       if (cb.onDropSteps) cb.onDropSteps(session.ids, target.parentId, target.branch, target.index)
       else cb.onDropStep(session.ids[0], target.parentId, target.branch, target.index)
@@ -727,7 +735,7 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
   // 行结构变化（拖拽中自动展开分支等）后重新测量槽位
   useEffect(() => {
     if (dragSessionRef.current) measureDropEntries()
-  }, [flowRows])
+  }, [flowRows, dragging])
 
   // 全局指针 / 键盘监听：拖拽会话期间接管移动、落下、取消
   useEffect(() => {
@@ -1059,7 +1067,7 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
         </div>
       )}
 
-      {/* Main Scrollable Flat Git-Branch Flow Canvas */}
+      {/* Scrollable step outline */}
       <div className="relative flex-1 min-h-0 flex">
         <div
           ref={scrollContainerRef}
@@ -1099,9 +1107,10 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
             </div>
           ) : (
             <div className="af-flow-list relative isolate mb-8" data-pack-mode={packMode || undefined}>
-              <FlowRails rows={flowRows} trail={trail}/>
-              <div className="flex items-center h-7 select-none" style={{ paddingLeft: FLOW_GUTTER_W + rootRailIndent + 5 }}>
-                <span className="text-[11px] font-medium tracking-wide text-slate-500">{tr('开始', 'Start')}</span>
+              <BranchGuides rows={flowRows} trail={trail} hovered={activeBranch} interactive={!dragging && !packMode}
+                onHover={setHoveredBranch} onLocate={locateStep}/>
+              <div className="af-flow-start select-none" style={{ paddingLeft: flowInset(0) }}>
+                <Play size={11} fill="currentColor" strokeWidth={1.5}/>{tr('开始', 'Start')}
               </div>
 
               {flowRows.map((row) => {
@@ -1114,8 +1123,11 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
                       step={row.step}
                       index={row.index}
                       siblingCount={row.siblingCount}
-                      track={row.track}
-                      railColor={row.railColor}
+                      depth={row.depth}
+                      scope={row.scope}
+                      body={row.body}
+                      onPath={!!row.body && connected(row.body.key)}
+                      connected={!!row.scope && (activeBranch === row.scope.key || trail.get(row.scope.key)?.child === row.key)}
                       lineNumber={row.lineNumber}
                       parentId={row.parentId}
                       branch={row.branch}
@@ -1143,26 +1155,41 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
                 }
 
                 if (row.kind === 'branch_header') {
+                  if (row.inline) return <div key={row.key} className="af-branch-header is-inline" aria-hidden />
                   const laneKey = `${row.parentStep.id}:${row.branch}`
                   const isLaneDrop = !row.isDashed && dropTarget?.laneKey === laneKey
                   const isDimmed = dimmed.has(row.parentStep.id)
                   return (
-                    <div key={row.key} data-rail-turn="fork" data-current={trail.has(row.key)}
+                    <div key={row.key} data-current={connected(row.key)}
                       className={cn('af-branch-header flex items-center select-none', isDimmed && 'opacity-40')}
-                      style={{ paddingLeft: FLOW_GUTTER_W + getRailIndent(row.depth) + 5, color: row.railColor }}
+                      style={{ paddingLeft: branchLeft(row.depth), color: row.railColor }}
                       data-drop-lane={!row.isDashed ? laneKey : undefined}
                       data-drop-parent={!row.isDashed ? row.parentStep.id : undefined}
                       data-drop-branch={!row.isDashed ? row.branch : undefined}>
-                      <div className={cn('flex items-center gap-1.5 flex-1 min-w-0 rounded-md',
+                      <div className={cn('af-branch-bar flex items-center gap-1.5 min-w-0 rounded-md',
                         isLaneDrop && 'bg-blue-50 ring-1 ring-blue-300')}>
+                        {!row.isDashed && row.count > 0 && !packMode && !dragging ? (
+                          <button type="button" className="af-branch-fold" aria-expanded={!row.folded}
+                            title={`${row.folded ? '展开' : '折叠'}「${row.label}」`}
+                            aria-label={`${row.folded ? '展开' : '折叠'}「${row.label}」`}
+                            onClick={() => {
+                              if (!row.folded && selectedStepId && branchTrail(flowRows, selectedStepId).has(row.key)) callbacks.onSelectStep(row.parentStep.id)
+                              handleToggleCollapse(row.key)
+                            }}>
+                            {row.folded ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}
+                          </button>
+                        ) : <span className="af-branch-fold"><CornerDownRight size={13}/></span>}
+                        {!row.isDashed && row.count > 0 && !packMode && !dragging && (row.branch === 'children' ? <Check size={13}/> : <CornerDownRight size={13}/>)}
                         {row.isDashed || packMode || dragging
                           ? <span className="af-branch-label truncate">{row.label}</span>
                           : <button type="button" className="af-branch-label truncate"
                             title={`定位到「${row.parentStep.name}」`}
-                            onClick={() => { callbacks.onSelectStep(row.parentStep.id); scrollToMatch(row.parentStep.id) }}>
+                            onClick={() => locateStep(row.parentStep.id)}>
                             {row.label}
                           </button>}
-                        {row.count > 0 && <span className="text-[11px] tabular-nums text-slate-500 whitespace-nowrap">{row.count} {tr('步', 'steps')}</span>}
+                        {row.count > 0 && <span className="af-branch-count tabular-nums whitespace-nowrap">{row.count} {tr('步', 'steps')}</span>}
+                        {row.folded && !packMode && <HiddenBreakpoints ids={collectBreakpoints(row.parentStep[row.branch])}
+                          onJump={locateStep} />}
                         {row.isDashed && row.subWorkflowId && !packMode ? (
                           <button type="button" onClick={() => callbacks.onOpenSubWorkflow?.(row.subWorkflowId!)}
                             className="af-branch-action" title={`进入编辑「${row.subWorkflowName}」`} aria-label="进入组件">
@@ -1171,7 +1198,10 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
                         ) : !row.isDashed && !packMode && row.count > 0 ? (
                           <ActionPickerPopover
                             title={`向「${row.label}」添加步骤`}
-                            onSelect={t => callbacks.onInsertAt(row.parentStep.id, row.branch, t)}
+                            onSelect={t => {
+                              if (collapsedIds.has(row.key)) handleToggleCollapse(row.key)
+                              callbacks.onInsertAt(row.parentStep.id, row.branch, t)
+                            }}
                             trigger={<button type="button" className="af-branch-action"
                               title={`向「${row.label}」添加步骤`} aria-label={`向「${row.label}」添加步骤`}>
                               <Plus size={14}/>
@@ -1187,11 +1217,12 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
                   const laneKey = `${row.parentStep.id}:${row.branch}:empty`
                   const isLaneDrop = !row.isDashed && dropTarget?.laneKey === laneKey
                   return (
-                    <div key={row.key} className={cn('flex items-center h-9', dimmed.has(row.parentStep.id) && 'opacity-40')}
-                      style={{ paddingLeft: FLOW_GUTTER_W + getRailIndent(row.depth) + 5 }}
+                    <div key={row.key} className={cn('relative flex items-center h-9', dimmed.has(row.parentStep.id) && 'opacity-40')}
+                      style={{ paddingLeft: flowInset(row.depth) }}
                       data-drop-lane={!row.isDashed ? laneKey : undefined}
                       data-drop-parent={!row.isDashed ? row.parentStep.id : undefined}
                       data-drop-branch={!row.isDashed ? row.branch : undefined}>
+                      <span className="af-branch-elbow" aria-hidden style={{ left: branchLeft(row.depth), width: 22, color: row.railColor }}/>
                       {row.isDashed || packMode || dragging ? (
                         <span className={cn('flex-1 border border-dashed rounded-md text-[11px] px-2 py-1.5',
                           isLaneDrop ? 'border-blue-400 text-blue-700 bg-blue-50' : 'border-slate-200 text-slate-500')}>
@@ -1208,13 +1239,24 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
                   )
                 }
 
+                const elseTarget = row.showAddElse && dragging ? `${row.parentStep.id}:else_children` : undefined
                 return (
-                  <div key={row.key} data-rail-turn="merge"
-                    className={cn('flex items-center select-none', row.showAddElse && !packMode ? 'h-6' : row.isLoop ? 'h-5' : 'h-3')}
-                    style={{ paddingLeft: FLOW_GUTTER_W + getRailIndent(row.depth) + 5, color: row.railColor }}>
-                    {row.isLoop && <span className="inline-flex items-center gap-1 text-[11px]" title={row.parentStep.name}>
-                      <RotateCw size={12}/>{tr('下一轮', 'Next iteration')}</span>}
-                    {row.showAddElse && !packMode && (
+                  <div key={row.key} data-drop-lane={elseTarget}
+                    data-drop-parent={elseTarget && row.parentStep.id}
+                    data-drop-branch={elseTarget && 'else_children'}
+                    className={cn('af-branch-footer relative flex items-center select-none', row.showAddElse || row.isLoop ? 'h-6' : 'h-1')}
+                    style={{ paddingLeft: `calc(${branchLeft(row.depth)} + 26px)`, color: row.railColor }}>
+                    {(row.isLoop || row.showAddElse) && <span aria-hidden className="af-branch-elbow"
+                      style={{ left: branchLeft(row.depth), width: 22, color: row.railColor }}/>}
+                    {row.isLoop && <button type="button" disabled={row.isDashed || packMode}
+                      className="af-loop-return" title={`返回「${row.parentStep.name}」`} onClick={() => locateStep(row.parentStep.id)}>
+                      <RotateCw size={12}/>{tr('下一轮', 'Next iteration')}</button>}
+                    {elseTarget ? (
+                      <span className={cn('text-[11px] px-1.5 py-0.5 rounded-md',
+                        dropTarget?.laneKey === elseTarget ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300' : 'text-slate-500')}>
+                        {dropTarget?.laneKey === elseTarget ? '松开放入否则分支' : '拖入否则分支'}
+                      </span>
+                    ) : row.showAddElse && !packMode && (
                       <ActionPickerPopover title="添加否则分支"
                         onSelect={t => callbacks.onInsertAt(row.parentStep.id, 'else_children', t)}
                         trigger={<button type="button" className="inline-flex gap-1 items-center rounded-md px-1 py-0.5 text-[11px] text-slate-500 hover:bg-amber-50 hover:text-amber-800"
@@ -1225,7 +1267,7 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
               })}
 
               <div className="flex items-center h-10" data-drop-end="1"
-                style={{ paddingLeft: FLOW_GUTTER_W + rootRailIndent + 5 }}>
+                style={{ paddingLeft: flowInset(0) }}>
                 <div className="flex-1 flex items-center gap-1.5 flex-wrap" data-drop-body>
                   {!packMode && <ActionPickerPopover
                     title={tr('在流程末尾追加新步骤', 'Append a step')}

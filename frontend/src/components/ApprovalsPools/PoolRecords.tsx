@@ -53,7 +53,7 @@ function textWidth(value: string) {
 // Keep user-set widths fixed. Share unused space between the remaining columns.
 function sizeColumns(cols: ColumnDef[], rows: DataPoolItem[], layout: ColumnLayout, space: number) {
   const widths = cols.map(col => {
-    if (layout.widths[col.id]) return layout.widths[col.id]
+    if (Object.prototype.hasOwnProperty.call(layout.widths, col.id)) return layout.widths[col.id]
     const type = col.field?.field_type || 'text'
     const min = Math.max(DEFAULT_COLUMN_WIDTH[type], textWidth(col.name) + 56)
     const content = type === 'text' ? Math.max(0, ...rows.map(row =>
@@ -61,11 +61,11 @@ function sizeColumns(cols: ColumnDef[], rows: DataPoolItem[], layout: ColumnLayo
     return Math.min(280, Math.max(min, content))
   })
   const extra = space - widths.reduce((a, b) => a + b, 0)
-  const flexible = cols.filter(c => !layout.widths[c.id])
+  const flexible = cols.filter(c => !Object.prototype.hasOwnProperty.call(layout.widths, c.id))
   if (extra > 0 && flexible.length) {
     const weight = (col: ColumnDef) => col.field?.field_type === 'text' ? 3 : 1
     const total = flexible.reduce((sum, col) => sum + weight(col), 0)
-    return widths.map((w, i) => layout.widths[cols[i].id] ? w : w + extra * weight(cols[i]) / total)
+    return widths.map((w, i) => Object.prototype.hasOwnProperty.call(layout.widths, cols[i].id) ? w : w + extra * weight(cols[i]) / total)
   }
   return widths
 }
@@ -94,6 +94,14 @@ function useElementWidth<T extends HTMLElement>() {
     return () => observer.disconnect()
   }, [])
   return [ref, width] as const
+}
+
+// Match patch_pool_row's conversion when a plain-text pool gains columns.
+// The original value stays untouched in storage until the row is edited.
+function asTableRow(pool: DataPool, item: DataPoolItem) {
+  if (item.status !== 'available' || typeof item.value !== 'string' || !pool.primary_field_id) return item
+  const primary = pool.fields?.find(f => f.id === pool.primary_field_id)
+  return primary?.field_type === 'text' ? { ...item, value: { [primary.field_key]: item.value } } : item
 }
 
 function emptyCell(field: DataField) {
@@ -139,6 +147,8 @@ type TableProps = {
   select: (ids: string[]) => void
   inspect: (item: DataPoolItem) => void
   remove: (items: DataPoolItem[]) => void
+  addedField?: string
+  onFieldShown: () => void
   onAddField: () => void
   onEditField: (field: DataField) => void
   onPatchRow: (itemId: string, patch: { cells?: Record<string, any>; status?: 'available' | 'consumed' }) => void
@@ -243,7 +253,7 @@ function TextEditor({ field, initial, commit, cancel, step }: {
   const [bad, setBad] = useState('')
   const multiline = field.field_type === 'json' || (field.field_type === 'text' && text.includes('\n'))
   useEffect(() => {
-    ref.current?.focus()
+    ref.current?.focus({ preventScroll: true })
     ref.current?.select()
   }, [])
   function submit(row: number, col: number) {
@@ -290,7 +300,6 @@ function TextEditor({ field, initial, commit, cancel, step }: {
   const shared = {
     ref,
     value: text,
-    autoFocus: true,
     'aria-invalid': !!bad,
     title: bad || undefined,
     className: 'pool-cell-input' + (bad ? ' bad' : ''),
@@ -414,15 +423,17 @@ function LinkEditor({ field, initial, save, close }: {
 }
 
 export function PoolRecords({
-  pool, view, rows, busy, selected, select, inspect, remove,
-  onAddField, onEditField, onPatchRow, onCreateRows, onEditText, sort, onSort, loading, empty,
+  pool, view, rows: items, busy, selected, select, inspect, remove,
+  addedField, onFieldShown, onAddField, onEditField, onPatchRow, onCreateRows, onEditText, sort, onSort, loading, empty,
 }: TableProps) {
+  const rows = useMemo(() => items.map(item => asTableRow(pool, item)), [items, pool])
   const [wrapRef, width] = useElementWidth<HTMLDivElement>()
   const [layout, setLayout] = useState<ColumnLayout>(() => readColumnLayout(pool.id))
   const [submitting, setSubmitting] = useState(false)
   const [rawDraft, setRawDraft] = useState('')
   const [pasting, setPasting] = useState<{ text: string; fields?: DataField[] }>()
   const [editing, setEditing] = useState<{ itemId: string; colId: string } | null>(null)
+  const newHeading = useRef<HTMLTableCellElement>(null)
   const [draft, setDraft] = useState<Record<string, any>>({})
 
   useEffect(() => {
@@ -442,6 +453,14 @@ export function PoolRecords({
   }, [loading, sort, view?.id])
 
   const hasSchema = !!pool.fields?.length
+  useEffect(() => {
+    if (!rawDraft || !hasSchema) return
+    const primary = pool.fields?.find(f => f.id === pool.primary_field_id)
+    if (primary?.field_type === 'text') {
+      setDraft(current => ({ [primary.field_key]: rawDraft, ...current }))
+      setRawDraft('')
+    }
+  }, [rawDraft, hasSchema, pool.fields, pool.primary_field_id])
   const sideWidth = 36 + 46 + 96 + 38
   const { schemaFields, visibleFields, colDefs, widths } = useMemo(() => {
     const schemaFields = (pool.fields || []).filter(f => !view?.hidden_fields?.includes(f.id))
@@ -459,6 +478,31 @@ export function PoolRecords({
     ? editing
     : null
   const editingField = activeEdit ? colDefs.find(col => col.id === activeEdit.colId)?.field : undefined
+
+  function reveal(target: HTMLElement) {
+    const wrap = wrapRef.current
+    if (!wrap) return
+    const rect = target.getBoundingClientRect()
+    const { left, top } = wrap.getBoundingClientRect()
+    const padding = getComputedStyle(wrap)
+    const start = left + parseFloat(padding.scrollPaddingLeft)
+    const end = left + wrap.clientWidth - parseFloat(padding.scrollPaddingRight)
+    if (rect.left < start || rect.width > end - start) wrap.scrollLeft += Math.floor(rect.left - start)
+    else if (rect.right > end) wrap.scrollLeft += Math.ceil(rect.right - end)
+    if (!target.closest('tbody')) return
+    const first = top + parseFloat(padding.scrollPaddingTop)
+    const last = top + wrap.clientHeight - parseFloat(padding.scrollPaddingBottom)
+    if (rect.top < first) wrap.scrollTop += Math.floor(rect.top - first)
+    else if (rect.bottom > last) wrap.scrollTop += Math.ceil(rect.bottom - last)
+  }
+
+  useLayoutEffect(() => {
+    const heading = newHeading.current
+    if (!addedField || !heading || !width) return
+    reveal(heading)
+    heading.focus({ preventScroll: true })
+    onFieldShown()
+  }, [addedField, width, colDefs, wrapRef, onFieldShown])
 
   function focusDraft(colId?: string) {
     requestAnimationFrame(() => {
@@ -487,9 +531,13 @@ export function PoolRecords({
     })
   }
 
+  const endResize = useRef<() => void>()
+  useEffect(() => () => endResize.current?.(), [])
+
   function beginResize(event: React.PointerEvent, key: string, start: number) {
     event.preventDefault()
     event.stopPropagation()
+    endResize.current?.()
     const origin = event.clientX
     document.body.classList.add('pool-col-resizing')
     const move = (e: PointerEvent) => {
@@ -501,7 +549,11 @@ export function PoolRecords({
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', stop)
       window.removeEventListener('pointercancel', stop)
+      window.removeEventListener('blur', stop)
+      endResize.current = undefined
     }
+    endResize.current = stop
+    window.addEventListener('blur', stop)
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', stop)
     window.addEventListener('pointercancel', stop)
@@ -716,10 +768,13 @@ export function PoolRecords({
   const addLabel = t('添加字段', 'Add field')
   const columnsLabel = t('列设置', 'Columns')
   const canDraft = draftCols.length > 0 || !hasSchema
-  const canSave = hasSchema ? Object.values(draft).some(v => String(v).trim()) : !!rawDraft.trim()
+  const canSave = hasSchema ? draftCols.some(col => String(draft[col.key] ?? '').trim()) : !!rawDraft.trim()
   return <>
     <div className="pool-table-wrap" ref={wrapRef} onPaste={onPaste} aria-busy={loading} data-overflow={gridWidth > width + 1}>
-      <table className="pool-table" aria-label={pool.name} style={{width: gridWidth}}>
+      <table className="pool-table" onFocus={e => {
+        const cell = e.target.closest<HTMLElement>('.pool-cell')
+        if (cell && (!e.target.matches('button') || e.target.matches(':focus-visible'))) reveal(cell)
+      }} aria-label={pool.name} style={{width: gridWidth}}>
         <colgroup>
           <col style={{ width: 36 }} />
           <col style={{ width: 46 }} />
@@ -738,7 +793,8 @@ export function PoolRecords({
             const direction = sort?.field === col.id ? sort.direction : undefined
             const SortIcon = direction === 'asc' ? ArrowUp : direction === 'desc' ? ArrowDown : ArrowUpDown
             const sortLabel = direction === 'asc' ? t('降序', 'Sort descending') : direction === 'desc' ? t('取消排序', 'Clear sort') : t('升序', 'Sort ascending')
-            return <th key={col.id} className="pool-heading" aria-sort={direction ? direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
+            return <th key={col.id} className="pool-heading" tabIndex={-1}
+              ref={addedField === col.id ? newHeading : undefined} aria-sort={direction ? direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
               <div className="pool-col">
                 {field ? <>
                   <button type="button" className="pool-col-head" title={col.name + ' · ' + sortLabel}
@@ -757,22 +813,16 @@ export function PoolRecords({
               </div>
             </th>
           })}
-          <th className="pool-status-cell">
-            <div className="bar">
-              {t('状态', 'Status')}
-              <button type="button" className="ghost icon-btn pool-tail-btn" title={addLabel} aria-label={addLabel} onClick={onAddField}>
-                <Plus />
-              </button>
-            </div>
-          </th>
+          <th className="pool-status-cell">{t('状态', 'Status')}</th>
           <th className="pool-actions">
             <Popover.Root>
               <Popover.Trigger className="ghost icon-btn pool-tail-btn" title={columnsLabel} aria-label={columnsLabel}>
                 <Columns3 />
               </Popover.Trigger>
               <Popover.Portal>
-                <Popover.Content className="ops-ui pool-menu pool-col-menu" sideOffset={6} align="end">
-                  <button className="ghost" onClick={onAddField}><Plus />{addLabel}</button>
+                <Popover.Content className="ops-ui pool-menu pool-col-menu" sideOffset={6} align="end"
+                  onCloseAutoFocus={event => event.preventDefault()}>
+                  <Popover.Close asChild><button className="ghost" onClick={onAddField}><Plus />{addLabel}</button></Popover.Close>
                   <small className="px-2 py-1">{t('显示列', 'Visible columns')}</small>
                   {schemaFields.map(f => {
                     const visible = visibleFields.includes(f)
@@ -874,7 +924,7 @@ export function RecordDrawer({ pool, record, busy, close, copy, remove, save, pa
 }) {
   const isNew = record.id === '__new__'
   const fields = pool.fields || []
-  const valObj = objectValue(record)
+  const valObj = objectValue(asTableRow(pool, record))
   const useSchema = fields.length > 0 && (isNew || !!valObj)
   const locked = isPoolRowLocked(record) || (!useSchema && record.status === 'consumed')
   const keys = keysOf(record.value)

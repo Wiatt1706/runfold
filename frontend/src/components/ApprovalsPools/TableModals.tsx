@@ -86,17 +86,35 @@ export function FieldDialog({
     }
   }, [fieldType, linkFieldId, linkedPoolFields, targetFieldId])
 
+  const duplicate = existingFields.some(f => f.id !== field?.id &&
+    (f.name === name.trim() || f.field_key === name.trim()))
+  const options = optionsText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  const needsOptions = fieldType === 'select' || fieldType === 'multi_select'
+  const needsTarget = fieldType === 'lookup' || (fieldType === 'rollup' && agg !== 'count')
+  const issue = duplicate ? t('字段名称已被使用，请换一个名称。', 'This field name is already in use.')
+    : needsOptions && new Set(options).size !== options.length ? t('选项不能重复。', 'Option labels must be unique.')
+    : fieldType === 'link' && !otherPools.length ? t('请先创建另一张数据表。', 'Create a second table to link to.')
+    : needsTarget && selectedLinkField && !linkedPoolFields.length ? t('请先为目标表添加字段。', 'Add fields to the target table first.')
+    : ''
+  const disabled = busy || !name.trim() || !!issue || (needsOptions && !options.length)
+    || (fieldType === 'link' && !targetPoolId)
+    || ((fieldType === 'lookup' || fieldType === 'rollup') && !selectedLinkField)
+    || (needsTarget && !linkedPoolFields.some(f => f.id === targetFieldId))
+
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!name.trim()) return
+    if (disabled) return
     let config: Record<string, any> = {}
     if (fieldType === 'select' || fieldType === 'multi_select') {
       const palette = ['blue', 'emerald', 'amber', 'rose', 'violet', 'cyan']
       const prevOpts = (field?.config?.options || []) as SelectOption[]
-      const lines = optionsText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
-      config.options = lines.map((label, idx) => {
+      const ids = new Set(prevOpts.map(o => o.id))
+      let serial = 1
+      config.options = options.map((label, idx) => {
         const prev = prevOpts.find(o => o.label === label)
-        return prev || { id: `opt_${idx + 1}`, label, color: palette[idx % palette.length] }
+        if (prev) return prev
+        while (ids.has('opt_' + serial)) serial++
+        return { id: 'opt_' + serial++, label, color: palette[idx % palette.length] }
       })
     } else if (fieldType === 'link') {
       config = { target_pool_id: targetPoolId, allow_multiple: allowMultiple }
@@ -115,7 +133,7 @@ export function FieldDialog({
   }
 
   return (
-    <OpsDialog icon={Columns3} title={field ? t('编辑字段', 'Edit field') : t('添加字段', 'Add field')} busy={busy} close={close}>
+    <OpsDialog variant="field-form" icon={Columns3} title={field ? t('编辑字段', 'Edit field') : t('添加字段', 'Add field')} busy={busy} close={close}>
       <form onSubmit={submit}>
         <div className="ops-body stack scroll">
           <label className="field">
@@ -137,7 +155,7 @@ export function FieldDialog({
 
           <div className="field">
             {t('字段类型', 'Field type')}
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="field-types">
               {(Object.keys(FIELD_TYPE_META) as DataFieldType[]).map(k => {
                 const meta = FIELD_TYPE_META[k]
                 const Icon = meta.icon
@@ -244,6 +262,7 @@ export function FieldDialog({
           )}
         </div>
         <div className="ops-bottom bar">
+          {issue && <p className="field-issue" role="alert">{issue}</p>}
           {field && onDelete ? (
             <button type="button" className="danger" disabled={busy} onClick={onDelete}>
               <Trash2 />{t('删除字段', 'Delete field')}
@@ -253,10 +272,7 @@ export function FieldDialog({
           )}
           <div className="tools">
             <button type="button" disabled={busy} onClick={close}>{t('取消', 'Cancel')}</button>
-            <button
-              className="primary"
-              disabled={busy || !name.trim() || (fieldType === 'link' && !targetPoolId) || ((fieldType === 'lookup' || fieldType === 'rollup') && !linkFieldId)}
-            >
+            <button className="primary" disabled={disabled}>
               {t('保存', 'Save')}
             </button>
           </div>

@@ -28,14 +28,16 @@ import { getStepVisualMeta } from '../ui/BrandIcons'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip'
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover'
 import { ActionPickerPopover } from './ActionPickerPopover'
-import { FLOW_GUTTER_W, getRailIndent, StepRailCell } from './GitRailColumn'
+import { getRailIndent, HiddenBreakpoints, StepRailCell } from './BranchGuides'
 import {
   buildStepVisualSummary,
   formatDurationCompact,
   type StepChip,
 } from './stepRegistry'
 import {
+  collectBreakpoints,
   collectFoldedSummary,
+  type FlowBranch,
   stepMatchesQuery,
   type BranchKey,
 } from './stepTree'
@@ -43,6 +45,7 @@ import { cn } from '../../lib/utils'
 
 export interface StepFlowCallbacks {
   onSelectStep: (stepId: string) => void
+  onLocateStep?: (id: string) => void
   onHoverStep?: (stepId: string | null) => void
   onOpenCodeForStep?: (stepId: string) => void
   onOpenSubWorkflow?: (workflowId: string) => void
@@ -68,8 +71,11 @@ interface FlatStepRowProps {
   step: WorkflowStep
   index: number
   siblingCount: number
-  track: number
-  railColor: string
+  depth: number
+  scope?: FlowBranch
+  body?: FlowBranch
+  connected: boolean
+  onPath: boolean
   lineNumber?: number
   parentId: string | null
   branch: BranchKey | null
@@ -105,7 +111,7 @@ function HighlightedVars({ text }: { text: string }) {
         part.startsWith('{{') && part.endsWith('}}') ? (
           <span
             key={i}
-            className="inline-flex items-center px-1 py-[0.5px] mx-0.5 rounded bg-[#eff6ff] border border-[#dbeafe] text-[#1d4ed8] font-mono text-[10.5px] font-medium leading-[15px]"
+            className="af-variable font-mono"
           >
             {part}
           </span>
@@ -138,14 +144,15 @@ const HTTP_METHOD_STYLES: Record<string, string> = {
 function StepChipsRow({ chips }: { chips: StepChip[] }) {
   if (!chips.length) return null
   return (
-    <div className="af-step-chips flex items-center flex-wrap gap-1 mt-0.5 min-w-0">
+    <div className="af-step-chips flex items-center flex-wrap gap-x-2 gap-y-1 mt-0.5 min-w-0">
       {chips.map((chip, idx) => {
         switch (chip.kind) {
           case 'coord':
             return (
               <span
                 key={idx}
-                className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded bg-[#f5f7fa] border border-[#e5e8f0] font-mono text-[10.5px] text-[#334155] tabular-nums max-w-full truncate"
+                data-chip={chip.kind}
+                className="inline-flex items-center font-mono tabular-nums max-w-full truncate"
               >
                 <Crosshair className="w-2.5 h-2.5 text-[#3b82f6] shrink-0" />
                 <span className="truncate">{chip.label}</span>
@@ -156,7 +163,8 @@ function StepChipsRow({ chips }: { chips: StepChip[] }) {
             return (
               <span
                 key={idx}
-                className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded bg-[#f5f6f9] border border-[#e6e8ef] font-mono text-[10.5px] text-[#3f3f46] max-w-[300px] truncate"
+                data-chip={chip.kind}
+                className="inline-flex items-center font-mono max-w-[300px] truncate"
                 title={chip.label}
               >
                 {chip.prefix && <span className="text-[#8b92a2] font-sans font-medium shrink-0">{chip.prefix}</span>}
@@ -184,7 +192,8 @@ function StepChipsRow({ chips }: { chips: StepChip[] }) {
             return (
               <span
                 key={idx}
-                className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded bg-[#f8f9fb] border border-[#e8eaf0] text-[11px] text-[#3f3f46] max-w-[340px] truncate"
+                data-chip={chip.kind}
+                className="inline-flex items-center max-w-[340px] truncate"
                 title={chip.value}
               >
                 {chip.prefix && <span className="text-[#71717a] text-[10.5px] shrink-0">{chip.prefix}</span>}
@@ -198,7 +207,8 @@ function StepChipsRow({ chips }: { chips: StepChip[] }) {
             return (
               <span
                 key={idx}
-                className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded bg-[#f0fdf7] border border-[#bbf7d0] font-mono text-[10.5px] font-medium text-[#047857] shrink-0"
+                data-chip={chip.kind}
+                className="inline-flex items-center font-mono font-medium shrink-0"
               >
                 <ArrowRight className="w-2.5 h-2.5 text-[#10b981]" />
                 {`{{${chip.name}}}`}
@@ -243,7 +253,8 @@ function StepChipsRow({ chips }: { chips: StepChip[] }) {
             return (
               <span
                 key={idx}
-                className="inline-flex items-center gap-1 px-2 py-[1.5px] rounded-md bg-[#fffdf6] border border-[#fde68a] text-[11px] text-[#451a03] max-w-full overflow-hidden"
+                data-chip={chip.kind}
+                className="inline-flex items-center max-w-full overflow-hidden"
               >
                 {chip.negate && (
                   <span className="px-1 py-0 rounded bg-[#fef2f2] text-[#dc2626] font-mono text-[9.5px] font-bold shrink-0">
@@ -254,7 +265,7 @@ function StepChipsRow({ chips }: { chips: StepChip[] }) {
                   <HighlightedVars text={chip.left} />
                 </span>
                 {chip.op && (
-                  <span className="px-1 py-0 rounded bg-[#fef3c7] text-[#b45309] font-semibold text-[10px] shrink-0">
+                  <span className="px-1 font-mono text-slate-500 text-xs shrink-0">
                     {chip.op}
                   </span>
                 )}
@@ -285,7 +296,8 @@ function StepChipsRow({ chips }: { chips: StepChip[] }) {
             return (
               <span
                 key={idx}
-                className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded bg-[#f5f6f9] border border-[#e6e8ef] text-[11px] text-[#27272a] max-w-[260px] truncate"
+                data-chip={chip.kind}
+                className="inline-flex items-center max-w-[260px] truncate"
               >
                 {chip.prefix && <span className="text-[#71717a] text-[10px] shrink-0">{chip.prefix}</span>}
                 <span className="font-medium truncate">
@@ -320,8 +332,11 @@ export const StepNodeCard = React.memo(function StepNodeCard({
   step,
   index,
   siblingCount,
-  track,
-  railColor,
+  depth,
+  scope,
+  body,
+  connected,
+  onPath,
   lineNumber,
   parentId,
   branch,
@@ -355,6 +370,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
   const p = step.params || {}
 
   const isSelected = !isReadOnlySubWf && !packMode && selected
+  const highlightBreakpoint = !isReadOnlySubWf && !packMode && step.breakpoint
   const isPacked = !isReadOnlySubWf && packMode && packed
   const [isHoveredSelf, setHoveredSelf] = useState(false)
   const isCodeHovered = !isReadOnlySubWf && codeHovered && !isSelected
@@ -374,6 +390,10 @@ export const StepNodeCard = React.memo(function StepNodeCard({
     () => (isContainer && isCollapsed ? collectFoldedSummary(step) : null),
     [isContainer, isCollapsed, step]
   )
+
+  const hiddenBreakpoints = useMemo(() => foldedInfo && !isReadOnlySubWf
+    ? collectBreakpoints([...(step.children || []), ...(step.else_children || [])]) : [],
+    [foldedInfo, isReadOnlySubWf, step])
 
   const selectThis = (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -410,10 +430,10 @@ export const StepNodeCard = React.memo(function StepNodeCard({
   }
 
   const unifiedGutter = isReadOnlySubWf ? (
-    <span className="grid shrink-0 place-items-center text-xs text-indigo-400" style={{ width: FLOW_GUTTER_W }}>↳</span>
+    <span className="grid w-[var(--flow-gutter)] shrink-0 place-items-center text-xs text-indigo-400">↳</span>
   ) : packMode ? (
     <button type="button" className="af-line af-select-line" role="checkbox" data-select-line
-      style={{ width: FLOW_GUTTER_W }} aria-checked={isPacked} data-breakpoint={step.breakpoint || undefined}
+      aria-checked={isPacked} data-breakpoint={step.breakpoint || undefined}
       aria-label={`选择第 ${lineNumber} 行${step.breakpoint ? '，有断点' : ''}`} onClick={selectThis}>
       <span className="af-select-mark"><Check size={11} strokeWidth={3}/></span>
       {lineNumber}
@@ -422,13 +442,12 @@ export const StepNodeCard = React.memo(function StepNodeCard({
     <button type="button" aria-label={`第 ${lineNumber} 行断点`} aria-pressed={!!step.breakpoint}
       title={`第 ${lineNumber} 行 · ${step.breakpoint ? '取消' : '设置'}断点 (F9)`}
       className={cn('af-line', isSelected && 'is-selected')}
-      style={{ width: FLOW_GUTTER_W }}
       onClick={(event) => { event.stopPropagation(); callbacks.onToggleBreakpoint(step.id) }}>
-      {lineNumber}
+      {step.breakpoint ? <span className="af-breakpoint" aria-hidden /> : lineNumber}
     </button>
   )
   const rail = (
-    <StepRailCell track={track} color={railColor} active={isSelected || isPacked || stName === 'running' || isSearchActive}
+    <StepRailCell scope={scope} body={body} connected={connected} onPath={onPath} active={isSelected || isPacked || stName === 'running' || isSearchActive}
       expanded={hasChildrenOpen}
       onToggle={isContainer ? () => callbacks.onToggleCollapse(isReadOnlySubWf ? rowKey : step.id)
         : targetSubWf ? () => callbacks.onToggleExpandSubWorkflow?.(step.id) : undefined} />
@@ -641,7 +660,8 @@ export const StepNodeCard = React.memo(function StepNodeCard({
     'data-readonly-subwf': isReadOnlySubWf ? '1' : undefined,
     'data-flow-key': rowKey,
     'data-row-kind': 'step',
-    style: { '--rail-inset': `${getRailIndent(track)}px` } as React.CSSProperties,
+    'data-on-path': onPath || undefined,
+    style: { '--rail-inset': `${getRailIndent(depth)}px` } as React.CSSProperties,
     'data-packed': isPacked || undefined,
     'data-drop-row': isReadOnlySubWf ? undefined : '1',
     'data-drop-parent': isReadOnlySubWf ? undefined : parentId ?? '',
@@ -649,14 +669,18 @@ export const StepNodeCard = React.memo(function StepNodeCard({
     'data-drop-index': isReadOnlySubWf ? undefined : index,
     onMouseEnter(e: React.MouseEvent) {
       e.stopPropagation()
-      if (packMode) return
-      setHoveredSelf(true)
-      if (!isReadOnlySubWf) callbacks.onHoverStep?.(step.id)
+      if (!packMode && !isReadOnlySubWf) callbacks.onHoverStep?.(step.id)
     },
     onMouseLeave() {
-      setHoveredSelf(false)
       if (!packMode && !isReadOnlySubWf) callbacks.onHoverStep?.(null)
     },
+  }
+
+  // Moving down the breakpoint column should not open each row's action dock.
+  const bodyProps = {
+    'data-drop-body': true,
+    onMouseEnter: () => { if (!packMode) setHoveredSelf(true) },
+    onMouseLeave: () => setHoveredSelf(false),
   }
 
   // ---- WAIT CONNECTOR ROW ----
@@ -670,7 +694,8 @@ export const StepNodeCard = React.memo(function StepNodeCard({
       >
         {unifiedGutter}
         {rail}
-        <div className="flex-1 min-w-0 pl-[5px] py-1 flex items-center gap-1.5" data-drop-body>
+        <div {...bodyProps} className={cn('flex-1 min-w-0 pl-[5px] py-1 flex items-center gap-1.5',
+          highlightBreakpoint && 'af-breakpoint-highlight rounded-lg')}>
           <div
             onClick={selectThis}
             className={cn(
@@ -783,12 +808,12 @@ export const StepNodeCard = React.memo(function StepNodeCard({
       {unifiedGutter}
       {rail}
 
-      <div className={cn('flex-1 min-w-0 relative', compact ? 'py-0.5' : 'py-[5px]')} data-drop-body>
+      <div {...bodyProps} className={cn('flex-1 min-w-0 relative', compact ? 'py-0.5' : 'py-[5px]')}>
         <div
           onClick={selectThis}
           className={cn(
             'af-step-body relative w-full rounded-lg border cursor-pointer transition-colors',
-            compact ? 'pl-1 pr-2 py-1' : 'px-3 py-2',
+            compact ? 'pl-1.5 pr-2 py-[5px]' : 'px-3 py-2',
             isReadOnlySubWf
               ? 'bg-[#fafbff] border-dashed border-[#c7d2fe] hover:border-[#818cf8]'
               : stName === 'running'
@@ -799,14 +824,18 @@ export const StepNodeCard = React.memo(function StepNodeCard({
               ? 'bg-[#fffcf0] border-[#f59e0b] ring-2 ring-[#fde68a]/60'
               : stName === 'waiting_approval'
               ? 'bg-[#fdf7ff] border-[#c084fc]'
+              : isSelected && highlightBreakpoint
+              ? 'af-breakpoint-highlight af-step-selected border-[#90b6fa]'
               : isSelected
-              ? 'bg-[#eff5ff] border-[#b4cffb]'
+              ? 'af-step-selected bg-[#eff5ff] border-[#b4cffb]'
               : isCodeHovered
               ? 'bg-[#f8faff] border-[#6366f1]/55 ring-1 ring-[#6366f1]/20'
               : isSearchActive
               ? 'bg-[#fffbeb] border-[#f59e0b] ring-2 ring-[#f59e0b]/45'
               : isSearchMatch
               ? 'bg-[#fffef5] border-[#f59e0b]/70 ring-1 ring-[#fde68a]'
+              : highlightBreakpoint
+              ? 'af-breakpoint-highlight border-transparent hover:border-[#f8cbd1]'
               : 'border-transparent hover:bg-slate-50 hover:border-slate-200/70',
             (isContainer || isCallWorkflow) && 'af-container-step',
             !step.enabled && 'opacity-45 grayscale-[35%]',
@@ -826,17 +855,14 @@ export const StepNodeCard = React.memo(function StepNodeCard({
                 </span>
               )}
 
-              {/* Restrained flat semantic icon square */}
               <div
                 className={cn(
-                  'rounded-lg border flex items-center justify-center shrink-0',
+                  'af-step-icon flex items-center justify-center shrink-0',
                   compact ? 'size-[26px]' : 'size-7',
-                  accent.iconBg,
-                  accent.iconText,
-                  accent.iconBorder
+                  accent.iconText
                 )}
               >
-                {renderStateIcon('w-3.5 h-3.5')}
+                {renderStateIcon('size-4')}
               </div>
             </div>
 
@@ -849,6 +875,7 @@ export const StepNodeCard = React.memo(function StepNodeCard({
                     {foldedInfo.total} {tr('步', 'steps')}
                   </span>
                 )}
+                {!packMode && <HiddenBreakpoints ids={hiddenBreakpoints} onJump={callbacks.onLocateStep} />}
                 {diagnosticBadge}
                 {timingBadge}
 
@@ -912,6 +939,20 @@ export const StepNodeCard = React.memo(function StepNodeCard({
               )}
             </div>
 
+            {body?.inline && body.count > 0 && (
+              <div className="af-inline-branch">
+                <span className="af-inline-label">{body.label}</span>
+                <span className="af-inline-count tabular-nums">{body.count} {tr('步', 'steps')}</span>
+                {!packMode && <span className="inline-flex" onClick={e => e.stopPropagation()}>
+                  <ActionPickerPopover align="end" title={`向「${step.name}」添加步骤`}
+                    onSelect={t => callbacks.onInsertAt(step.id, body.branch, t)}
+                    trigger={<button type="button" className="af-branch-action"
+                      title={`向「${step.name}」添加步骤`} aria-label={`向「${step.name}」添加步骤`}>
+                      <Plus size={14}/>
+                    </button>} />
+                </span>}
+              </div>
+            )}
             {mediaThumb && <div className="pt-0.5 shrink-0">{mediaThumb}</div>}
           </div>
         </div>

@@ -375,6 +375,7 @@ class StorageBackend:
                 "version_id": "TEXT NOT NULL DEFAULT ''", "version_number": "INTEGER",
                 "dispatched": "INTEGER", "takeover_count": "INTEGER", "run_ai_tokens": "INTEGER",
             })
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at)")
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_runs_version_finished
                 ON runs(workflow_id, version_id, started_at)

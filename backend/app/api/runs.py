@@ -11,8 +11,10 @@ router = APIRouter(prefix="/api/runs", tags=["runs"])
 
 
 @router.get("")
-def list_runs(limit: int = 60, workflow_id: Optional[str] = None):
-    return db.list_runs(limit=limit, workflow_id=workflow_id)
+def list_runs(limit: int = 60, workflow_id: Optional[str] = None, offset: int = 0,
+              status: str = "", day: str = "", query: str = "", summary: bool = False):
+    return db.list_runs(limit=limit, workflow_id=workflow_id, offset=offset, status=status,
+                        day=day, query=query, summary=summary)
 
 
 @router.get("/active")
@@ -110,7 +112,7 @@ def get_run_detail(run_id: str):
 
 @router.get("/{run_id}/metrics")
 def get_run_metrics(run_id: str):
-    if not db.get_run(run_id):
+    if not db.get_run_status(run_id):
         raise HTTPException(status_code=404, detail="运行记录不存在")
     return {"run_id": run_id, "steps": db.get_run_step_metrics(run_id)}
 

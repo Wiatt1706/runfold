@@ -4,14 +4,14 @@ import { UsageBadge } from '../ui/UsageBadge'
 import { useEffect, useRef, useState } from 'react'
 import * as Popover from '@radix-ui/react-popover'
 import {
-  Check, ChevronDown, ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen, Copy, Database, DatabaseZap, Download, Ellipsis, Link2,
+  Check, ChevronDown, Columns3, PanelLeftClose, PanelLeftOpen, Copy, Database, DatabaseZap, Download, Ellipsis, Link2,
   Kanban, ListFilter, ListRestart, Pencil, Plus, Search, Sparkles, Table2, Trash2, Upload,
 } from 'lucide-react'
 import { t } from '../../locale'
 import { api } from '../../api/client'
 import type { AIUsageSummary, DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision, ViewSortRule } from '../../types'
 import { hasLockedPoolRows, isPoolRowLocked, poolStates, reviewActions } from '../../utils/poolRows'
-import { Back, Empty, OpsDialog, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
+import { Back, Empty, OpsDialog, Pager, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
 import type { Props } from './ApprovalsPoolsView'
 import { ImportRecords } from './ImportRecords'
 import type { NewRows } from './PasteRecords'
@@ -80,8 +80,8 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
     setBusy(true)
     try {
       await fn()
-      await onRefresh()
       refresh(r => r + 1)
+      await onRefresh()
     } catch (e) {
       onNotify(String(e), 'error')
     } finally { setBusy(false) }
@@ -343,6 +343,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
   }, [saved])
   const [tick, bump] = useState(0)
   const [fieldModal, setFieldModal] = useState<DataField | null | undefined>(undefined)
+  const [addedField, setAddedField] = useState<string>()
   const [viewModal, setViewModal] = useState<DataView | null | undefined>(undefined)
   const [result, setResult] = useState('')
   const [menu, setMenu] = useState(false)
@@ -374,7 +375,10 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
     if (next === page && value === query && state === status && nextView === viewId) return
     search(value)
     filter(state)
-    if (nextView !== viewId) setSort(undefined)
+    if (nextView !== viewId) {
+      setSort(undefined)
+      setAddedField(undefined)
+    }
     setViewId(nextView)
     go(next)
     select([])
@@ -485,6 +489,8 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
       <div className="tools">
           <Refresh busy={busy} onClick={() => act(async () => {})} />
           <button disabled={busy} onClick={() => toggle(true)} title={importLabel} aria-label={importLabel}><Upload /><span>{importLabel}</span></button>
+          <button className="pool-add-field" title={t('添加字段', 'Add field')} aria-label={t('添加字段', 'Add field')}
+            disabled={busy} onClick={() => setFieldModal(null)}><Columns3 /><span>{t('添加字段', 'Add field')}</span></button>
           <button className="primary" disabled={busy} onClick={() => inspect(EMPTY_NEW_RECORD(currentPool))}><Plus />{t('新增行', 'Add row')}</button>
           <Popover.Root open={menu} onOpenChange={setMenu}>
             <Popover.Trigger className="icon-btn" aria-label={more} title={more} disabled={busy}><Ellipsis /></Popover.Trigger>
@@ -578,6 +584,8 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
             inspect={inspect}
             remove={remove}
             onAddField={() => setFieldModal(null)}
+            addedField={addedField}
+            onFieldShown={() => setAddedField(undefined)}
             onEditField={f => setFieldModal(f)}
             onPatchRow={patchRow}
             onCreateRows={createRows}
@@ -606,11 +614,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
         {saved ? <span className="pool-saved" role="status"><Check size={13}/>{saved.message}</span>
           : !!rows.length && <span className="record-hint">{t(' · 单击编辑 · Tab 换列 · 回车保存', ' · Click to edit · Tab across · Enter to save')}</span>}
       </small>
-      <div className="tools">
-        <button className="icon-btn" aria-label={t('上一页', 'Previous page')} disabled={busy || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft /></button>
-        <small>{data.page} / {data.pages}</small>
-        <button className="icon-btn" aria-label={t('下一页', 'Next page')} disabled={busy || data.page >= data.pages} onClick={() => changePage(data.page + 1)}><ChevronRight /></button>
-      </div>
+      <Pager page={data.page} pages={data.pages} change={changePage} disabled={busy} label={t('数据分页', 'Record pages')}/>
     </div>}
     {record && (
       <RecordDrawer
@@ -656,7 +660,8 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
             await api.updatePoolField(id, fieldModal.id, payload)
             notify(t('字段已更新', 'Field updated'), 'success')
           } else {
-            await api.createPoolField(id, payload)
+            const created = await api.createPoolField(id, payload)
+            setAddedField(created.id)
             notify(t('已添加字段', 'Field added'), 'success')
           }
           setFieldModal(undefined)

@@ -2138,16 +2138,43 @@ class WorkflowRunner(StepExecutor):
                         ai_bridge_ref = getattr(getattr(ctx, "ai", None), "_bridge", None)
                         raw_before = getattr(ai_bridge_ref, "_usage_total", 0) if ai_bridge_ref is not None else 0
                         ai_tok_before = raw_before if type(raw_before) is int else 0
-                        res = self._execute_step_core(
-                            live_step,
-                            ctx,
-                            settings,
-                            handle,
-                            depth,
-                            emit_log,
-                            workflow_id=workflow_id,
-                            next_step=next_enabled,
-                        )
+                        try:
+                            res = self._execute_step_core(
+                                live_step,
+                                ctx,
+                                settings,
+                                handle,
+                                depth,
+                                emit_log,
+                                workflow_id=workflow_id,
+                                next_step=next_enabled,
+                            )
+                        except RuntimeError as vanish_err:
+                            # 鼠标移动到悬停菜单项途中若菜单收起（target_vanished_before_click），绝不误点底层；
+                            # 自动回溯重触发安全前驱步骤（如重新悬停展开「筛选」）再重执行当前步！
+                            if "target_vanished_before_click" in str(vanish_err) and self._is_safe_predecessor(
+                                last_trigger, settings, guarded
+                            ):
+                                prev_s: WorkflowStep = last_trigger["step"]
+                                emit_log(
+                                    f"↺ 鼠标到位前浮层收起，已阻止误点底层；自动重触发「{prev_s.name}」后重试「{live_step.name}」",
+                                    "warn",
+                                    live_step.id,
+                                    live_step.name,
+                                )
+                                self._execute_step_core(prev_s, ctx, settings, handle, depth, emit_log, workflow_id=workflow_id)
+                                res = self._execute_step_core(
+                                    live_step,
+                                    ctx,
+                                    settings,
+                                    handle,
+                                    depth,
+                                    emit_log,
+                                    workflow_id=workflow_id,
+                                    next_step=next_enabled,
+                                )
+                            else:
+                                raise
                         raw_after = getattr(ai_bridge_ref, "_usage_total", 0) if ai_bridge_ref is not None else 0
                         ai_tok_after = raw_after if type(raw_after) is int else 0
                         ai_tok_delta = max(0, ai_tok_after - ai_tok_before)

@@ -43,6 +43,7 @@ import {
   duplicateStepInTree,
   findStepInTree,
   findStepBreadcrumb,
+  revealStepPath,
   findStepLocation,
   findCommonSelectionList,
   insertStepAtLocation,
@@ -1564,11 +1565,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
               locate={id => {
                 const path = findStepBreadcrumb(draft.steps, id)
                 if (viewMode !== 'steps' || window.innerWidth < 1280) setShowInspector(false)
-                if (path) setCollapsedIds(prev => {
-                  const next = new Set(prev)
-                  path.slice(0, -1).forEach(({ step }) => next.delete(step.id))
-                  return next
-                })
+                if (path) setCollapsedIds(prev => revealStepPath(prev, path))
                 setSelectedStepId(id)
                 setFlowScrollTick(t => t + 1)
                 setCodeFocusTick(t => t + 1)

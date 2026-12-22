@@ -498,6 +498,7 @@ def human_click(
     start: Optional[tuple[float, float]] = None,
     light: bool = False,
     point: Optional[tuple[float, float]] = None,
+    before_down: Optional[Any] = None,
 ) -> dict[str, Any]:
     """
     在元素真实坐标上完成一次拟人点击，返回落点坐标。
@@ -505,6 +506,7 @@ def human_click(
     `point`：已做过命中校验的落点（页面坐标）。传入即用该点，保证「校验的点」和「点击的点」一致。
     `light=True` 用于「聚焦输入框」这类前置动作：省掉落点微调与悬停停顿，
     因为真正的行为可信度由随后的键入节奏提供，没必要在此多等。
+    `before_down`：按下鼠标前的最后一次命中复检回调，防止鼠标移动途中悬停浮层/下拉菜单收起导致误点底层元素。
     """
     if point:
         x, y = float(point[0]), float(point[1])
@@ -522,6 +524,9 @@ def human_click(
     dwell = profile.get("hover_dwell_ms") or (0, 0)
     if not light and dwell[1] > 0:
         time.sleep(random.uniform(dwell[0], dwell[1]) / 1000.0)
+
+    if callable(before_down) and not before_down(x, y):
+        raise RuntimeError("target_vanished_before_click")
 
     hold = profile.get("hold_ms") or (0, 0)
     gap = profile.get("between_clicks_ms") or (0, 0)

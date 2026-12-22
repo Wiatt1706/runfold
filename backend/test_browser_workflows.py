@@ -1324,3 +1324,60 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertEqual(res["click_method"], "click")
         self.assertEqual(w._click_locator.call_count, 2)
         self.assertIs(w._click_locator.call_args_list[1][0][0], fresh_node)
+
+    def test_hover_menu_vanish_before_click_never_clicks_underneath_and_retriggers_hover_plus_page_path_extract(self):
+        from app.core.runner import WorkflowRunner
+        from app.core.script_sdk import ExecutionContext
+        from app.core.stealth import human_click
+        from app.models import WorkflowSettings
+
+        # 1) `human_click` aborts BEFORE mouse.down() if `before_down` sees the hover menu collapsed!
+        mock_page = Mock()
+        mock_page.mouse = Mock()
+        with self.assertRaisesRegex(RuntimeError, "target_vanished_before_click"):
+            human_click(
+                mock_page,
+                {"x": 100, "y": 200, "width": 80, "height": 30},
+                {"enabled": True, "margin": 0.2, "max_steps": 2, "settle_pause": False},
+                before_down=lambda _x, _y: False,
+            )
+        mock_page.mouse.down.assert_not_called()
+        mock_page.mouse.up.assert_not_called()
+
+        # 2) `runner._run_steps_list` catches `target_vanished_before_click` and automatically re-triggers safe hover predecessor!
+        w = WebSession(stealth_level="off", human_level="off")
+        page = Mock(url="https://www.douyin.com/user/MS4wLjABAAAA_author/?from_tab_name=main&vid=999")
+        page.is_closed.return_value = False
+        page.frames = []
+        page.main_frame = Mock()
+        w._context = Mock(pages=[page])
+        w._page = page
+
+        # Verify `extract(extract_type="page_path")` strips query params cleanly for author deduplication
+        self.assertEqual(w.extract("", extract_type="page_path"), "/user/MS4wLjABAAAA_author")
+
+        # Simulate: step 1 hovers 筛选, step 2 fails once with target_vanished_before_click, runner re-hovers step 1 & retries step 2!
+        calls: list[str] = []
+        original_exec = WorkflowRunner._execute_step_core
+        attempts_c5 = {"n": 0}
+
+        def fake_exec(self_r, st, *_a, **_k):
+            calls.append(st.name)
+            if st.name == "点击一天内":
+                attempts_c5["n"] += 1
+                if attempts_c5["n"] == 1:
+                    raise RuntimeError("点击前目标元素消失或浮层已收起（target_vanished_before_click）")
+            return {"ok": True, "opened_new_tab": False}
+
+        ctx = ExecutionContext("run_hover_guard", {}, {}, Mock(), Mock(), Mock(), w, Mock(), lambda *a: None, lambda: None)
+        ctx.sleep = Mock()
+        runner_inst = WorkflowRunner()
+        runner_inst._execute_step_core = fake_exec.__get__(runner_inst, WorkflowRunner)
+        runner_inst._probe_implicit_target_ready = lambda *_a, **_k: True
+        steps = [
+            WorkflowStep(name="悬停筛选", type="web_click", params={"selector": 'span:text-is("筛选")', "action": "hover"}),
+            WorkflowStep(name="点击一天内", type="web_click", params={"selector": 'span:text-is("一天内")'}),
+        ]
+        runner_inst._run_steps_list(steps, ctx, WorkflowSettings(default_delay_ms=0, step_coupling=True), None, lambda *a: None)
+        self.assertEqual(calls, ["悬停筛选", "点击一天内", "悬停筛选", "点击一天内"])
+        self.assertIsNotNone(original_exec)

@@ -31,6 +31,24 @@ test('line numbers include waits and remain stable across folds', () => {
   assert.deepEqual(numbers(new Set(['if'])), [1, 4])
 })
 
+test('branch folds keep sibling numbers stable and revealing a breakpoint opens only its path', () => {
+  const primary = tree.branchKey('if', 'children')
+  const alternative = tree.branchKey('if', 'else_children')
+  const nested = [{ ...branch, children: [{ ...step('inner', 'step_group'),
+    children: [{ ...step('target'), breakpoint: true }] }] }]
+  const rows = collapsedIds => tree.buildFlattenedFlowRows({
+    steps: nested, collapsedIds, expandedSubWfStepIds: new Set(), allWorkflows: [], currentWorkflowId: 'local',
+  }).rows
+  const folded = rows(new Set([primary]))
+  assert.deepEqual(folded.filter(r => r.kind === 'step').map(r => r.lineNumber), [1, 4])
+  assert.deepEqual(tree.collectBreakpoints(nested), ['target'])
+  const before = new Set(['if', primary, alternative, 'inner'])
+  const opened = tree.revealStepPath(before, tree.findStepBreadcrumb(nested, 'target'))
+  assert.deepEqual([...opened], [alternative])
+  assert.equal(before.size, 4)
+  assert.deepEqual(rows(opened).filter(r => r.kind === 'step').map(r => r.key), ['if', 'inner', 'target'])
+})
+
 test('editing a nested step only copies the changed path', () => {
   const updated = tree.updateStepInTree(steps, 'b', item => ({ ...item, breakpoint: true }))
   assert.equal(updated[0].else_children[0].breakpoint, true)

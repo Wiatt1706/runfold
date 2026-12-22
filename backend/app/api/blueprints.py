@@ -1113,6 +1113,14 @@ else:
                 },
             ],
         },
+        "extra_pools": [
+            {
+                "name": "案例_已私信用户台账",
+                "description": "跨视频/跨车型/跨天作者去重台账：自动记录已私信过的作者主页路径（/user/MS4w...），彻底防止重复私信同一账号",
+                "mode": "consume_once",
+                "items": [],
+            },
+        ],
         "workflow": {
             "name": "案例10 · 抖音多车型搜索与今日视频私信（零 AI 双层循环）",
             "description": "不使用任何 AI 步骤：异步登录态检测与远程接管 + 配置池单轮遍历 + 悬停筛选一天内 + 前5条视频进主页自适应点开单人私信并审批发送",
@@ -1329,6 +1337,60 @@ else:
                                     comment="精准命中右侧「TA的作品」顶部的作者名称链接（位于粉丝/获赞上方），点击后弹出作者主页新标签页并自动切换",
                                 ),
                                 _step(
+                                    "bp10_v1c",
+                                    "web_extract",
+                                    "提取作者唯一主页标识（用于跨视频/跨车型去重）",
+                                    {
+                                        "selector": "",
+                                        "extract_type": "page_path",
+                                        "save_to": "author_key",
+                                        "precondition": {
+                                            "kind": "web_url",
+                                            "value": "/user/MS4w",
+                                            "timeout_sec": 10,
+                                            "on_fail": "retry_prev",
+                                        },
+                                    },
+                                    comment="自动提取去掉参数后的规范作者路径（/user/MS4w...），同一作者发多条视频也能精准识别",
+                                ),
+                                _step(
+                                    "bp10_v1d",
+                                    "pool_find",
+                                    "查询「案例_已私信用户台账」判重",
+                                    {
+                                        "pool_name": "案例_已私信用户台账",
+                                        "field_key": "author_url",
+                                        "op": "eq",
+                                        "value": "{{author_key}}",
+                                        "save_to": "already_dmed",
+                                    },
+                                ),
+                                _step(
+                                    "bp10_v1e",
+                                    "condition_if",
+                                    "若该作者已私信过则直接跳过（杜绝重复私信）",
+                                    {
+                                        "cond_type": "var_check",
+                                        "var_name": "already_dmed_found",
+                                        "op": "equals",
+                                        "target": "True",
+                                    },
+                                    children=[
+                                        _step(
+                                            "bp10_v1e_log",
+                                            "log_message",
+                                            "记录跳过已私信作者",
+                                            {"message": "⏭ 作者 {{author_key}} 已在台账中，跳过避免重复私信", "level": "info"},
+                                        ),
+                                        _step(
+                                            "bp10_v1e_skip",
+                                            "loop_control",
+                                            "跳过当前视频继续下一条",
+                                            {"action": "continue"},
+                                        ),
+                                    ],
+                                ),
+                                _step(
                                     "bp10_v2",
                                     "web_click",
                                     "点击用户主页「私信」（直至单人聊天输入框出现，未出现自动补点）",
@@ -1418,6 +1480,21 @@ else:
                                     comment="若实测期仅希望验证到填好话术而不真实发出，将此步骤设为「禁用」即可",
                                 ),
                                 _step(
+                                    "bp10_v5b",
+                                    "pool_push",
+                                    "写入「案例_已私信用户台账」（永久防重复私信）",
+                                    {
+                                        "pool_name": "案例_已私信用户台账",
+                                        "cells": {
+                                            "author_url": "{{author_key}}",
+                                            "car_model": "{{loops.0.row.car_model}}",
+                                            "video_title": "{{video_card}}",
+                                            "status": "已私信",
+                                        },
+                                    },
+                                    comment="发送私信后立即登记作者唯一路径，跨视频、跨车型与跨天定时运行绝不重复私信",
+                                ),
+                                _step(
                                     "bp10_v6",
                                     "wait",
                                     "私信发送后拟人停留",
@@ -1428,12 +1505,13 @@ else:
                                     "web_switch_tab",
                                     "关闭作者主页标签页，回到当前视频页",
                                     {"match": "", "new_url": "", "close_current": True},
+                                    delay_after_ms=450,
                                     comment="关闭私信页签后自动切回原视频弹窗页，准备发表评论",
                                 ),
                                 _step(
                                     "bp10_v8",
                                     "web_click",
-                                    "切换到视频「评论」面板（直至评论输入框出现）",
+                                    "切换到视频「评论」面板（直至「留下你的精彩评论吧」可见）",
                                     {
                                         "selector": 'span:text-is("评论")',
                                         "selector_candidates": [
@@ -1442,13 +1520,13 @@ else:
                                             'div:text-is("评论")',
                                         ],
                                         "action": "click",
-                                        "until_selector": '[data-e2e="comment-input"], .comment-input-inner-container, .public-DraftEditor-content[contenteditable="true"], :text("留下你的精彩评论吧")',
+                                        "until_selector": '[data-e2e="comment-input"], .comment-input-inner-container, :text("留下你的精彩评论吧"), :text("全部评论")',
                                         "until_state": "visible",
                                         "until_timeout_ms": 2200,
                                         "until_attempts": 3,
                                         "timeout_ms": 10000,
                                     },
-                                    comment="从「TA的作品」切到「评论」标签页并确认底部「留下你的精彩评论吧」输入框就绪（已展开则自动幂等跳过）",
+                                    comment="仅以右侧评论区专属特征（留下你的精彩评论吧 / 全部评论）判就绪，绝不会误匹配左下角弹幕输入框而跳过切换",
                                 ),
                                 _step(
                                     "bp10_v9",
@@ -1458,9 +1536,9 @@ else:
                                         "selector": '[data-e2e="comment-input"] [contenteditable="true"]',
                                         "selector_candidates": [
                                             '.comment-input-inner-container [contenteditable="true"]',
-                                            '.public-DraftEditor-content[contenteditable="true"]',
+                                            '//div[contains(., "留下你的精彩评论吧") and not(contains(., "发一条友好的弹幕"))]//div[@contenteditable="true"]',
                                             ':text("留下你的精彩评论吧")',
-                                            'div[contenteditable="true"]',
+                                            '//div[contains(., "全部评论")]//div[@contenteditable="true"]',
                                         ],
                                         "text": "{{comment_text}}",
                                         "input_mode": "type",
@@ -1469,7 +1547,7 @@ else:
                                         "delay_ms": 35,
                                         "timeout_ms": 10000,
                                     },
-                                    comment="点击评论输入框/占位提示后自动向当前焦点富文本编辑器真实键入评论并回车发送；修改变量 comment_text 即可自定义话术",
+                                    comment="严格限定右侧评论输入框（排除左下角弹幕框），点击后向焦点富文本编辑器真实键入并完整性自检后回车发送",
                                 ),
                                 _step(
                                     "bp10_v10",

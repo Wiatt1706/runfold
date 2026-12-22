@@ -525,7 +525,11 @@ export const api = {
   // Runs, Queue & Live Debugger Controls
   listRuns: (limit = 60, workflowId?: string) =>
     req<RunRecord[]>(`/api/runs?limit=${limit}${workflowId ? `&workflow_id=${workflowId}` : ''}`),
-  getRun: (id: string) => req<RunRecord>(`/api/runs/${id}`),
+  runPage: (filters: Record<string, string>, signal: AbortSignal) =>
+    req<Pick<RunRecord, 'id' | 'workflow_id' | 'workflow_name' | 'status' | 'started_at' | 'duration_ms' |
+      'trigger_type' | 'error_message' | 'version_id' | 'version_number' | 'run_ai_tokens'>[]>(
+      '/api/runs?' + new URLSearchParams({ ...filters, summary: 'true' }), { signal }),
+  getRun: (id: string, signal?: AbortSignal) => req<RunRecord>(`/api/runs/${id}`, { signal }),
   runStatus: (id: string, signal: AbortSignal) =>
     req<Pick<RunRecord, 'id' | 'status' | 'error_message'> & {
       current_step_name?: string; paused?: boolean; paused_reason?: string; step_index?: number; step_total?: number
@@ -855,8 +859,8 @@ export const api = {
   testAI: () => req<{ ok: boolean; reply?: string; supports_tools?: boolean; error?: string }>('/api/vault/config/test-ai', { method: 'POST' }),
   getWorkflowMetrics: (workflowId: string, limit = 500) =>
     req<WorkflowMetricsResult>(`/api/workflows/${encodeURIComponent(workflowId)}/metrics?limit=${limit}`),
-  getRunMetrics: (runId: string) =>
-    req<RunMetricsResult>(`/api/runs/${encodeURIComponent(runId)}/metrics`),
+  getRunMetrics: (runId: string, signal?: AbortSignal) =>
+    req<RunMetricsResult>(`/api/runs/${encodeURIComponent(runId)}/metrics`, { signal }),
   abstractWorkflow: (payload: {
     workflow_id?: string
     workflow_name?: string

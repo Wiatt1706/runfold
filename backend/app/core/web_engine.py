@@ -1148,6 +1148,7 @@ class WebSession:
 
         pointer: dict[str, Any] = {}
         if is_hover:
+            self._last_was_hover = True
             method = "hover"
             if profile.get("enabled") and hit.get("ok") and hit.get("box"):
                 try:
@@ -1179,6 +1180,23 @@ class WebSession:
             if force:
                 method = self._click_locator(target, remaining_ms, button=button, clicks=clicks, force=True)
             elif profile.get("enabled") and hit.get("ok") and hit.get("box"):
+                def _verify_still_target(cx: float, cy: float) -> bool:
+                    try:
+                        still = target.evaluate(
+                            """(el, pt) => {
+                                const r = el.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) return false;
+                                const s = getComputedStyle(el);
+                                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                                const h = document.elementFromPoint(pt.x, pt.y);
+                                return !h || h === el || el.contains(h) || h.contains(el);
+                            }""",
+                            {"x": cx, "y": cy},
+                        )
+                        return still is not False
+                    except Exception:
+                        return True
+
                 try:
                     box = hit.get("box") or {}
                     point = None
@@ -1187,13 +1205,29 @@ class WebSession:
                             float(box.get("x", 0)) + float(box.get("width", 0)) * float(hit.get("fx", 0.5)),
                             float(box.get("y", 0)) + float(box.get("height", 0)) * float(hit.get("fy", 0.5)),
                         )
+                    fast_after_hover = bool(getattr(self, "_last_was_hover", False))
+                    self._last_was_hover = False
                     pointer = human_click(
-                        page, box, profile, button=button, clicks=clicks, start=self._cursor, point=point
+                        page,
+                        box,
+                        profile,
+                        button=button,
+                        clicks=clicks,
+                        start=self._cursor,
+                        light=fast_after_hover,
+                        point=point,
+                        before_down=_verify_still_target,
                     )
                     self._cursor = (pointer.get("x"), pointer.get("y"))
                     method = "human"
                 except Exception as e:
+                    if "target_vanished_before_click" in str(e):
+                        raise RuntimeError(
+                            f"点击前目标元素消失或浮层已收起（target_vanished_before_click）：{sel}"
+                        ) from e
                     errors.append(f"拟人点击失败：{str(e)[:120]}")
+            else:
+                self._last_was_hover = False
             if method == "click":
                 # 3) 降级链：真实点击 → 强制点击 → DOM 派发（严格反检测下禁用未受信事件）
                 # 若 React/Vue 重渲染导致节点刚解析就脱离 DOM，在剩余预算内自动重解析补点一次
@@ -1667,6 +1701,12 @@ class WebSession:
         parent_uid: str = "",
     ) -> Any:
         page = self._ensure_page()
+        if extract_type == "page_url":
+            return str(getattr(page, "url", "") or "")
+        if extract_type == "page_path":
+            from urllib.parse import urlsplit
+            raw_u = str(getattr(page, "url", "") or "")
+            return urlsplit(raw_u).path.rstrip("/") if raw_u else ""
         sel = str(selector or "").strip()
         if not sel:
             raise RuntimeError("提取网页内容：选择器为空")

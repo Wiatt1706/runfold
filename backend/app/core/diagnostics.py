@@ -158,7 +158,8 @@ def diagnose_workflow(
                     if not url or url in ("http://", "https://"):
                         add("error", "EMPTY_HTTP_URL", "HTTP 请求地址未填写", "请输入完整的接口 URL 或 {{变量}}", s.id, s.name)
                 elif t in ("web_click", "web_input", "web_extract", "web_select"):
-                    if not str(p.get("selector") or "").strip():
+                    needs_sel = not (t == "web_extract" and str(p.get("extract_type") or "") in ("page_url", "page_path"))
+                    if needs_sel and not str(p.get("selector") or "").strip():
                         add("error", "EMPTY_SELECTOR", "缺少网页元素选择器", "点击「拾取元素」选择目标", s.id, s.name)
                     if not page_ready:
                         add("info", "CHECK_WEB_TARGET", "此操作依赖已打开的页面",

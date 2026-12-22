@@ -173,16 +173,34 @@ class RunRepositoryMixin:
             run[key] = json.loads(run.pop(f"{key}_json") or "{}")
         return run
 
-    def list_runs(self, limit: int = 50, workflow_id: Optional[str] = None) -> list[dict[str, Any]]:
+    def list_runs(self, limit: int = 50, workflow_id: Optional[str] = None, *, offset: int = 0,
+                  status: str = "", day: str = "", query: str = "", summary: bool = False) -> list[dict[str, Any]]:
+        clauses = []
+        args: list[Any] = []
+        if workflow_id:
+            clauses.append("workflow_id = ?")
+            args.append(workflow_id)
+        if status:
+            clauses.append("status = ?")
+            args.append(status)
+        if day:
+            clauses.append("started_at >= ? AND started_at < date(?, '+1 day')")
+            args.extend((day, day))
+        if query.strip():
+            # instr treats pasted %, _ and other characters as literal search text.
+            clauses.append("""instr(lower(workflow_name || ' ' || id || ' ' || coalesce(trigger_type, '') ||
+                ' ' || coalesce(error_message, '') || ' ' || version_id || ' ' || coalesce('v' || version_number, '')),
+                lower(?)) > 0""")
+            args.append(query.strip())
+        columns = ("id, workflow_id, workflow_name, status, started_at, duration_ms, trigger_type, "
+                   "error_message, version_id, version_number, run_ai_tokens") if summary else "*"
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._tx() as conn:  # type: ignore[attr-defined]
-            if workflow_id:
-                rows = conn.execute(
-                    "SELECT * FROM runs WHERE workflow_id = ? ORDER BY started_at DESC LIMIT ?",
-                    (workflow_id, limit),
-                )
-            else:
-                rows = conn.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT ?", (limit,))
-            return [self._row_to_run(row) for row in rows]
+            rows = conn.execute(
+                f"SELECT {columns} FROM runs{where} ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                [*args, limit, offset],
+            )
+            return [dict(row) if summary else self._row_to_run(row) for row in rows]
 
     def get_run_status(self, run_id: str) -> dict[str, Any] | None:
         with self._tx() as conn:  # type: ignore[attr-defined]
