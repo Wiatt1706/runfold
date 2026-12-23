@@ -470,6 +470,7 @@ ARCHITECT_TOOLS: list[dict[str, Any]] = [
                     "variables": {"type": "object", "description": "可选：该定时任务触发时覆盖的工作流变量"},
                     "prevent_overlap": {"type": "boolean", "description": "防重叠运行，默认 true"},
                     "max_retries": {"type": "integer", "description": "失败自动重试次数，默认 0"},
+                    "timezone": {"type": "string", "description": "可选：IANA 时区名（如 Asia/Shanghai），留空使用本机时区"},
                     "create_now": {"type": "boolean", "description": "绑定已有工作流时传 true 立即落库创建"},
                 },
                 "required": ["name", "trigger_type"],
@@ -494,6 +495,7 @@ ARCHITECT_TOOLS: list[dict[str, Any]] = [
                     "variables": {"type": "object"},
                     "prevent_overlap": {"type": "boolean"},
                     "max_retries": {"type": "integer"},
+                    "timezone": {"type": "string"},
                 },
                 "required": ["schedule_id_or_name"],
             },
@@ -1790,6 +1792,7 @@ class ArchitectToolkit:
                     "enabled": s.enabled,
                     "prevent_overlap": s.prevent_overlap,
                     "max_retries": s.max_retries,
+                    "timezone": s.timezone,
                     "variables": s.variables or {},
                     "next_run_at": schedule_manager.get_next_run_time(s.id) or s.next_run_at,
                     "last_run_at": s.last_run_at,
@@ -2057,6 +2060,7 @@ class ArchitectToolkit:
         variables = args.get("variables") if isinstance(args.get("variables"), dict) else {}
         prevent_overlap = bool(args.get("prevent_overlap", True))
         max_retries = max(0, min(5, int(args.get("max_retries") or 0)))
+        timezone = str(args.get("timezone") or "").strip()
 
         resolved_wf = self._resolve_workflow(raw_wf_ref) if raw_wf_ref else None
         if resolved_wf is None and create_now and not raw_wf_ref and self.existing_workflow_id:
@@ -2074,6 +2078,7 @@ class ArchitectToolkit:
             variables=variables,
             prevent_overlap=prevent_overlap,
             max_retries=max_retries,
+            timezone=timezone,
         )
         try:
             validate_schedule(probe)
@@ -2083,7 +2088,7 @@ class ArchitectToolkit:
         next_times: list[str] = []
         if trigger_type == "cron" and cron_expr:
             try:
-                next_times = preview_cron_times(cron_expr, 3)
+                next_times = preview_cron_times(cron_expr, 3, timezone)
             except Exception:
                 next_times = []
 
@@ -2098,6 +2103,7 @@ class ArchitectToolkit:
             "variables": variables,
             "prevent_overlap": prevent_overlap,
             "max_retries": max_retries,
+            "timezone": timezone,
         }
         if create_now and self.allow_mutations and workflow_id and resolved_wf is not None:
             created = db.create_schedule(probe)
@@ -2120,7 +2126,7 @@ class ArchitectToolkit:
         if not existing:
             return {"ok": False, "error": f"未找到定时任务: {ident}"}
         patch_data: dict[str, Any] = {}
-        for key in ("name", "enabled", "trigger_type", "cron_expr", "interval_seconds", "run_at", "variables", "prevent_overlap", "max_retries"):
+        for key in ("name", "enabled", "trigger_type", "cron_expr", "interval_seconds", "run_at", "variables", "prevent_overlap", "max_retries", "timezone"):
             if key in args and args[key] is not None:
                 patch_data[key] = args[key]
         if not patch_data:

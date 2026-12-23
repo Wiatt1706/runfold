@@ -268,6 +268,18 @@ export const ACTION_DEFS: ActionDef[] = [
     defaultParams: { delta_y: 600, selector: '' },
     advanced: true,
   },
+  {
+    type: 'web_upload_file', label: '上传文件', category: 'web',
+    accent: 'blue', presentation: 'action',
+    desc: '向网页文件输入框选择本机文件，支持自定义上传按钮与多文件',
+    defaultParams: { selector: '', file_path: '', timeout_ms: 10000 },
+  },
+  {
+    type: 'web_download', label: '等待网页下载', category: 'web',
+    accent: 'blue', presentation: 'action',
+    desc: '点击下载按钮或访问文件链接，将文件保存到本地目录并记录路径',
+    defaultParams: { selector: '', url: '', filename: '', save_dir: '', save_to: 'download_path', timeout_ms: 30000 },
+  },
 
   // Human Approval & Consumable Data Pools
   {

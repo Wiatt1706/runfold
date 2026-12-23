@@ -38,6 +38,11 @@ def is_newer_version(remote_ver: str, local_ver: str = APP_VERSION) -> bool:
     return parse_semver(remote_ver) > parse_semver(local_ver)
 
 
+def release_tag_version(tag: str) -> str:
+    """Release tags are legacy `vX.Y.Z` or track-scoped `desktop-vX.Y.Z` / `mobile-vX.Y.Z`."""
+    return re.sub(r"^(?:desktop-|mobile-)?[vV]?", "", (tag or "").strip(), flags=re.IGNORECASE)
+
+
 class DesktopUpdater:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -71,17 +76,33 @@ class DesktopUpdater:
                 if r.status_code != 200:
                     continue
                 data = r.json()
-                if not isinstance(data, dict) or not data.get("version"):
+                if not isinstance(data, dict):
                     continue
                 if data.get("ready") is False:
                     continue
-                win = data.get("windows") or {}
+                desktop = data.get("desktop") if isinstance(data.get("desktop"), dict) else None
+                # Split manifests always carry desktop/mobile sections; never compare this
+                # platform against the other track's version number.
+                if desktop is None and isinstance(data.get("mobile"), dict):
+                    continue
+                if desktop is not None:
+                    version = str(desktop.get("version") or "").lstrip("vV")
+                    released_at = str(desktop.get("released_at") or data.get("released_at") or "")
+                    notes = str(desktop.get("notes") or data.get("notes") or "")
+                    win = desktop.get("windows") if isinstance(desktop.get("windows"), dict) else {}
+                else:
+                    version = str(data.get("version") or "").lstrip("vV")
+                    released_at = str(data.get("released_at") or "")
+                    notes = str(data.get("notes") or "")
+                    win = data.get("windows") or {}
+                if not version:
+                    continue
                 and_info = data.get("android") or {}
                 return {
-                    "latest_version": str(data.get("version", "")).lstrip("vV"),
-                    "released_at": str(data.get("released_at") or ""),
-                    "release_notes": str(data.get("notes") or ""),
-                    "mandatory": bool(data.get("mandatory", False)),
+                    "latest_version": version,
+                    "released_at": released_at,
+                    "release_notes": notes,
+                    "mandatory": bool(desktop.get("mandatory", data.get("mandatory", False))) if desktop else bool(data.get("mandatory", False)),
                     "download_url": str(win.get("url") or ""),
                     "filename": str(win.get("filename") or ""),
                     "sha256": str(win.get("sha256") or ""),
@@ -98,7 +119,7 @@ class DesktopUpdater:
     def _fetch_from_github_api(self, client: httpx.Client) -> Optional[dict[str, Any]]:
         if not RELEASE_REPO:
             return None
-        api_url = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
+        api_url = f"https://api.github.com/repos/{RELEASE_REPO}/releases?per_page=30"
         try:
             r = client.get(
                 api_url,
@@ -107,29 +128,41 @@ class DesktopUpdater:
             )
             if r.status_code != 200:
                 return None
-            rel = r.json()
-            tag = str(rel.get("tag_name") or "").lstrip("vV")
-            if not tag:
+            releases = r.json()
+            if not isinstance(releases, list):
                 return None
-            assets = rel.get("assets") or []
-            win_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".exe")), None)
-            if not win_asset:
-                win_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".zip") and "windows" in str(a.get("name", "")).lower()), None)
-            apk_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".apk")), None)
-            return {
-                "latest_version": tag,
-                "released_at": str(rel.get("published_at") or ""),
-                "release_notes": str(rel.get("body") or ""),
-                "mandatory": False,
-                "download_url": str(win_asset.get("browser_download_url") or "") if win_asset else "",
-                "filename": str(win_asset.get("name") or "") if win_asset else "",
-                "sha256": "",
-                "size_bytes": int(win_asset.get("size") or 0) if win_asset else 0,
-                "android_url": str(apk_asset.get("browser_download_url") or "") if apk_asset else "",
-                "android_filename": str(apk_asset.get("name") or "") if apk_asset else "",
-                "release_page": str(rel.get("html_url") or f"https://github.com/{RELEASE_REPO}/releases/latest"),
-                "source": "github_api",
-            }
+            for rel in releases:
+                if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+                    continue
+                assets = rel.get("assets") or []
+                win_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".exe")), None)
+                if not win_asset:
+                    win_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".zip") and "windows" in str(a.get("name", "")).lower()), None)
+                if not win_asset:
+                    continue
+                tag = release_tag_version(str(rel.get("tag_name") or ""))
+                if not tag:
+                    continue
+                apk_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".apk")), None)
+                raw_digest = str(win_asset.get("digest") or "").strip().lower()
+                asset_sha = raw_digest.split(":", 1)[1] if raw_digest.startswith("sha256:") else ""
+                if not re.fullmatch(r"[0-9a-f]{64}", asset_sha):
+                    asset_sha = ""
+                return {
+                    "latest_version": tag,
+                    "released_at": str(rel.get("published_at") or ""),
+                    "release_notes": str(rel.get("body") or ""),
+                    "mandatory": False,
+                    "download_url": str(win_asset.get("browser_download_url") or ""),
+                    "filename": str(win_asset.get("name") or ""),
+                    "sha256": asset_sha,
+                    "size_bytes": int(win_asset.get("size") or 0),
+                    "android_url": str(apk_asset.get("browser_download_url") or "") if apk_asset else "",
+                    "android_filename": str(apk_asset.get("name") or "") if apk_asset else "",
+                    "release_page": str(rel.get("html_url") or f"https://github.com/{RELEASE_REPO}/releases/latest"),
+                    "source": "github_api",
+                }
+            return None
         except Exception:
             return None
 
@@ -189,6 +222,9 @@ class DesktopUpdater:
         url = (download_url or "").strip()
         if not url.startswith("https://"):
             raise ValueError("仅允许从受信任的 HTTPS 链接下载更新安装包")
+        expected_sha = (expected_sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise ValueError("缺少有效的安装包 SHA-256 校验值，已拒绝自动安装")
 
         with self._lock:
             if self._progress.get("status") in ("downloading", "verifying", "launching"):
@@ -264,7 +300,7 @@ class DesktopUpdater:
                     raise RuntimeError(f"更新包下载失败: {last_err or '网络中断'}")
 
                 self._set_progress(status="verifying", percent=99, message="正在校验安装包 SHA-256 完整性...")
-                if expected_sha256 and actual_sha != expected_sha256.strip().lower():
+                if actual_sha != expected_sha:
                     try:
                         part.unlink(missing_ok=True)
                     except Exception:

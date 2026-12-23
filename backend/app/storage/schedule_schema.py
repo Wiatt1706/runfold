@@ -39,6 +39,8 @@ def init_schedule_schema(conn: sqlite3.Connection) -> None:
     # Keep the label alongside the immutable reference for audit even if a run is pruned.
     for table in ("schedules", "schedule_occurrences"):
         ensure_columns(conn, table, {"version_id": "TEXT NOT NULL DEFAULT ''", "version_number": "INTEGER"})
+    ensure_columns(conn, "schedules", {"timezone": "TEXT NOT NULL DEFAULT ''"})
+    ensure_columns(conn, "schedule_occurrences", {"retry_count": "INTEGER NOT NULL DEFAULT 0"})
 
 
 def scheduled_instant(value: datetime) -> str:
@@ -62,4 +64,7 @@ def schedule_revision(schedule: Schedule) -> str:
     if not schedule.version_id:
         # Preserve the hashes of queued draft schedules written before version support.
         fields.remove("version_id")
+    if not getattr(schedule, "timezone", ""):
+        # Preserve hashes of queued schedules written before per-schedule timezones.
+        fields.discard("timezone")
     return _digest(schedule.model_dump(mode="json", include=fields))

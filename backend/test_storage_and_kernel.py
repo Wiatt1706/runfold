@@ -612,3 +612,477 @@ class Wave6OptimizationTests(unittest.TestCase):
             self.assertEqual(res_ok.status_code, 200)
         finally:
             db.save_global_config(orig_cfg)
+
+    def test_local_api_rejects_cross_site_browser_requests_and_default_denies_lan(self):
+        from fastapi import FastAPI, WebSocketDisconnect
+        from main import app, ws_events
+
+        with TestClient(app, base_url="http://127.0.0.1:18765", client=("127.0.0.1", 50000)) as local:
+            evil = local.get(
+                "/api/workflows",
+                headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+            )
+            self.assertEqual(evil.status_code, 403)
+            self.assertIsNone(evil.headers.get("access-control-allow-origin"))
+            self.assertEqual(
+                local.get("/api/workflows", headers={"Sec-Fetch-Site": "same-site"}).status_code,
+                403,
+            )
+            same = local.get(
+                "/api/workflows",
+                headers={"Origin": "http://127.0.0.1:18765", "Sec-Fetch-Site": "same-origin"},
+            )
+            self.assertEqual(same.status_code, 200)
+            self.assertEqual(same.headers.get("access-control-allow-origin"), "http://127.0.0.1:18765")
+
+        ws_app = FastAPI()
+        ws_app.websocket("/ws/events")(ws_events)
+        with TestClient(ws_app, base_url="http://127.0.0.1:18765") as ws_client:
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                with ws_client.websocket_connect("/ws/events", headers={"Origin": "https://evil.example"}):
+                    pass
+            self.assertEqual(closed.exception.code, 4403)
+
+        orig_cfg = db.get_global_config()
+        try:
+            db.save_global_config(orig_cfg.model_copy(update={"mobile_pin": ""}))
+            with TestClient(app, client=("192.168.1.50", 51000)) as lan:
+                self.assertEqual(lan.get("/api/workflows").status_code, 403)
+                self.assertEqual(lan.get("/api/health").status_code, 200)
+        finally:
+            db.save_global_config(orig_cfg)
+
+
+class UpdaterSecurityTests(unittest.TestCase):
+    def test_install_requires_valid_sha256(self):
+        from app.core.updater import DesktopUpdater
+
+        updater = DesktopUpdater()
+        for bad in ("", "abc", "z" * 64):
+            with self.assertRaises(ValueError):
+                updater.start_download_and_install(
+                    "https://example.com/Runfold-Setup.exe", "Runfold-Setup.exe", bad
+                )
+        self.assertIsNone(updater._dl_thread)
+
+    def test_github_api_extracts_asset_sha256_digest(self):
+        from app.core.updater import DesktopUpdater
+
+        digest = "sha256:" + "a" * 64
+        response = MagicMock(status_code=200)
+        response.json.return_value = [{
+            "draft": False,
+            "prerelease": False,
+            "tag_name": "desktop-v2.26.0",
+            "html_url": "https://github.com/runfold/runfold/releases/tag/desktop-v2.26.0",
+            "assets": [{
+                "name": "Runfold-Setup-2.26.0.exe",
+                "browser_download_url": "https://github.com/runfold/runfold/releases/download/desktop-v2.26.0/Runfold-Setup-2.26.0.exe",
+                "size": 123,
+                "digest": digest,
+            }],
+        }]
+        client = MagicMock()
+        client.get.return_value = response
+        info = DesktopUpdater()._fetch_from_github_api(client)
+        self.assertEqual(info["latest_version"], "2.26.0")
+        self.assertEqual(info["sha256"], "a" * 64)
+
+
+class FeatureOptimizationTests(unittest.TestCase):
+    LOCAL_HEADERS = {
+        "X-Runfold-Local": "studio",
+        "Origin": "http://127.0.0.1:18765",
+        "Sec-Fetch-Site": "same-origin",
+    }
+
+    def _local_client(self):
+        from main import app
+        return TestClient(app, base_url="http://127.0.0.1:18765", client=("127.0.0.1", 50000))
+
+    def test_workflow_export_import_bundle_and_validation(self):
+        with self._local_client() as client:
+            created = client.post("/api/workflows", json={
+                "name": "导出测试流程",
+                "description": "desc",
+                "mode": "steps",
+                "steps": [{"type": "log_message", "name": "记录", "params": {"message": "hi"}}],
+                "variables": {"a": "1"},
+            })
+            self.assertEqual(created.status_code, 200)
+            wf = created.json()
+            exported = client.get(f"/api/workflows/{wf['id']}/export")
+            self.assertEqual(exported.status_code, 200)
+            bundle = exported.json()
+            self.assertEqual(bundle["schema"], "runfold.workflow")
+            self.assertEqual(bundle["workflow"]["name"], "导出测试流程")
+            self.assertNotIn("webhook_token", bundle["workflow"])
+            self.assertNotIn("hotkey", bundle["workflow"])
+            self.assertTrue(bundle["workflow"]["script_code"])
+
+            imported = client.post("/api/workflows/import", json=bundle)
+            self.assertEqual(imported.status_code, 200)
+            copy = imported.json()
+            self.assertNotEqual(copy["id"], wf["id"])
+            self.assertEqual(copy["name"], "导出测试流程 (导入)")
+            self.assertEqual(len(copy["steps"]), 1)
+            self.assertEqual(copy["variables"], {"a": "1"})
+            self.assertTrue(copy["webhook_token"])
+
+            # Legacy raw draft format still imports and conflict suffixes keep incrementing.
+            raw = {"name": "导出测试流程", "steps": [], "mode": "steps"}
+            again = client.post("/api/workflows/import", json=raw)
+            self.assertEqual(again.status_code, 200)
+            self.assertEqual(again.json()["name"], "导出测试流程 (导入 2)")
+
+            bad = client.post("/api/workflows/import", json={"name": "", "steps": []})
+            self.assertEqual(bad.status_code, 422)
+            bad_steps = client.post("/api/workflows/import", json={"name": "x", "steps": [{}] * 2001})
+            self.assertEqual(bad_steps.status_code, 422)
+            for wid in (wf["id"], copy["id"], again.json()["id"]):
+                db.delete_workflow(wid)
+
+    def test_backup_and_restore_roundtrip_with_safety_snapshot(self):
+        import io
+        import zipfile
+        from pathlib import Path
+        from app.config import DATA_DIR, TEMPLATES_DIR
+
+        marker = TEMPLATES_DIR / "backup-test-template.txt"
+        marker.write_text("template-v1", encoding="utf-8")
+        created_ids = []
+        try:
+            with self._local_client() as client:
+                created = client.post("/api/workflows", json={"name": "备份内流程", "steps": []})
+                self.assertEqual(created.status_code, 200)
+                created_ids.append(created.json()["id"])
+                res = client.get("/api/tools/backup", headers=self.LOCAL_HEADERS)
+                self.assertEqual(res.status_code, 200)
+                archive = res.content
+                with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+                    names = set(zf.namelist())
+                    self.assertIn("manifest.json", names)
+                    self.assertIn("autoforge.db", names)
+                    self.assertIn(".vault.key", names)
+                    self.assertIn("templates/backup-test-template.txt", names)
+                    manifest = __import__("json").loads(zf.read("manifest.json"))
+                    self.assertEqual(manifest["kind"], "runfold.backup")
+
+                extra = client.post("/api/workflows", json={"name": "备份后新增流程", "steps": []})
+                self.assertEqual(extra.status_code, 200)
+                extra_id = extra.json()["id"]
+                marker.write_text("changed-after-backup", encoding="utf-8")
+
+                restore = client.post(
+                    "/api/tools/restore",
+                    headers=self.LOCAL_HEADERS,
+                    files={"file": ("backup.zip", archive, "application/zip")},
+                )
+                self.assertEqual(restore.status_code, 200, restore.text)
+                self.assertTrue(restore.json()["ok"])
+                self.assertIsNone(db.get_workflow(extra_id))
+                self.assertIsNotNone(db.get_workflow(created_id := created_ids[0]))
+                self.assertEqual(marker.read_text(encoding="utf-8"), "template-v1")
+                self.assertTrue(Path(restore.json()["safety_backup"]).is_dir())
+                self.assertTrue(any((DATA_DIR / "backups").iterdir()))
+
+                broken = client.post(
+                    "/api/tools/restore",
+                    headers=self.LOCAL_HEADERS,
+                    files={"file": ("bad.zip", b"not-a-zip", "application/zip")},
+                )
+                self.assertEqual(broken.status_code, 422)
+        finally:
+            marker.unlink(missing_ok=True)
+            for wid in created_ids:
+                db.delete_workflow(wid)
+
+    def test_media_retention_prunes_only_aged_generated_images(self):
+        import os
+        import tempfile
+        import time
+        from pathlib import Path
+        from app.core import maintenance
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shots, approvals, thumbs = root / "screenshots", root / "approvals", root / "thumbnails"
+            for d in (shots, approvals, thumbs):
+                d.mkdir()
+            old_png = shots / "old.png"
+            new_png = shots / "new.png"
+            old_txt = shots / "note.txt"
+            old_thumb = thumbs / "old.jpg"
+            old_approval = approvals / "old.png"
+            for path in (old_png, new_png, old_txt, old_thumb, old_approval):
+                path.write_bytes(b"x")
+            for path in (old_png, old_txt, old_thumb, old_approval):
+                os.utime(path, (now - 45 * 86400, now - 45 * 86400))
+            with patch.object(maintenance, "SCREENSHOTS_DIR", shots), \
+                 patch.object(maintenance, "APPROVALS_DIR", approvals), \
+                 patch.object(maintenance, "THUMBNAILS_DIR", thumbs):
+                removed = maintenance.prune_media_files(days=30, now=now)
+            self.assertEqual(removed, {"screenshots": 1, "approvals": 1, "thumbnails": 1})
+            self.assertFalse(old_png.exists())
+            self.assertFalse(old_thumb.exists())
+            self.assertFalse(old_approval.exists())
+            self.assertTrue(new_png.exists())
+            self.assertTrue(old_txt.exists())
+
+    def test_web_upload_download_helpers_and_code_sync_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+        from app.core import web_engine
+        from app.core.code_sync import python_to_steps, steps_to_python
+        from app.models import WorkflowStep
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sample = root / "report.txt"
+            sample.write_text("x", encoding="utf-8")
+            with patch.object(web_engine, "DATA_DIR", root):
+                self.assertEqual(web_engine._resolve_local_upload_path("report.txt"), sample.resolve())
+                with self.assertRaises(RuntimeError):
+                    web_engine._resolve_local_upload_path("missing.txt")
+                self.assertEqual(web_engine._download_dir("out"), root / "out")
+                self.assertEqual(web_engine._download_dir(""), root / "downloads")
+            self.assertEqual(web_engine._safe_download_name("../../evil/a?:b.txt"), "a__b.txt")
+            self.assertEqual(web_engine._safe_download_name(""), "download")
+            a = root / "f.txt"
+            b = root / "f (1).txt"
+            a.write_text("1", encoding="utf-8")
+            b.write_text("2", encoding="utf-8")
+            self.assertEqual(web_engine._unique_download_path(a).name, "f (2).txt")
+
+        steps = [
+            WorkflowStep(type="web_upload_file", name="上传附件", params={
+                "selector": "input[type=file]", "file_path": "C:/tmp/a.pdf", "timeout_ms": 12000,
+            }),
+            WorkflowStep(type="web_download", name="下载报表", params={
+                "selector": "#export", "url": "", "filename": "", "save_dir": "",
+                "save_to": "download_path", "timeout_ms": 25000,
+            }),
+        ]
+        script = steps_to_python(steps)
+        self.assertIn("ctx.web.upload_file('input[type=file]', 'C:/tmp/a.pdf'", script)
+        self.assertIn("ctx.web.download(selector='#export'", script)
+        ok, parsed, err, _ = python_to_steps(script, steps)
+        self.assertTrue(ok, err)
+        self.assertEqual([s.type for s in parsed], ["web_upload_file", "web_download"])
+        self.assertEqual(parsed[0].params["file_path"], "C:/tmp/a.pdf")
+        self.assertEqual(parsed[0].params["timeout_ms"], 12000)
+        self.assertEqual(parsed[1].params["save_to"], "download_path")
+        self.assertEqual(parsed[1].params["timeout_ms"], 25000)
+
+    def test_run_export_and_diagnostics_bundle(self):
+        import io
+        import json
+        import zipfile
+
+        wf = db.create_workflow(WorkflowCreate(name="记录导出流程", steps=[]))
+        run_id = db.create_run(wf.id, wf.name, "manual", 1, {"input": "value"})
+        db.update_run(run_id, status="failed", finished_at="2026-01-01T00:00:00", error_message="boom")
+        db.add_run_log(run_id, "error", "失败详情", step_id="st1", step_name="步骤一")
+        try:
+            with self._local_client() as client:
+                exported = client.get(f"/api/runs/{run_id}/export")
+                self.assertEqual(exported.status_code, 200)
+                body = exported.json()
+                self.assertEqual(body["schema"], "runfold.run")
+                self.assertEqual(body["run"]["id"], run_id)
+                self.assertEqual(body["run"]["logs"][0]["message"], "失败详情")
+                text = client.get(f"/api/runs/{run_id}/export?format=text")
+                self.assertEqual(text.status_code, 200)
+                self.assertIn("失败详情", text.text)
+                self.assertIn("Error: boom", text.text)
+
+                diag = client.get("/api/tools/diagnostics/export", headers=self.LOCAL_HEADERS)
+                self.assertEqual(diag.status_code, 200)
+                with zipfile.ZipFile(io.BytesIO(diag.content)) as zf:
+                    names = set(zf.namelist())
+                    self.assertIn("manifest.json", names)
+                    self.assertIn("system.json", names)
+                    manifest = json.loads(zf.read("manifest.json"))
+                    self.assertEqual(manifest["kind"], "runfold.diagnostics")
+                    failures = json.loads(zf.read("recent_failures.json"))
+                    self.assertTrue(any(item["id"] == run_id for item in failures))
+                    system = json.loads(zf.read("system.json"))
+                    self.assertNotIn("ai_api_key", system)
+                    self.assertNotIn("notify_webhook_url", system)
+        finally:
+            db.delete_run(run_id)
+            db.delete_workflow(wf.id)
+
+    def test_ai_retry_backoff_and_fallback_model(self):
+        from types import SimpleNamespace
+        from app.core.ai_bridge import AIBridge
+
+        bridge = AIBridge(base_url="https://api.example.com/v1", api_key="sk-test", model="primary-model")
+        responses = [
+            SimpleNamespace(status_code=429, headers={"Retry-After": "0"}, text="rate limited", json=lambda: {}),
+            SimpleNamespace(
+                status_code=200, headers={}, text="ok",
+                json=lambda: {"choices": [{"message": {"content": "recovered"}}], "usage": {"total_tokens": 3}},
+            ),
+        ]
+        fake_http = MagicMock()
+        fake_http.__enter__.return_value = fake_http
+        fake_http.post.side_effect = responses
+        sleeps = []
+        with patch("app.core.ai_bridge.httpx.Client", return_value=fake_http), \
+             patch("app.core.ai_bridge.time.sleep", side_effect=sleeps.append):
+            result = bridge.chat_with_tools([{"role": "user", "content": "hi"}])
+        self.assertEqual(result["content"], "recovered")
+        self.assertEqual(fake_http.post.call_count, 2)
+        self.assertEqual(sleeps, [0.0])
+
+        errors = [SimpleNamespace(status_code=503, headers={}, text="down", json=lambda: {}) for _ in range(3)]
+        fallback_ok = SimpleNamespace(
+            status_code=200, headers={}, text="ok",
+            json=lambda: {"choices": [{"message": {"content": "from fallback"}}], "usage": {"total_tokens": 2}},
+        )
+        fake_fallback = MagicMock()
+        fake_fallback.__enter__.return_value = fake_fallback
+        fake_fallback.post.side_effect = [*errors, fallback_ok]
+        bridge2 = AIBridge(
+            base_url="https://api.example.com/v1", api_key="sk-test",
+            model="primary-model", fallback_model="fallback-model",
+        )
+        with patch("app.core.ai_bridge.httpx.Client", return_value=fake_fallback), \
+             patch("app.core.ai_bridge.time.sleep"):
+            result2 = bridge2.chat_with_tools([{"role": "user", "content": "hi"}])
+        self.assertEqual(result2["content"], "from fallback")
+        models = [call.kwargs["json"]["model"] for call in fake_fallback.post.call_args_list]
+        self.assertEqual(models, ["primary-model", "primary-model", "primary-model", "fallback-model"])
+
+    def test_global_ai_monthly_budget_ledger_and_alerts(self):
+        from app.core import ai_budget
+        from app.core.ai_bridge import AIBridge
+
+        orig = db.get_global_config()
+        baseline = ai_budget.monthly_usage_status(db)["total_tokens"]
+        budget = baseline + 100
+        updated = orig.model_copy(update={
+            "ai_monthly_token_budget": budget,
+            "ai_monthly_cost_budget": 0.0,
+            "ai_budget_alert_percent": 1,
+            "ai_input_price_per_m": 2.0,
+            "ai_output_price_per_m": 8.0,
+            "notify_on_run_failure": True,
+        })
+        sent = []
+        try:
+            with db._tx() as conn:
+                conn.execute("DELETE FROM ai_budget_alerts")
+            db.save_global_config(updated)
+            self.assertTrue(db.get_global_config().notify_on_run_failure)
+            bridge = AIBridge(base_url="https://api.example.com/v1", api_key="sk-test", model="budget-model")
+            response_body = {
+                "model": "budget-model",
+                "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            }
+            with patch.object(ai_budget, "send_webhook_notification", side_effect=lambda **kw: sent.append(kw)):
+                bridge._record_usage(response_body, {"model": "budget-model"})
+                status = ai_budget.monthly_usage_status(db)
+                self.assertEqual(status["total_tokens"], baseline + 50)
+                self.assertEqual(status["estimated_cost_usd"] > 0, True)
+                ai_budget.enforce_ai_budget(db)
+                warnings = [item for item in sent if item.get("extra", {}).get("level") == "warning"]
+                self.assertEqual(len(warnings), 1)
+
+                bridge._record_usage(response_body, {"model": "budget-model"})
+                self.assertEqual(ai_budget.monthly_usage_status(db)["total_tokens"], baseline + 100)
+                with self.assertRaisesRegex(RuntimeError, "Token 预算"):
+                    ai_budget.enforce_ai_budget(db)
+                with self.assertRaisesRegex(RuntimeError, "Token 预算"):
+                    ai_budget.enforce_ai_budget(db)
+            levels = [item["extra"]["level"] for item in sent if "extra" in item]
+            self.assertEqual(levels.count("warning"), 1)
+            self.assertEqual(levels.count("exceeded"), 1)
+            cost = ai_budget.estimate_cost({"prompt_tokens": 500_000, "completion_tokens": 250_000}, updated)
+            self.assertAlmostEqual(cost, 3.0)
+            with self._local_client() as client:
+                usage = client.get("/api/tools/ai-usage")
+                self.assertEqual(usage.status_code, 200)
+                self.assertGreaterEqual(usage.json()["total_tokens"], baseline + 100)
+        finally:
+            db.save_global_config(orig)
+            with db._tx() as conn:
+                conn.execute("DELETE FROM ai_usage_daily")
+                conn.execute("DELETE FROM ai_budget_alerts")
+
+    def test_schedule_timezone_persistence_and_retry_notification(self):
+        from datetime import datetime, timezone
+        import os
+        from app.core import scheduler as scheduler_module
+        from app.storage.schedule_schema import schedule_revision, scheduled_instant, workflow_revision
+        from app.models import ScheduleCreate
+
+        with self.assertRaises(ValueError):
+            scheduler_module.preview_cron_times("0 9 * * *", 1, "Invalid/Zone")
+        times = scheduler_module.preview_cron_times("0 9 * * *", 2, "Asia/Shanghai")
+        self.assertEqual(len(times), 2)
+        self.assertTrue(times[0].endswith("09:00:00"))
+        trigger = scheduler_module.cron_trigger("0 9 * * *", "Asia/Shanghai")
+        self.assertEqual(str(trigger.timezone), "Asia/Shanghai")
+
+        wf = db.create_workflow(WorkflowCreate(name="时区重试流程", steps=[]))
+        sch = db.create_schedule(ScheduleCreate(
+            workflow_id=wf.id, name="时区计划", trigger_type="interval",
+            interval_seconds=3600, enabled=True, max_retries=1, timezone="Asia/Shanghai",
+        ))
+        self.assertEqual(sch.timezone, "Asia/Shanghai")
+        updated = db.update_schedule(sch.id, __import__("app.models", fromlist=["ScheduleUpdate"]).ScheduleUpdate(timezone="UTC"))
+        self.assertEqual(updated.timezone, "UTC")
+        sch = updated
+        with self.assertRaises(ValueError):
+            scheduler_module.validate_schedule(ScheduleCreate(
+                workflow_id=wf.id, name="坏时区", trigger_type="cron",
+                cron_expr="0 9 * * *", timezone="Not/AZone",
+            ))
+
+        instant = scheduled_instant(datetime.now(timezone.utc))
+        run_id = db.create_scheduled_run(
+            sch.id, instant, schedule_revision(sch), workflow_revision(wf),
+            wf.id, wf.name, "schedule:时区计划", 0, {},
+        )
+        self.assertTrue(run_id)
+        db.update_run(run_id, status="failed", error_message="boom")
+        manager = scheduler_module.ScheduleManager()
+        manager._started = True
+        retry_run_id = f"retry-{sch.id}"
+
+        class ImmediateTimer:
+            def __init__(self, delay, fn):
+                self.delay = delay
+                self.fn = fn
+                self.daemon = False
+
+            def start(self):
+                self.fn()
+
+            def cancel(self):
+                pass
+
+        sent = []
+        try:
+            with patch.object(scheduler_module.threading, "Timer", ImmediateTimer), \
+                 patch.dict(os.environ, {"RUNFOLD_SCHEDULE_RETRY_DELAY_SEC": "0"}), \
+                 patch.object(scheduler_module.runner, "start_workflow_async", return_value=retry_run_id), \
+                 patch.object(scheduler_module, "send_webhook_notification", side_effect=lambda **kw: sent.append(kw)):
+                manager._on_bus_event("run_finished", {"run_id": run_id, "status": "failed", "error_message": "boom"})
+                linked = db.get_schedule_occurrence_by_run(retry_run_id)
+                self.assertIsNotNone(linked)
+                self.assertEqual(linked["retry_count"], 1)
+                self.assertEqual(sent, [])
+                manager._on_bus_event("run_finished", {"run_id": retry_run_id, "status": "failed", "error_message": "second"})
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(sent[0]["event"], "schedule_failed")
+                self.assertEqual(sent[0]["extra"]["attempts"], 1)
+        finally:
+            with db._tx() as conn:
+                conn.execute("DELETE FROM schedule_occurrences WHERE schedule_id = ?", (sch.id,))
+            db.delete_schedule(sch.id)
+            db.delete_run(run_id)
+            db.delete_workflow(wf.id)

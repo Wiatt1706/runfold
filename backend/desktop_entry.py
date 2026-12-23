@@ -27,7 +27,10 @@ if sys.stdout is None or sys.stderr is None:
         _log_dir.mkdir(parents=True, exist_ok=True)
         _log_file = _log_dir / "desktop.log"
         if _log_file.exists() and _log_file.stat().st_size > 512 * 1024:
-            _log_file.write_text("", encoding="utf-8")
+            try:
+                _log_file.replace(_log_dir / "desktop.log.1")
+            except OSError:
+                _log_file.write_text("", encoding="utf-8")
         _fh = open(_log_file, "a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
             sys.stdout = _fh

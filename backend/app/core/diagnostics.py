@@ -157,10 +157,12 @@ def diagnose_workflow(
                     url = str(p.get("url") or "").strip()
                     if not url or url in ("http://", "https://"):
                         add("error", "EMPTY_HTTP_URL", "HTTP 请求地址未填写", "请输入完整的接口 URL 或 {{变量}}", s.id, s.name)
-                elif t in ("web_click", "web_input", "web_extract", "web_select"):
+                elif t in ("web_click", "web_input", "web_extract", "web_select", "web_upload_file"):
                     needs_sel = not (t == "web_extract" and str(p.get("extract_type") or "") in ("page_url", "page_path"))
                     if needs_sel and not str(p.get("selector") or "").strip():
                         add("error", "EMPTY_SELECTOR", "缺少网页元素选择器", "点击「拾取元素」选择目标", s.id, s.name)
+                    if t == "web_upload_file" and not str(p.get("file_path") or "").strip():
+                        add("error", "EMPTY_UPLOAD_FILE", "上传文件未填写文件路径", "填写本机文件路径（每行一个）", s.id, s.name)
                     if not page_ready:
                         add("info", "CHECK_WEB_TARGET", "此操作依赖已打开的页面",
                             "若运行时没有目标标签页，请先添加「打开网址」", s.id, s.name)
@@ -170,6 +172,13 @@ def diagnose_workflow(
                             and previous.params.get("state") in ("hidden", "detached")):
                         add("warning", "HIDDEN_WEB_TARGET", "上一步等待此元素消失",
                             "如需立即操作，请改为等待可见或更换目标", s.id, s.name)
+                elif t == "web_download":
+                    if not str(p.get("selector") or "").strip() and not str(p.get("url") or "").strip():
+                        add("error", "EMPTY_DOWNLOAD_TARGET", "网页下载缺少目标", "填写下载按钮选择器或直链 URL", s.id, s.name)
+                    if not page_ready:
+                        add("info", "CHECK_WEB_TARGET", "此操作依赖已打开的页面",
+                            "若运行时没有目标标签页，请先添加「打开网址」", s.id, s.name)
+                        page_ready = True
                 elif t in ("image_click", "image_wait"):
                     tpl = str(p.get("template") or "").strip()
                     if not tpl:

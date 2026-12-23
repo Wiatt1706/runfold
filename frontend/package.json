@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test --test-concurrency=1 tests/runtime.test.mjs tests/stepTree.test.mjs tests/chatStream.test.mjs tests/wakeVoice.test.mjs tests/canvasMath.test.mjs tests/takeoverView.test.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },

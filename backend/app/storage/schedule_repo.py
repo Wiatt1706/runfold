@@ -65,6 +65,7 @@ class ScheduleRepositoryMixin:
             variables=json.loads(row["variables_json"] or "{}"),
             prevent_overlap=bool(row["prevent_overlap"]),
             max_retries=row["max_retries"] or 0,
+            timezone=(row["timezone"] or "") if "timezone" in row.keys() else "",
             last_run_at=row["last_run_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -108,8 +109,8 @@ class ScheduleRepositoryMixin:
                 INSERT INTO schedules (
                     id, workflow_id, name, enabled, trigger_type, cron_expr,
                     interval_seconds, run_at, variables_json, prevent_overlap,
-                    max_retries, created_at, updated_at, version_id, version_number
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_retries, timezone, created_at, updated_at, version_id, version_number
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -123,6 +124,7 @@ class ScheduleRepositoryMixin:
                     json.dumps(data.variables, ensure_ascii=False),
                     1 if data.prevent_overlap else 0,
                     data.max_retries,
+                    (data.timezone or "").strip(),
                     now,
                     now,
                     data.version_id,
@@ -156,7 +158,7 @@ class ScheduleRepositoryMixin:
                 UPDATE schedules SET
                     name = ?, enabled = ?, trigger_type = ?, cron_expr = ?,
                     interval_seconds = ?, run_at = ?, variables_json = ?,
-                    prevent_overlap = ?, max_retries = ?, updated_at = ?, version_id = ?, version_number = ?
+                    prevent_overlap = ?, max_retries = ?, timezone = ?, updated_at = ?, version_id = ?, version_number = ?
                 WHERE id = ?
                 """,
                 (
@@ -169,6 +171,7 @@ class ScheduleRepositoryMixin:
                     json.dumps(merged["variables"], ensure_ascii=False),
                     1 if merged["prevent_overlap"] else 0,
                     merged["max_retries"],
+                    (merged.get("timezone") or "").strip(),
                     updated_at,
                     version_id,
                     number,
@@ -272,13 +275,36 @@ class ScheduleRepositoryMixin:
             rows = conn.execute(
                 """
                 SELECT o.schedule_id, o.scheduled_for, o.status, o.reason, o.created_at,
-                       o.run_id, r.status AS run_status, o.version_id, o.version_number
+                       o.run_id, r.status AS run_status, o.version_id, o.version_number,
+                       o.retry_count
                 FROM schedule_occurrences o LEFT JOIN runs r ON r.id = o.run_id
                 WHERE o.schedule_id = ? ORDER BY o.scheduled_for DESC LIMIT ?
                 """,
                 (schedule_id, min(100, max(1, limit))),
             )
             return [dict(row) for row in rows]
+
+    def get_schedule_occurrence_by_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        with self._tx() as conn:  # type: ignore[attr-defined]
+            row = conn.execute(
+                """SELECT schedule_id, scheduled_for, status, reason, run_id, retry_count
+                   FROM schedule_occurrences WHERE run_id = ?""",
+                (run_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def link_schedule_retry(
+        self, schedule_id: str, scheduled_for: str, failed_run_id: str,
+        new_run_id: str, retry_count: int,
+    ) -> bool:
+        with self._tx() as conn:  # type: ignore[attr-defined]
+            cur = conn.execute(
+                """UPDATE schedule_occurrences SET run_id = ?, retry_count = ?, reason = ?
+                   WHERE schedule_id = ? AND scheduled_for = ? AND run_id = ?""",
+                (new_run_id, retry_count, f"失败自动重试（第 {retry_count} 次）",
+                 schedule_id, scheduled_for, failed_run_id),
+            )
+            return cur.rowcount > 0
 
     def prune_old_schedule_occurrences(self) -> int:
         """Retire orphaned keys far outside the dispatch window, never a linked run."""

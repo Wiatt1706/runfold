@@ -299,6 +299,67 @@ def handle_web_switch_tab(
     )
 
 
+@step_registry.register("web_upload_file")
+def handle_web_upload_file(
+    executor: Any,
+    step: Any,
+    p: dict[str, Any],
+    raw_params: dict[str, Any],
+    ctx: Any,
+    settings: Any,
+    handle: Any,
+    log_fn: Callable[..., None],
+    **_: Any,
+) -> Any:
+    executor._reserve_web_action(ctx, settings)
+    card = ctx.current_card if p.get("within_current_card") else None
+    raw_cands = p.get("selector_candidates") or p.get("selectorCandidates") or []
+    candidates = [str(c) for c in raw_cands] if isinstance(raw_cands, list) else []
+    res = ctx.web.upload_file(
+        selector=str(p.get("selector", "")),
+        file_path=str(p.get("file_path", "")),
+        timeout_ms=_safe_int(p.get("timeout_ms"), 10000),
+        parent_selector=str(card.get("selector", "")) if card else "",
+        parent_index=card.get("index") if card else None,
+        parent_uid=str(card.get("uid", "")) if card else "",
+        selector_candidates=candidates,
+    )
+    log_fn(f"已选择上传文件：{', '.join((res or {}).get('files') or [])}", "info", step.id, step.name)
+    return res
+
+
+@step_registry.register("web_download")
+def handle_web_download(
+    executor: Any,
+    step: Any,
+    p: dict[str, Any],
+    raw_params: dict[str, Any],
+    ctx: Any,
+    settings: Any,
+    handle: Any,
+    log_fn: Callable[..., None],
+    **_: Any,
+) -> Any:
+    executor._reserve_web_action(ctx, settings)
+    card = ctx.current_card if p.get("within_current_card") else None
+    res = ctx.web.download(
+        selector=str(p.get("selector", "")),
+        url=str(p.get("url", "")),
+        filename=str(p.get("filename", "")),
+        save_dir=str(p.get("save_dir", "")),
+        timeout_ms=_safe_int(p.get("timeout_ms"), 30000),
+        button=str(p.get("button", "left")),
+        force=bool(p.get("force", False)),
+        parent_selector=str(card.get("selector", "")) if card else "",
+        parent_index=card.get("index") if card else None,
+        parent_uid=str(card.get("uid", "")) if card else "",
+    )
+    if p.get("save_to"):
+        ctx.vars[str(p["save_to"])] = res.get("path", "")
+    log_fn(f"已保存下载文件：{res.get('path')}", "info", step.id, step.name)
+    return res
+
+
 @step_registry.register("web_scroll")
 def handle_web_scroll(
     executor: Any,

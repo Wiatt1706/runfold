@@ -174,6 +174,7 @@ export interface ScheduleOccurrence {
   reason: string
   run_id: string | null
   run_status: string | null
+  retry_count?: number
 }
 
 export interface AudioInputDeviceInfo {
@@ -232,6 +233,7 @@ import type {
   AudioEngineId,
   BlueprintCase,
   CDPStatus,
+  AiUsageStatus,
   CopilotStatus,
   DashboardStats,
   DataField,
@@ -415,6 +417,31 @@ export const api = {
     req<Workflow>(`/api/workflows/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteWorkflow: (id: string) => req<{ ok: boolean }>(`/api/workflows/${id}`, { method: 'DELETE' }),
   duplicateWorkflow: (id: string) => req<Workflow>(`/api/workflows/${id}/duplicate`, { method: 'POST' }),
+  exportSystemBackup: async (): Promise<Blob> => {
+    const res = await request('/api/tools/backup', { headers: { 'X-Runfold-Local': 'studio' } })
+    return res.blob()
+  },
+  restoreSystemBackup: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return req<{ ok: boolean; restored_at: string; workflow_count: number; safety_backup: string }>('/api/tools/restore', {
+      method: 'POST', body: form, headers: { 'X-Runfold-Local': 'studio' },
+    })
+  },
+  exportRunBundle: async (id: string): Promise<Blob> => {
+    const res = await request(`/api/runs/${encodeURIComponent(id)}/export`)
+    return res.blob()
+  },
+  exportDiagnostics: async (): Promise<Blob> => {
+    const res = await request('/api/tools/diagnostics/export', { headers: { 'X-Runfold-Local': 'studio' } })
+    return res.blob()
+  },
+  exportWorkflowBundle: (id: string) =>
+    req<{ schema: string; schema_version: number; exported_at: string; app_version: string; workflow: Partial<Workflow> }>(
+      `/api/workflows/${id}/export`,
+    ),
+  importWorkflowBundle: (bundle: unknown) =>
+    req<Workflow>('/api/workflows/import', { method: 'POST', body: JSON.stringify(bundle) }),
   listWorkflowVersions: (id: string, signal?: AbortSignal) =>
     req<VersionList>(versionPath(id), { signal }),
   publishWorkflowVersion: (id: string, expected_revision: string, note: string) =>
@@ -647,10 +674,10 @@ export const api = {
   updateSchedule: (id: string, data: Partial<Schedule>) =>
     req<Schedule>(`/api/schedules/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteSchedule: (id: string) => req<{ ok: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
-  cronPreview: (cron_expr: string, count = 5) =>
+  cronPreview: (cron_expr: string, count = 5, timezone = '') =>
     req<{ valid: boolean; next_times: string[]; error?: string }>('/api/schedules/cron-preview', {
       method: 'POST',
-      body: JSON.stringify({ cron_expr, count }),
+      body: JSON.stringify({ cron_expr, count, timezone }),
     }),
 
   // Native Tools, Recorder, Floating Toolbox & Mobile Info
@@ -856,6 +883,7 @@ export const api = {
   deleteTemplate: (id: string) => req<{ ok: boolean }>(`/api/vault/templates/${id}`, { method: 'DELETE' }),
   getConfig: () => req<GlobalConfig>('/api/vault/config'),
   saveConfig: (cfg: GlobalConfig) => req<GlobalConfig>('/api/vault/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+  getAiUsage: () => req<AiUsageStatus>('/api/tools/ai-usage'),
   testAI: () => req<{ ok: boolean; reply?: string; supports_tools?: boolean; error?: string }>('/api/vault/config/test-ai', { method: 'POST' }),
   getWorkflowMetrics: (workflowId: string, limit = 500) =>
     req<WorkflowMetricsResult>(`/api/workflows/${encodeURIComponent(workflowId)}/metrics?limit=${limit}`),

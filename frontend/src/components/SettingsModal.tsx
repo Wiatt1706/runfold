@@ -1,6 +1,6 @@
 import { t as tr } from '../locale'
 import * as Dialog from '@radix-ui/react-dialog'
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   KeyRound,
   Plus,
@@ -21,10 +21,13 @@ import {
   X,
   ShieldCheck,
   Sliders,
+  Database,
+  Upload,
 } from 'lucide-react'
 import { api } from '../api/client'
 import { APP_VERSION, RELEASES_PAGE_URL } from '../constants/release'
 import type {
+  AiUsageStatus,
   AssistantMemory,
   EnvCheckResult,
   GlobalConfig,
@@ -76,6 +79,92 @@ export const SECTIONS: { id: SettingsSection; label: string; keywords: string; i
 function fmtSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return ''
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function DataBackupPanel({ onNotify }: { onNotify: Props['onNotify'] }) {
+  const [busy, setBusy] = useState<'backup' | 'restore' | 'diagnostics' | ''>('')
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  const handleBackup = async () => {
+    setBusy('backup')
+    try {
+      const blob = await api.exportSystemBackup()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `runfold-backup-${new Date().toISOString().slice(0, 10)}.zip`
+      a.click()
+      URL.revokeObjectURL(url)
+      onNotify('备份已导出（包含数据库、模板与加密凭据密钥，请妥善保管）', 'success')
+    } catch (e: any) {
+      onNotify(`导出备份失败: ${e.message}`, 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const handleRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    if (!window.confirm('恢复备份会覆盖当前数据库、模板和加密密钥，并自动保存一份恢复前快照。确认继续？')) {
+      if (fileRef.current) fileRef.current.value = ''
+      return
+    }
+    setBusy('restore')
+    try {
+      const result = await api.restoreSystemBackup(file)
+      onNotify(`备份已恢复（${result.workflow_count} 个流程），请刷新页面查看`, 'success')
+    } catch (err: any) {
+      onNotify(`恢复备份失败: ${err.message}`, 'error')
+    } finally {
+      setBusy('')
+      if (fileRef.current) fileRef.current.value = ''
+    }
+  }
+
+  const handleDiagnostics = async () => {
+    setBusy('diagnostics')
+    try {
+      const blob = await api.exportDiagnostics()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `runfold-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`
+      a.click()
+      URL.revokeObjectURL(url)
+      onNotify('诊断包已导出（不含密钥与通知地址）', 'success')
+    } catch (e: any) {
+      onNotify(`导出诊断包失败: ${e.message}`, 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return (
+    <div className="p-4 rounded-xl bg-[#fafafa] border border-[#e4e4e7] space-y-2.5">
+      <div className="flex items-center gap-2 text-sm font-semibold text-[#18181b]">
+        <Database className="w-4 h-4 text-[#1d4ed8]" /> 数据备份与恢复
+      </div>
+      <p className="text-xs text-[#71717a] leading-relaxed">
+        导出完整数据快照（流程、数据池、运行记录、模板与密钥）；恢复前会自动保留一份当前数据快照，正在运行的任务需先停止。
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" disabled={!!busy} onClick={handleBackup}>
+          {busy === 'backup' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+          导出数据备份
+        </Button>
+        <Button variant="outline" size="sm" disabled={!!busy} onClick={() => fileRef.current?.click()}>
+          {busy === 'restore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+          从备份恢复
+        </Button>
+        <Button variant="outline" size="sm" disabled={!!busy} onClick={handleDiagnostics}>
+          {busy === 'diagnostics' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+          导出诊断包
+        </Button>
+        <input ref={fileRef} type="file" accept=".zip,application/zip" className="hidden" onChange={handleRestore} />
+      </div>
+    </div>
+  )
 }
 
 function RelaySettings({ cfg, baseline, saving, change }: {
@@ -199,6 +288,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [testingAI, setTestingAI] = useState(false)
   const [envInfo, setEnvInfo] = useState<EnvCheckResult | null>(null)
   const [envLoading, setEnvLoading] = useState(false)
+  const [aiUsage, setAiUsage] = useState<AiUsageStatus | null>(null)
 
   // Software update live download progress
   const [checkingUpdate, setCheckingUpdate] = useState(false)
@@ -235,6 +325,8 @@ export const SettingsModal: React.FC<Props> = ({
     api.listVariables().then(rows => current && setVars(rows)).catch(e => current && onNotify(e.message, 'error'))
     api.listMemories().then(rows => current && setMemories(rows)).catch(() => {})
     api.envCheck().then(env => current && setEnvInfo(env)).catch(() => {})
+    setAiUsage(null)
+    api.getAiUsage().then(usage => current && setAiUsage(usage)).catch(() => {})
     return () => { current = false }
   }, [open, reload])
 
@@ -668,6 +760,20 @@ export const SettingsModal: React.FC<Props> = ({
                         />
                       </div>
                     </div>
+                    <label className="flex items-start gap-2 text-xs text-[#3f3f46]">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={!!cfg.notify_on_run_failure}
+                        onChange={(e) => setCfg({ ...cfg, notify_on_run_failure: e.target.checked })}
+                      />
+                      <span>
+                        {tr(
+                          '流程执行失败时也通过此 Webhook 推送（定时任务由调度器在重试耗尽后推送，不重复通知）',
+                          'Also push manual/webhook workflow failures here (scheduled runs are notified by the scheduler after retries are exhausted).',
+                        )}
+                      </span>
+                    </label>
                   </div>
                 </div>
               )}
@@ -839,6 +945,75 @@ export const SettingsModal: React.FC<Props> = ({
                         onChange={(e) => setCfg({ ...cfg, ai_fast_model: e.target.value })}
                         placeholder={tr('如 gpt-4o-mini / gemini-flash-lite（零配置可留空）', 'e.g. gpt-4o-mini (leave empty to reuse main model)')}
                       />
+                    </div>
+                    <div>
+                      <label className="af-label">{tr('备用降级模型（可选，主模型失败时自动切换）', 'Fallback model (optional, used when the primary model fails)')}</label>
+                      <input
+                        className="af-input font-mono text-xs"
+                        value={cfg.ai_fallback_model || ''}
+                        onChange={(e) => setCfg({ ...cfg, ai_fallback_model: e.target.value })}
+                        placeholder={tr('如 gpt-4o-mini / deepseek-chat', 'e.g. gpt-4o-mini / deepseek-chat')}
+                      />
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#fafafa] border border-[#e4e4e7] space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-[#18181b]">
+                          {tr('月度 AI 预算与成本告警', 'Monthly AI budget & cost alerts')}
+                        </p>
+                        {aiUsage && (
+                          <span className="text-[11px] font-mono text-[#3f3f46]">
+                            {aiUsage.month} · {aiUsage.total_tokens.toLocaleString()} tokens · ${aiUsage.estimated_cost_usd.toFixed(2)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="af-label">{tr('月度 Token 上限（0 不限）', 'Monthly token cap (0 = off)')}</label>
+                          <input
+                            type="number" min={0} step={1000} className="af-input font-mono text-xs"
+                            value={cfg.ai_monthly_token_budget ?? 0}
+                            onChange={(e) => setCfg({ ...cfg, ai_monthly_token_budget: Math.max(0, Math.floor(Number(e.target.value) || 0)) })}
+                          />
+                        </div>
+                        <div>
+                          <label className="af-label">{tr('月度费用上限 USD（0 不限）', 'Monthly cost cap USD (0 = off)')}</label>
+                          <input
+                            type="number" min={0} step="0.01" className="af-input font-mono text-xs"
+                            value={cfg.ai_monthly_cost_budget ?? 0}
+                            onChange={(e) => setCfg({ ...cfg, ai_monthly_cost_budget: Math.max(0, Number(e.target.value) || 0) })}
+                          />
+                        </div>
+                        <div>
+                          <label className="af-label">{tr('输入价格（USD / 百万 tokens）', 'Input price (USD / 1M tokens)')}</label>
+                          <input
+                            type="number" min={0} step="0.01" className="af-input font-mono text-xs"
+                            value={cfg.ai_input_price_per_m ?? 0}
+                            onChange={(e) => setCfg({ ...cfg, ai_input_price_per_m: Math.max(0, Number(e.target.value) || 0) })}
+                          />
+                        </div>
+                        <div>
+                          <label className="af-label">{tr('输出价格（USD / 百万 tokens）', 'Output price (USD / 1M tokens)')}</label>
+                          <input
+                            type="number" min={0} step="0.01" className="af-input font-mono text-xs"
+                            value={cfg.ai_output_price_per_m ?? 0}
+                            onChange={(e) => setCfg({ ...cfg, ai_output_price_per_m: Math.max(0, Number(e.target.value) || 0) })}
+                          />
+                        </div>
+                        <div>
+                          <label className="af-label">{tr('提醒阈值（1–100%）', 'Alert threshold (1–100%)')}</label>
+                          <input
+                            type="number" min={1} max={100} step={1} className="af-input font-mono text-xs"
+                            value={cfg.ai_budget_alert_percent ?? 80}
+                            onChange={(e) => setCfg({ ...cfg, ai_budget_alert_percent: Math.max(1, Math.min(100, Math.floor(Number(e.target.value) || 80))) })}
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-[#71717a] leading-relaxed">
+                        {tr(
+                          '每次模型调用会累计到本月用量；达到提醒阈值时通过全局 Webhook 通知一次，达到上限后自动阻止新的 AI 调用。费用按输入/输出单价估算。',
+                          'Every model call updates this month’s usage. Threshold alerts use the global webhook; reaching a cap blocks new AI calls. Costs use the configured per-million prices.',
+                        )}
+                      </p>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
                       <div className="min-w-0">
@@ -1032,6 +1207,8 @@ export const SettingsModal: React.FC<Props> = ({
                       {prog.error && <div className="text-[11px] text-[#dc2626]">{prog.error}</div>}
                     </div>
                   )}
+
+                  <DataBackupPanel onNotify={onNotify} />
 
                   <div className="flex items-start gap-2.5 rounded-xl bg-[#f0fdf4] border border-[#bbf7d0] px-3.5 py-2.5 text-xs text-[#15803d]">
                     <ShieldCheck className="w-4 h-4 text-[#16a34a] shrink-0 mt-0.5" />

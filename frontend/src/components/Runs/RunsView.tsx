@@ -170,6 +170,21 @@ export function RunsView({ runs, queue, activeRuns, selectedRunId, onSelectRun, 
       setBusy(false)
     }
   }
+  async function exportBundle() {
+    if (!run) return
+    try {
+      const blob = await api.exportRunBundle(run.id)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'Runfold-run-' + run.id + '.json'
+      a.click()
+      URL.revokeObjectURL(url)
+      onNotify(t('已导出完整记录','Full record exported'), 'success')
+    } catch (e: any) {
+      onNotify(e.message, 'error')
+    }
+  }
   const copyLabel = t('复制','Copy')
   const exportLabel = t('导出','Export')
   const editLabel = run?.version_id ? t('打开当前草稿','Open current draft') : t('打开流程','Open workflow')
@@ -284,6 +299,8 @@ export function RunsView({ runs, queue, activeRuns, selectedRunId, onSelectRun, 
                     </button>}
                     <button className="danger" disabled={busy} onClick={() => act(() => api.stopRun(run.id))}><Square/>{t('急停','Stop')}</button>
                   </>}
+                  <button className="run-action" title={t('导出完整记录（含日志与步骤指标）','Export full record with logs and metrics')}
+                    aria-label={t('导出完整记录','Export full record')} onClick={exportBundle}><Download/><span>{t('记录包','Record')}</span></button>
                   <button className="primary run-action" title={editLabel} aria-label={editLabel} onClick={() => onEdit(run.workflow_id)}>
                     <Workflow/><span>{editLabel}</span>
                   </button>

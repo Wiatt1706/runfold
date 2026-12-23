@@ -2,6 +2,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from typing import Any, Optional
 import httpx
 
@@ -45,6 +46,19 @@ def usage_tokens(usage: Any) -> int | None:
         return None
     total = sum(parts)
     return total if total < 2**63 else None
+
+
+_RETRYABLE_AI_STATUS = {408, 425, 429, 500, 502, 503, 504}
+
+
+def _ai_retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    raw = (retry_after or "").strip()
+    if raw:
+        try:
+            return max(0.0, min(5.0, float(raw)))
+        except ValueError:
+            pass
+    return min(4.0, 0.5 * (2 ** max(0, attempt)))
 
 
 def _nonneg_int(val: Any) -> int:
@@ -213,7 +227,8 @@ class AIBridge:
     """OpenAI-compatible LLM & Vision bridge for Digital Employee reasoning and visual locating."""
 
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "", vision_model: str = "",
-                 fast_model: str = "", *, stream: ChatStream | None = None, token_budget: int = 0) -> None:
+                 fast_model: str = "", *, stream: ChatStream | None = None, token_budget: int = 0,
+                 fallback_model: str = "") -> None:
         self.stream = stream
         cfg = db.get_global_config()
         self.base_url = (base_url or cfg.ai_base_url or "https://api.openai.com/v1").rstrip("/")
@@ -222,6 +237,8 @@ class AIBridge:
         self.vision_model = vision_model or cfg.ai_vision_model or self.model
         raw_fast = fast_model or getattr(cfg, "ai_fast_model", "")
         self.fast_model = raw_fast.strip() if isinstance(raw_fast, str) and raw_fast.strip() else self.model
+        raw_fallback = fallback_model or getattr(cfg, "ai_fallback_model", "")
+        self.fallback_model = raw_fallback.strip() if isinstance(raw_fallback, str) else ""
         self.token_budget = max(0, int(token_budget or 0))
         # One bridge per worker, shared with its subworkflows and SDK calls.
         self.reported_tokens: int | None = 0
@@ -274,6 +291,13 @@ class AIBridge:
         bucket["total_tokens"] += details["total_tokens"]
         bucket["cache_read_tokens"] += details["cache_read_tokens"]
         bucket["reasoning_tokens"] += details["reasoning_tokens"]
+        try:
+            from app.core.ai_budget import record_and_alert
+            record_and_alert(
+                db, model_name, details["prompt_tokens"], details["completion_tokens"], details["total_tokens"],
+            )
+        except Exception:
+            pass
 
     def usage_summary(self) -> dict[str, Any]:
         return {
@@ -327,6 +351,13 @@ class AIBridge:
             raise RuntimeError(
                 f"已触发单次运行 AI Token 预算熔断（已用 {self.reported_tokens} / 上限 {self.token_budget}），已自动停止以节省开支"
             )
+        try:
+            from app.core.ai_budget import enforce_ai_budget
+            enforce_ai_budget(db)
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -357,8 +388,30 @@ class AIBridge:
                         return True
         return False
 
+    def _request_json(self, endpoint: str, payload: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
+        attempts = 3
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                with httpx.Client(timeout=timeout_sec) as client:
+                    resp = client.post(endpoint, headers=self._headers(), json=payload)
+                if resp.status_code < 400:
+                    return resp.json()
+                error = RuntimeError(f"AI 接口请求失败 ({resp.status_code}): {resp.text[:300]}")
+                if resp.status_code not in _RETRYABLE_AI_STATUS or attempt >= attempts - 1:
+                    raise error
+                last_error = error
+                time.sleep(_ai_retry_delay(attempt, resp.headers.get("Retry-After")))
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+                if attempt >= attempts - 1:
+                    raise
+                time.sleep(_ai_retry_delay(attempt))
+        raise last_error or RuntimeError("AI 接口请求失败")
+
     def _post_model(self, endpoint: str, payload: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
         self._check_token_budget()
+        used_payload = payload
         try:
             if self.stream:
                 try:
@@ -366,17 +419,32 @@ class AIBridge:
                 except (TypeError, ValueError, KeyError) as exc:
                     raise RuntimeError("模型响应格式异常") from exc
             else:
-                with httpx.Client(timeout=timeout_sec) as client:
-                    resp = client.post(endpoint, headers=self._headers(), json=payload)
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"AI 接口请求失败 ({resp.status_code}): {resp.text[:300]}")
-                    data = resp.json()
+                used_payload = dict(payload)
+                path = endpoint.split("?", 1)[0]
+                supports_fallback = (
+                    isinstance(used_payload.get("model"), str) and bool(used_payload.get("model"))
+                    and (path.endswith("/chat/completions") or path.endswith("/messages"))
+                )
+                primary = str(used_payload.get("model") or "")
+                try:
+                    data = self._request_json(endpoint, used_payload, timeout_sec)
+                except Exception as primary_exc:
+                    fallback = self.fallback_model
+                    if not supports_fallback or not fallback or fallback == primary:
+                        raise
+                    used_payload = {**used_payload, "model": fallback}
+                    try:
+                        data = self._request_json(endpoint, used_payload, timeout_sec)
+                    except Exception as fallback_exc:
+                        raise RuntimeError(
+                            f"{primary_exc}；备用模型 {fallback} 也失败: {fallback_exc}"
+                        ) from fallback_exc
         except Exception:
             # A failed request may still have reached the provider.
             self.reported_tokens = None
             self.last_call_tokens = None
             raise
-        self._record_usage(data, payload)
+        self._record_usage(data, used_payload)
         return data
 
     def stream_action_lines(

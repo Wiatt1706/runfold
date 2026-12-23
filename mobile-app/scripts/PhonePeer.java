@@ -36,10 +36,21 @@ final class PhonePeer implements PeerConnection.Observer {
         for (int i = 0; config != null && i < config.length(); i++) {
             JSONObject server = config.optJSONObject(i);
             if (server == null) continue;
-            String url = server.optString("urls");
-            if (!url.startsWith("stun:") && !url.startsWith("turn:") && !url.startsWith("turns:")) continue;
-            servers.add(PeerConnection.IceServer.builder(url).setUsername(server.optString("username"))
-                    .setPassword(server.optString("credential")).createIceServer());
+            List<String> urls = new ArrayList<>();
+            JSONArray many = server.optJSONArray("urls");
+            if (many != null) {
+                for (int j = 0; j < many.length(); j++) urls.add(many.optString(j));
+            } else {
+                urls.add(server.optString("urls"));
+            }
+            for (String url : urls) {
+                if (!url.startsWith("stun:") && !url.startsWith("turn:") && !url.startsWith("turns:")) continue;
+                PeerConnection.IceServer.Builder builder = PeerConnection.IceServer.builder(url);
+                String username = server.optString("username"), credential = server.optString("credential");
+                if (!username.isEmpty()) builder.setUsername(username);
+                if (!credential.isEmpty()) builder.setPassword(credential);
+                servers.add(builder.createIceServer());
+            }
         }
         PeerConnection.RTCConfiguration rtc = new PeerConnection.RTCConfiguration(servers);
         rtc.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
@@ -130,8 +141,9 @@ final class PhonePeer implements PeerConnection.Observer {
                         if (channel != incoming) return;
                         try {
                             JSONObject input = new JSONObject(text);
-                            if ("alive".equals(input.optString("op"))) quality(input.optString("profile"));
-                            else if (control) RemoteTouchService.accept(id, input);
+                            if ("alive".equals(input.optString("op"))) {
+                                quality(input.optBoolean("paused") ? "paused" : input.optString("profile"));
+                            } else if (control) RemoteTouchService.accept(id, input);
                         } catch (org.json.JSONException ignored) {}
                     });
                 }

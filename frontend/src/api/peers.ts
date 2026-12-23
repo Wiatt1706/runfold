@@ -136,6 +136,14 @@ export const peersApi = {
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const toHex = (data: Uint8Array) => Array.from(data, n => n.toString(16).padStart(2, '0')).join('')
+const LOD_ORDER: Array<'micro' | 'thumb' | 'preview' | 'economy' | 'balanced' | 'clear'> = [
+  'micro', 'thumb', 'preview', 'economy', 'balanced', 'clear',
+]
+const RTC_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+]
 
 async function importHmac(secret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
@@ -250,6 +258,20 @@ export function openPeerStream(options: {
   let reconnectTimer = 0
   let abortCtrl = new AbortController()
   let sessionGen = 0
+  let pollSlow = 0
+  let inputFlushTimer = 0
+
+  let rtc: RTCPeerConnection | null = null
+  let rtcChannel: RTCDataChannel | null = null
+  let rtcVideo: HTMLVideoElement | null = null
+  let rtcStream: MediaStream | null = null
+  let rtcRaf = 0
+  let rtcStatsTimer = 0
+  let rtcWatchTimer = 0
+  let rtcLive = false
+  let rtcReported = false
+  let rtcBytesPrev = 0
+  let rtcDecodedPrev = 0
 
   function emitTelemetry(override?: Partial<PeerStreamTelemetry>) {
     onTelemetry({
@@ -275,7 +297,10 @@ export function openPeerStream(options: {
   }
 
   function effectiveProfile(): 'micro' | 'thumb' | 'preview' | 'economy' | 'balanced' | 'clear' {
-    return lod === 'paused' ? 'micro' : lod
+    if (lod === 'paused') return 'micro'
+    const base = Math.max(0, LOD_ORDER.indexOf(lod))
+    const shift = pollSlow >= 3 && base > 0 ? 1 : 0
+    return LOD_ORDER[Math.max(0, base - shift)]
   }
 
   function peerHttpUrl(path: string): string {
@@ -477,16 +502,35 @@ export function openPeerStream(options: {
   function enqueue(msg: Record<string, unknown>): boolean {
     if (closed || !inputKey || queue.length >= 96) return false
     const op = String(msg.op || '')
+    if (rtcChannel && rtcChannel.readyState === 'open') {
+      try {
+        rtcChannel.send(JSON.stringify(msg))
+        return true
+      } catch { /* Fall back to the encrypted queue. */ }
+    }
     if (['hover', 'move', 'alive', 'cursor'].includes(op) && queue[queue.length - 1]?.op === op) {
       queue.pop()
     }
     queue.push(msg)
+    if (polling && ['hover', 'move', 'scroll', 'cursor'].includes(op)) {
+      if (!inputFlushTimer) {
+        inputFlushTimer = window.setTimeout(() => {
+          inputFlushTimer = 0
+          void flushQueue()
+        }, 55)
+      }
+      return true
+    }
+    if (polling) {
+      window.clearTimeout(inputFlushTimer)
+      inputFlushTimer = 0
+    }
     queueMicrotask(() => { void flushQueue() })
     return true
   }
 
   function sendAlive(includeIdentity = false) {
-    if (closed || !tick) return
+    if (closed || (!tick && !rtcLive)) return
     const prof = effectiveProfile()
     const isPaused = lod === 'paused'
     const msg: Record<string, unknown> = {
@@ -538,6 +582,7 @@ export function openPeerStream(options: {
       return
     }
     const idx = ++pollIdx
+    const startedAt = performance.now()
     try {
       const ack = heartbeatAck as any
       heartbeatAck = undefined
@@ -555,7 +600,11 @@ export function openPeerStream(options: {
       )
       await handlePacket(await res.arrayBuffer(), false)
       if (!closed) {
-        const delay = lod === 'micro' ? 420 : lod === 'thumb' ? 160 : 12
+        const elapsed = performance.now() - startedAt
+        if (elapsed > 170) pollSlow = Math.min(3, pollSlow + 1)
+        else if (elapsed < 80) pollSlow = Math.max(0, pollSlow - 1)
+        const base = lod === 'micro' ? 380 : lod === 'thumb' ? 70 : 12
+        const delay = Math.round(base * (1 + pollSlow * 0.5))
         httpTimer = window.setTimeout(() => { void httpPullLoop() }, delay)
       }
     } catch (e: any) {
@@ -563,8 +612,239 @@ export function openPeerStream(options: {
       if (e?.status === 403 || e?.status === 409) {
         handleFatal(e.message || '设备授权已变更', true)
       } else {
+        pollSlow = Math.min(3, pollSlow + 1)
         httpTimer = window.setTimeout(() => { void httpPullLoop() }, 900)
       }
+    }
+  }
+
+  function teardownRtc() {
+    window.clearTimeout(rtcWatchTimer)
+    rtcWatchTimer = 0
+    if (rtcStatsTimer) {
+      window.clearInterval(rtcStatsTimer)
+      rtcStatsTimer = 0
+    }
+    if (rtcRaf) {
+      window.cancelAnimationFrame(rtcRaf)
+      rtcRaf = 0
+    }
+    if (rtcChannel) {
+      const channel = rtcChannel
+      rtcChannel = null
+      channel.onopen = channel.onclose = channel.onerror = channel.onmessage = null
+      try { channel.close() } catch { /* ignore */ }
+    }
+    if (rtc) {
+      const pc = rtc
+      rtc = null
+      pc.onconnectionstatechange = null
+      pc.ontrack = null
+      pc.onicecandidate = null
+      try { pc.close() } catch { /* ignore */ }
+    }
+    if (rtcStream) {
+      rtcStream.getTracks().forEach(track => { try { track.stop() } catch { /* ignore */ } })
+      rtcStream = null
+    }
+    if (rtcVideo) {
+      const video = rtcVideo
+      rtcVideo = null
+      try { video.pause() } catch { /* ignore */ }
+      video.srcObject = null
+    }
+    rtcLive = false
+    rtcReported = false
+    rtcBytesPrev = 0
+    rtcDecodedPrev = 0
+  }
+
+  function waitIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
+    if (pc.iceGatheringState === 'complete') return Promise.resolve()
+    return new Promise(resolve => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        pc.removeEventListener('icegatheringstatechange', onChange)
+        window.clearTimeout(timer)
+        resolve()
+      }
+      const onChange = () => { if (pc.iceGatheringState === 'complete') finish() }
+      const timer = window.setTimeout(finish, timeoutMs)
+      pc.addEventListener('icegatheringstatechange', onChange)
+    })
+  }
+
+  function rtcStartRender() {
+    if (rtcRaf) return
+    const step = () => {
+      if (closed) {
+        rtcRaf = 0
+        return
+      }
+      rtcRaf = requestAnimationFrame(step)
+      const video = rtcVideo
+      const vw = video?.videoWidth || 0
+      const vh = video?.videoHeight || 0
+      if (!video || vw <= 0 || vh <= 0) return
+      if (width !== vw || height !== vh) {
+        width = vw
+        height = vh
+      }
+      const canvas = targetCanvas
+      if (canvas) {
+        if (canvas.width !== vw || canvas.height !== vh) {
+          canvas.width = vw
+          canvas.height = vh
+        }
+        const ctx = canvas.getContext('2d', { alpha: false })
+        if (ctx) ctx.drawImage(video, 0, 0, vw, vh)
+      }
+      tick = Math.round(performance.now())
+      rtcLive = true
+    }
+    rtcRaf = requestAnimationFrame(step)
+  }
+
+  function rtcFailed() {
+    if (closed || polling) return
+    teardownRtc()
+    lastStatus = 'connecting'
+    lastError = ''
+    fallbackToHttp()
+  }
+
+  async function tryWebrtc(gen: number, sessionNonce: string): Promise<boolean> {
+    if (typeof RTCPeerConnection === 'undefined') return false
+    let pc: RTCPeerConnection
+    try {
+      pc = new RTCPeerConnection({ iceServers: RTC_ICE_SERVERS, bundlePolicy: 'max-bundle' })
+    } catch {
+      return false
+    }
+    rtc = pc
+    try {
+      pc.addTransceiver('video', { direction: 'recvonly' })
+      let channel: RTCDataChannel | null = null
+      try { channel = pc.createDataChannel('runfold-control') } catch { channel = null }
+      if (channel) {
+        channel.onopen = () => { if (rtc === pc) rtcChannel = channel }
+        channel.onclose = () => { if (rtcChannel === channel) rtcChannel = null }
+      }
+      pc.ontrack = ev => {
+        if (rtc !== pc) return
+        const stream = ev.streams[0] || new MediaStream([ev.track])
+        rtcStream = stream
+        const video = document.createElement('video')
+        video.muted = true
+        video.autoplay = true
+        video.playsInline = true
+        video.srcObject = stream
+        rtcVideo = video
+        void video.play().catch(() => {})
+        rtcStartRender()
+      }
+      let disconnectTimer = 0
+      pc.onconnectionstatechange = () => {
+        if (closed || gen !== sessionGen || rtc !== pc) return
+        window.clearTimeout(disconnectTimer)
+        if (pc.connectionState === 'failed') {
+          rtcFailed()
+        } else if (pc.connectionState === 'disconnected') {
+          disconnectTimer = window.setTimeout(() => {
+            if (!closed && gen === sessionGen && rtc === pc && pc.connectionState === 'disconnected') rtcFailed()
+          }, 2500)
+        } else if (pc.connectionState === 'connected') {
+          lastError = ''
+        }
+      }
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      await waitIce(pc, 1800)
+      if (closed || gen !== sessionGen) {
+        if (rtc === pc) teardownRtc()
+        return false
+      }
+      const sdp = pc.localDescription?.sdp || offer.sdp || ''
+      if (!sdp) {
+        if (rtc === pc) teardownRtc()
+        return false
+      }
+      const res = await remoteFetch(
+        '/api/remote/offer',
+        JSON.stringify({ nonce: sessionNonce, sdp, servers: RTC_ICE_SERVERS }),
+        'application/json',
+        9000,
+      )
+      const answer = await res.json()
+      if (!answer?.sdp) throw new Error('empty answer')
+      if (typeof answer.control === 'boolean') controlAllowed = answer.control
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
+      if (closed || gen !== sessionGen) {
+        if (rtc === pc) teardownRtc()
+        return false
+      }
+      lastStatus = 'connecting'
+      emitTelemetry()
+      rtcWatchTimer = window.setTimeout(() => {
+        if (!closed && gen === sessionGen && rtc === pc && !rtcLive) rtcFailed()
+      }, 4500)
+      let lastStatsAt = performance.now()
+      rtcStatsTimer = window.setInterval(async () => {
+        if (rtc !== pc || closed) return
+        try {
+          const stats = await pc.getStats()
+          let decoded = 0
+          let bytes = 0
+          let fpsNow = -1
+          let frameW = 0
+          let frameH = 0
+          stats.forEach((report: any) => {
+            if (report?.type !== 'inbound-rtp') return
+            if (report.kind !== 'video' && report.mediaType !== 'video') return
+            decoded = Math.max(decoded, Number(report.framesDecoded) || 0)
+            bytes += Number(report.bytesReceived) || 0
+            if (typeof report.framesPerSecond === 'number') fpsNow = report.framesPerSecond
+            if (report.frameWidth) frameW = report.frameWidth
+            if (report.frameHeight) frameH = report.frameHeight
+          })
+          const now = performance.now()
+          const dt = Math.max(1, now - lastStatsAt)
+          lastStatsAt = now
+          if (decoded > 0) {
+            rtcLive = true
+            window.clearTimeout(rtcWatchTimer)
+            if (frameW && frameH) {
+              width = frameW
+              height = frameH
+            }
+            const deltaBytes = Math.max(0, bytes - rtcBytesPrev)
+            totalBytes += deltaBytes
+            bytesPerSec = Math.round((deltaBytes * 1000) / dt)
+            fps = fpsNow >= 0
+              ? Math.round(fpsNow)
+              : Math.round((Math.max(0, decoded - rtcDecodedPrev) * 1000) / dt)
+            rtcBytesPrev = bytes
+            rtcDecodedPrev = decoded
+            lastStatus = lod === 'paused' ? 'paused' : 'live'
+            lastError = ''
+            if (!rtcReported) {
+              rtcReported = true
+              onFrameRendered?.(width, height)
+            }
+            emitTelemetry()
+          } else if (lod === 'paused' || lastStatus === 'paused') {
+            fps = 0
+            bytesPerSec = 0
+            emitTelemetry()
+          }
+        } catch { /* ignore */ }
+      }, 1000)
+      return true
+    } catch {
+      if (rtc === pc) teardownRtc()
+      return false
     }
   }
 
@@ -574,6 +854,7 @@ export function openPeerStream(options: {
     window.clearTimeout(wsTimeout)
     try { ws?.close() } catch { /* ignore */ }
     ws = undefined
+    if (rtc) teardownRtc()
     heartbeatAck = latestAck
     emitTelemetry()
     void httpPullLoop()
@@ -583,6 +864,9 @@ export function openPeerStream(options: {
     window.clearInterval(aliveTimer)
     window.clearTimeout(httpTimer)
     window.clearTimeout(wsTimeout)
+    window.clearTimeout(inputFlushTimer)
+    inputFlushTimer = 0
+    teardownRtc()
     queue = []
     if (ws) {
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null
@@ -632,10 +916,15 @@ export function openPeerStream(options: {
     abortCtrl.abort()
     abortCtrl = new AbortController()
     polling = false
+    pollSlow = 0
     pollIdx = 0
     sentSeq = 0
     recvFrame = 0
     lastImage = 0
+    tick = 0
+    inlineAck = false
+    latestAck = undefined
+    heartbeatAck = undefined
     lastStatus = 'connecting'
     lastError = ''
     emitTelemetry()
@@ -676,6 +965,26 @@ export function openPeerStream(options: {
         throw new Error('目标设备身份校验失败')
       }
 
+      aliveTimer = window.setInterval(() => {
+        if (!closed && gen === sessionGen && (tick || rtcLive)) sendAlive(true)
+      }, 1500)
+
+      // Phone hosts advertise a peer-to-peer media channel; fall back to encrypted HTTP pulls.
+      if ((ch as { webrtc?: boolean }).webrtc === true && typeof RTCPeerConnection !== 'undefined') {
+        const rtcReady = await tryWebrtc(gen, nonce)
+        if (closed || gen !== sessionGen) return
+        if (rtcReady) return
+        if (polling) return
+      }
+
+      // Mobile hosts only expose the HTTP frame pull path; skip a doomed WS handshake.
+      if ((ch as { ws?: boolean }).ws === false) {
+        polling = true
+        emitTelemetry()
+        void httpPullLoop()
+        return
+      }
+
       // Open full-duplex encrypted binary WebSocket with automatic HTTP fallback
       const sockProof = await hmacSign(hmacKey, nonce, 'socket')
       if (closed || gen !== sessionGen) return
@@ -707,10 +1016,6 @@ export function openPeerStream(options: {
       wsTimeout = window.setTimeout(() => {
         if (!closed && gen === sessionGen) fallbackToHttp()
       }, 2600)
-
-      aliveTimer = window.setInterval(() => {
-        if (!closed && gen === sessionGen && tick) sendAlive(true)
-      }, 1500)
     } catch (e: any) {
       if (!closed && gen === sessionGen) handleFatal(e?.message || '连接目标设备失败', true)
     }
@@ -727,11 +1032,12 @@ export function openPeerStream(options: {
       if (lod === nextTier || closed) return
       const wasPaused = lod === 'paused'
       lod = nextTier
+      pollSlow = 0
       if (nextTier === 'paused') {
         lastStatus = 'paused'
         fps = 0
         bytesPerSec = 0
-        if (tick) sendAlive(false)
+        if (tick || rtcLive) sendAlive(false)
         emitTelemetry()
         return
       }
@@ -743,7 +1049,7 @@ export function openPeerStream(options: {
         window.clearTimeout(httpTimer)
         void httpPullLoop()
       }
-      if (tick) sendAlive(true)
+      if (tick || rtcLive) sendAlive(true)
       emitTelemetry()
     },
 

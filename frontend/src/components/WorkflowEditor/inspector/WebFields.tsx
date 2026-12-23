@@ -73,7 +73,7 @@ export function WebFields({
         </div>
       )}
 
-      {(step.type === 'web_click' || step.type === 'web_input' || step.type === 'web_wait' || step.type === 'web_extract' || step.type === 'web_select') && (
+      {(step.type === 'web_click' || step.type === 'web_input' || step.type === 'web_wait' || step.type === 'web_extract' || step.type === 'web_select' || step.type === 'web_upload_file' || step.type === 'web_download') && (
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-2">
             <button onClick={() => handlePickWebElement('selector')} disabled={!!busyTool} className="w-full af-btn-secondary border-[#c7d2fe] bg-[#eef2ff]/60 text-[#4338ca] hover:bg-[#e0e7ff] py-2 text-xs">
@@ -179,6 +179,44 @@ export function WebFields({
               {form.text('label', '选项文字 Label', '', { className: "af-input text-xs" })}
               {form.text('value', '或 Value')}
             </div>
+          )}
+          {step.type === 'web_upload_file' && (
+            <>
+              <label className="af-label">要上传的文件路径（每行一个，可为绝对路径或相对 data 目录）</label>
+              <textarea
+                className="af-input font-mono text-xs min-h-[72px]"
+                value={p.file_path ?? ''}
+                onChange={e => updateParam('file_path', e.target.value)}
+                placeholder={'C:\\Users\\me\\Documents\\report.pdf\n多个文件可每行填写一个路径'}
+              />
+              <div className="grid grid-cols-2 gap-2">
+                {form.number('timeout_ms', '超时（毫秒）', 10000, { min: 1000, step: 1000 })}
+              </div>
+              <label className="flex items-center gap-1.5 text-xs text-[#15803d] font-medium cursor-pointer">
+                {form.checkbox('within_current_card')}
+                限定当前循环卡片内（卡片循环内部推荐使用）
+              </label>
+            </>
+          )}
+          {step.type === 'web_download' && (
+            <>
+              <p className="text-[11px] text-[#71717a] leading-snug">
+                填写下载按钮选择器，或直接填写文件 URL；两者同时填写时优先点击按钮并等待浏览器下载。
+              </p>
+              {form.text('url', '直接下载 URL（选填）', '', { placeholder: 'https://example.com/export.xlsx' })}
+              <div className="grid grid-cols-2 gap-2">
+                {form.text('filename', '保存文件名（选填）', '', { placeholder: '留空使用站点文件名' })}
+                {form.text('save_dir', '保存目录（选填）', '', { placeholder: '默认 data/downloads' })}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {form.text('save_to', '文件路径存入变量', 'download_path')}
+                {form.number('timeout_ms', '超时（毫秒）', 30000, { min: 1000, step: 1000 })}
+              </div>
+              <label className="flex items-center gap-1.5 text-xs text-[#15803d] font-medium cursor-pointer">
+                {form.checkbox('within_current_card')}
+                限定当前循环卡片内（卡片循环内部推荐使用）
+              </label>
+            </>
           )}
           <details className="af-fold space-y-2.5">
             <summary>

@@ -295,14 +295,97 @@ func adminSecret() string {
 	return strings.TrimSpace(os.Getenv("RUNFOLD_ADMIN_SECRET"))
 }
 
+func trustedProxyHops() int {
+	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("RUNFOLD_TRUSTED_PROXY_HOPS")))
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); xff != "" {
-		return xff
-	}
+	peer := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
-		return host
+		peer = host
 	}
-	return r.RemoteAddr
+	hops := trustedProxyHops()
+	if hops <= 0 {
+		return peer
+	}
+	var chain []string
+	for _, item := range strings.Split(r.Header.Get("X-Forwarded-For"), ",") {
+		if s := strings.TrimSpace(item); s != "" {
+			chain = append(chain, s)
+		}
+	}
+	if len(chain) == 0 {
+		return peer
+	}
+	idx := len(chain) - hops
+	if idx < 0 {
+		idx = 0
+	}
+	return chain[idx]
+}
+
+func allowedOrigin(r *http.Request) string {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return ""
+	}
+	for _, item := range strings.Split(os.Getenv("RUNFOLD_RELAY_ALLOWED_ORIGINS"), ",") {
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(item), "/"), origin) {
+			return origin
+		}
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if scheme == "http" || scheme == "https" {
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return origin
+		}
+	}
+	if (scheme == "capacitor" || scheme == "ionic") && host == "localhost" {
+		return origin
+	}
+	return ""
+}
+
+func applyCORS(w http.ResponseWriter, r *http.Request) {
+	if origin := allowedOrigin(r); origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Add("Vary", "Origin")
+	}
+}
+
+type resolveRateLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+var resolveLimiter = &resolveRateLimiter{hits: make(map[string][]time.Time)}
+
+func (l *resolveRateLimiter) allow(ip string) bool {
+	maxHits := envInt("RUNFOLD_RESOLVE_RATE_LIMIT", 60)
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var kept []time.Time
+	for _, t := range l.hits[ip] {
+		if now.Sub(t) < time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= maxHits {
+		l.hits[ip] = kept
+		return false
+	}
+	l.hits[ip] = append(kept, now)
+	return true
 }
 
 func hashToken(tok string) string {
@@ -684,6 +767,9 @@ func (h *Hub) verifyOrBindDevice(deviceID, deviceName, suppliedToken, ip string,
 			}
 			return true, "", ""
 		}
+		if strings.TrimSpace(os.Getenv("RUNFOLD_ALLOW_LEGACY_DEVICE_BIND")) != "1" {
+			return false, "该设备凭证已失效，请联系管理员重新绑定", ""
+		}
 		issued := ""
 		if len(cleanTok) >= 24 {
 			meta.TokenHash = hashToken(cleanTok)
@@ -886,7 +972,6 @@ func checkSecret(r *http.Request) bool {
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -960,6 +1045,10 @@ func (h *Hub) handleResolve(w http.ResponseWriter, r *http.Request, target strin
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !resolveLimiter.allow(clientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"detail": "识别码查询过于频繁，请稍后重试"})
+		return
+	}
 	code := normalizeConnectCode(target)
 	h.mu.RLock()
 	var dev *ConnectedDevice
@@ -982,9 +1071,13 @@ func (h *Hub) handleResolve(w http.ResponseWriter, r *http.Request, target strin
 		writeJSON(w, http.StatusNotFound, map[string]string{"detail": "目标设备当前不在线或识别码无效"})
 		return
 	}
+	echoCode := ""
+	if code != "" {
+		echoCode = dev.connectCode
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device_id": dev.deviceID, "device_name": dev.deviceName, "device_kind": dev.deviceKind,
-		"connect_code": dev.connectCode, "logo": dev.logo, "color": dev.color,
+		"connect_code": echoCode, "logo": dev.logo, "color": dev.color,
 		"online": true, "base_path": "/d/" + url.PathEscape(dev.deviceID),
 	})
 }
@@ -1344,13 +1437,6 @@ var hopByHop = map[string]bool{
 }
 
 func (h *Hub) handleProxyHTTP(w http.ResponseWriter, r *http.Request, deviceID, subPath string) {
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
 	h.mu.RLock()
 	dev := h.devices[deviceID]
 	h.mu.RUnlock()
@@ -1371,11 +1457,7 @@ func (h *Hub) handleProxyHTTP(w http.ResponseWriter, r *http.Request, deviceID, 
 			headers[k] = vals[0]
 		}
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		headers["X-Forwarded-For"] = xff
-	} else {
-		headers["X-Forwarded-For"] = r.RemoteAddr
-	}
+	headers["X-Forwarded-For"] = clientIP(r)
 	targetPath := "/" + strings.TrimLeft(subPath, "/")
 	res, err := h.proxyToDevice(dev, r.Method, targetPath, r.URL.RawQuery, headers, body, proxyTimeout)
 	if err != nil {
@@ -1396,7 +1478,6 @@ func (h *Hub) handleProxyHTTP(w http.ResponseWriter, r *http.Request, deviceID, 
 		h.getUsage(deviceID).record(int64(len(body)), int64(len(outBytes)), 0)
 		h.usageDirty.Store(true)
 	}
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	for k, v := range res.Headers {
 		kl := strings.ToLower(k)
 		if !hopByHop[kl] && !strings.HasPrefix(kl, "access-control-") {
@@ -1773,11 +1854,19 @@ func (h *Hub) handleAdminBanDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	h.mu.Lock()
 	meta := h.deviceMeta[id]
+	if meta == nil && !req.Banned {
+		h.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": id, "banned": false})
+		return
+	}
 	if meta == nil {
-		meta = &DeviceMeta{DeviceID: id, Name: id, CreatedAt: time.Now().Unix()}
+		meta = &DeviceMeta{DeviceID: id, Name: id, CreatedAt: time.Now().Unix(), Banned: true}
 		h.deviceMeta[id] = meta
 	}
 	meta.Banned = req.Banned
+	if !req.Banned && meta.TokenHash == "" {
+		delete(h.deviceMeta, id)
+	}
 	h.saveDevicesMetaLocked()
 	dev := h.devices[id]
 	h.mu.Unlock()
@@ -1833,13 +1922,6 @@ func (h *Hub) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleRedeemLicense(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1955,8 +2037,50 @@ func (h *Hub) handleRedeemLicense(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Hub) requireDeviceAccess(w http.ResponseWriter, r *http.Request, deviceID string) bool {
+	if strings.TrimSpace(r.Header.Get("X-Runfold-Admin-Key")) != "" {
+		return requireAdmin(w, r)
+	}
+	if relaySecret != "" {
+		supplied := strings.TrimSpace(r.Header.Get("X-Runfold-Relay-Key"))
+		if supplied != "" && subtle.ConstantTimeCompare([]byte(supplied), []byte(relaySecret)) == 1 {
+			return true
+		}
+	}
+	h.mu.RLock()
+	meta := h.deviceMeta[deviceID]
+	expected := ""
+	if meta != nil {
+		expected = meta.TokenHash
+	}
+	h.mu.RUnlock()
+	suppliedTok := strings.TrimSpace(r.Header.Get("X-Runfold-Device-Token"))
+	if expected != "" && suppliedTok != "" &&
+		subtle.ConstantTimeCompare([]byte(hashToken(suppliedTok)), []byte(expected)) == 1 {
+		return true
+	}
+	if relaySecret == "" && adminSecret() == "" {
+		return true
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{"detail": "需要管理员密钥或设备凭证"})
+	return false
+}
+
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	applyCORS(w, r)
+	if r.Method == http.MethodOptions {
+		if allowedOrigin(r) != "" {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
+			reqHeaders := strings.TrimSpace(r.Header.Get("Access-Control-Request-Headers"))
+			if reqHeaders == "" {
+				reqHeaders = "*"
+			}
+			w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	switch {
 	case path == "/health":
 		h.mu.RLock()
@@ -2032,6 +2156,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(rest, "/")
 		if len(parts) == 2 && parts[1] == "license" {
 			id := parts[0]
+			if !h.requireDeviceAccess(w, r, id) {
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"device_id": id,
 				"license":   h.deviceLicense(id),
@@ -2041,6 +2168,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(parts) == 2 && parts[1] == "status" {
 			id := parts[0]
+			if !h.requireDeviceAccess(w, r, id) {
+				return
+			}
 			h.mu.RLock()
 			dev := h.devices[id]
 			h.mu.RUnlock()
@@ -2064,6 +2194,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(parts) == 2 && parts[1] == "metrics" {
 			id := parts[0]
+			if !h.requireDeviceAccess(w, r, id) {
+				return
+			}
 			h.mu.RLock()
 			_, online := h.devices[id]
 			h.mu.RUnlock()

@@ -183,20 +183,44 @@ export function MobileHostPanel({
                 </button>
               </div>
             )}
-            {host.hosting && typeof navigator.mediaDevices?.getDisplayMedia === 'function' && (
+            {host.hosting && host.screenCaptureAvailable && (
               <div className="flex items-center justify-between pt-2.5 border-t border-slate-100">
                 <span className="text-[11.5px] text-[#6e6e73]">
-                  {host.captureSource === 'screen' ? t('正在共享整机系统屏幕', 'Sharing full system screen') : t('当前：应用画面镜像', 'Mode: App canvas stream')}
+                  {host.captureSource === 'screen'
+                    ? t('正在共享整机系统屏幕', 'Sharing full system screen')
+                    : t('尚未开启屏幕共享，电脑仅看到状态画面', 'Screen sharing is off')}
                 </span>
-                {host.captureSource !== 'screen' && (
+                {host.captureSource === 'screen' ? (
+                  <button
+                    type="button"
+                    className="h-7 px-3 rounded-full bg-slate-100 text-slate-600 font-medium text-[11px]"
+                    onClick={() => void host.stopScreenCapture()}
+                  >
+                    {t('停止共享', 'Stop sharing')}
+                  </button>
+                ) : (
                   <button
                     type="button"
                     className="h-7 px-3 rounded-full bg-[#0071e3]/10 text-[#0071e3] font-medium text-[11px]"
                     onClick={() => void host.startScreenCapture()}
                   >
-                    {t('切换共享系统屏幕', 'Share full screen')}
+                    {t('开启屏幕共享', 'Share screen')}
                   </button>
                 )}
+              </div>
+            )}
+            {host.hosting && host.nativeCapture && host.nativeAccessibility === false && (
+              <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
+                <span className="text-[11.5px] text-amber-700">
+                  {t('需开启无障碍服务才能远程触控本机', 'Enable accessibility service for remote touch')}
+                </span>
+                <button
+                  type="button"
+                  className="h-7 px-3 rounded-full bg-amber-50 text-amber-700 font-medium text-[11px] shrink-0"
+                  onClick={() => void host.openAccessibilitySettings()}
+                >
+                  {t('去开启', 'Enable')}
+                </button>
               </div>
             )}
             {host.relayError && (

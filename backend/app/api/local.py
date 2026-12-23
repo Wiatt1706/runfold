@@ -3,6 +3,30 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_PROXY_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-runfold-relayed")
+
+
+def is_remote_peer(client_host: str, headers) -> bool:
+    return any(key in headers for key in _PROXY_HEADERS) or client_host not in _LOOPBACK_HOSTS
+
+
+def same_origin_headers(headers) -> bool:
+    """Reject browser requests from another origin while allowing native HTTP/WS clients."""
+    origin = (headers.get("origin") or "").strip()
+    if origin:
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
+        host = (headers.get("host") or "").strip().lower()
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.netloc.lower() != host:
+            return False
+    fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return False
+    return True
+
 
 def local_only(request: Request):
     # Require an actual same-origin loopback UI. A relay uses a loopback HTTP

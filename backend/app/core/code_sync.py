@@ -259,6 +259,21 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
     if t == "web_scroll":
         return [f"ctx.web.scroll(delta_y={int(p.get('delta_y', 600) or 600)}, selector={p.get('selector', '')!r})"]
 
+    if t == "web_upload_file":
+        return [
+            f"ctx.web.upload_file({p.get('selector', '')!r}, {p.get('file_path', '')!r}, "
+            f"timeout_ms={int(p.get('timeout_ms', 10000) or 10000)})"
+        ]
+
+    if t == "web_download":
+        var_name = p.get("save_to") or "download_path"
+        return [
+            f"ctx.vars[{var_name!r}] = ctx.web.download(selector={p.get('selector', '')!r}, "
+            f"url={p.get('url', '')!r}, filename={p.get('filename', '')!r}, "
+            f"save_dir={p.get('save_dir', '')!r}, "
+            f"timeout_ms={int(p.get('timeout_ms', 30000) or 30000)}).get('path', '')"
+        ]
+
     if t == "human_approval":
         var_name = p.get("save_to") or "client_feedback"
         on_rej = str(p.get("on_reject") or "").strip()
@@ -754,7 +769,7 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
     # Unwrap `.get('text', '')` on `ctx.approval.request(...).get(...)`
     if isinstance(call.func, ast.Attribute) and call.func.attr == "get" and isinstance(call.func.value, ast.Call):
         inner_chain = _attr_chain(call.func.value.func)
-        if inner_chain == ["ctx", "approval", "request"]:
+        if inner_chain in (["ctx", "approval", "request"], ["ctx", "web", "download"]):
             call = call.func.value
 
     chain = _attr_chain(call.func)
@@ -1075,6 +1090,24 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         dy = int(_arg_val(pos, kw, 0, "delta_y", 600) or 600)
         sel = str(_arg_val(pos, kw, 1, "selector", "") or "")
         return "web_scroll", f"网页滚动 ({dy}px)", {"delta_y": dy, "selector": sel}
+
+    if chain == ["ctx", "web", "upload_file"]:
+        sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
+        fp = str(_arg_val(pos, kw, 1, "file_path", "") or "")
+        tms = int(_arg_val(pos, kw, 2, "timeout_ms", 10000) or 10000)
+        return "web_upload_file", f"上传文件 {sel[:22]}", {"selector": sel, "file_path": fp, "timeout_ms": tms}
+
+    if chain == ["ctx", "web", "download"]:
+        sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
+        url = str(_arg_val(pos, kw, 1, "url", "") or "")
+        filename = str(_arg_val(pos, kw, 2, "filename", "") or "")
+        save_dir = str(_arg_val(pos, kw, 3, "save_dir", "") or "")
+        tms = int(_arg_val(pos, kw, 4, "timeout_ms", 30000) or 30000)
+        var = save_to or "download_path"
+        return "web_download", f"等待网页下载 → {var}", {
+            "selector": sel, "url": url, "filename": filename, "save_dir": save_dir,
+            "save_to": var, "timeout_ms": tms,
+        }
 
     # ---- ctx.approval / ctx.pool / ctx.http / ctx.ai / ctx.sleep / ctx.log / ctx.call_workflow ----
     if chain == ["ctx", "approval", "request"]:

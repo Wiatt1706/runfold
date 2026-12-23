@@ -2,6 +2,7 @@ from __future__ import annotations
 import itertools
 import os
 import random
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -40,6 +41,40 @@ EDGE_CANDIDATES = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
+
+
+def _resolve_local_upload_path(raw: str) -> Path:
+    text = os.path.expandvars(os.path.expanduser(str(raw or "").strip()))
+    path = Path(text)
+    if not path.is_absolute():
+        path = DATA_DIR / path
+    if not text or not path.is_file():
+        raise RuntimeError(f"上传文件不存在：{raw}")
+    return path.resolve()
+
+
+def _download_dir(raw: str = "") -> Path:
+    text = os.path.expandvars(os.path.expanduser(str(raw or "").strip()))
+    if not text:
+        return DATA_DIR / "downloads"
+    path = Path(text)
+    return path if path.is_absolute() else (DATA_DIR / path)
+
+
+def _safe_download_name(raw: str) -> str:
+    base = str(raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base).strip(". ")
+    return base[:180] or "download"
+
+
+def _unique_download_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for idx in range(1, 1000):
+        candidate = path.with_name(f"{path.stem} ({idx}){path.suffix}")
+        if not candidate.exists():
+            return candidate
+    return path
 
 
 def find_browser_exe(channel: str = "chrome") -> Optional[str]:
@@ -1765,6 +1800,162 @@ class WebSession:
         if label:
             return loc.select_option(label=label, timeout=timeout_ms)
         return loc.select_option(value=value, timeout=timeout_ms)
+
+    def upload_file(
+        self,
+        selector: str,
+        file_path: str,
+        timeout_ms: int = 10000,
+        parent_selector: str = "",
+        parent_index: Optional[int] = None,
+        parent_uid: str = "",
+        selector_candidates: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        page = self._ensure_page()
+        sel = str(selector or "").strip()
+        if not sel:
+            raise RuntimeError("上传文件：选择器为空")
+        lines = [ln.strip() for ln in str(file_path or "").replace("\r\n", "\n").splitlines() if ln.strip()]
+        if not lines:
+            raise RuntimeError("上传文件：未填写文件路径")
+        paths = [str(_resolve_local_upload_path(item)) for item in lines]
+        payload: Any = paths if len(paths) > 1 else paths[0]
+        candidates = [sel] + [c for c in (selector_candidates or []) if isinstance(c, str) and c.strip() and c != sel]
+        deadline = time.monotonic() + max(1000, int(timeout_ms)) / 1000.0
+        loc, label, _, used_sel = self._resolve_target(
+            page,
+            candidates,
+            parent_selector=parent_selector,
+            parent_index=parent_index,
+            deadline=deadline,
+            require_visible=False,
+            parent_uid=parent_uid,
+        )
+        if loc is None:
+            loc = self._locator(
+                page, used_sel or sel, parent_selector=parent_selector, parent_index=parent_index, parent_uid=parent_uid
+            )
+            try:
+                loc.wait_for(state="attached", timeout=timeout_ms)
+            except Exception:
+                pass
+        self.check_access()
+        try:
+            is_input = bool(loc.evaluate("el => el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file'"))
+        except Exception:
+            is_input = False
+        if is_input:
+            loc.set_input_files(payload, timeout=timeout_ms)
+        else:
+            nested = loc.locator("xpath=.//input[@type='file']")
+            nested_count = 0
+            try:
+                nested_count = nested.count()
+            except Exception:
+                nested_count = 0
+            if nested_count > 0:
+                nested.first.set_input_files(payload, timeout=timeout_ms)
+            else:
+                try:
+                    with page.expect_file_chooser(timeout=timeout_ms) as chooser_info:
+                        loc.click(timeout=min(timeout_ms, 15000))
+                    chooser_info.value.set_files(payload)
+                except Exception as exc:
+                    raise RuntimeError(f"无法触发文件选择：{str(exc).splitlines()[0][:160]}") from exc
+        return {
+            "selector": used_sel or sel,
+            "files": paths,
+            "count": len(paths),
+            "scope": label or "主页面",
+            "uploaded": True,
+        }
+
+    def download(
+        self,
+        selector: str = "",
+        url: str = "",
+        filename: str = "",
+        save_dir: str = "",
+        timeout_ms: int = 30000,
+        button: str = "left",
+        force: bool = False,
+        parent_selector: str = "",
+        parent_index: Optional[int] = None,
+        parent_uid: str = "",
+    ) -> dict[str, Any]:
+        page = self._ensure_page()
+        sel = str(selector or "").strip()
+        direct_url = str(url or "").strip()
+        if not sel and not direct_url:
+            raise RuntimeError("网页下载：请填写下载按钮选择器或直链 URL")
+        target_dir = _download_dir(save_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        self.check_access()
+        explicit = str(filename or "").strip()
+        if sel:
+            deadline = time.monotonic() + max(1000, int(timeout_ms)) / 1000.0
+            loc, _, _, _ = self._resolve_target(
+                page,
+                [sel],
+                parent_selector=parent_selector,
+                parent_index=parent_index,
+                deadline=deadline,
+                require_visible=True,
+                parent_uid=parent_uid,
+            )
+            if loc is None:
+                loc = self._locator(
+                    page, sel, parent_selector=parent_selector, parent_index=parent_index, parent_uid=parent_uid
+                )
+                loc.wait_for(state="visible", timeout=min(int(timeout_ms), 10000))
+            try:
+                with page.expect_download(timeout=timeout_ms) as dl_info:
+                    loc.click(button=button, force=force, timeout=min(int(timeout_ms), 15000))
+                download = dl_info.value
+            except Exception as exc:
+                raise RuntimeError(f"等待下载失败：{str(exc).splitlines()[0][:160]}") from exc
+            suggested = _safe_download_name(getattr(download, "suggested_filename", "") or explicit or "download")
+            dest_name = _safe_download_name(explicit) if explicit else suggested
+            dest = (target_dir / dest_name) if explicit else _unique_download_path(target_dir / dest_name)
+            try:
+                download.save_as(str(dest))
+            except Exception as exc:
+                raise RuntimeError(f"保存下载文件失败：{str(exc).splitlines()[0][:160]}") from exc
+            failure = None
+            try:
+                failure = download.failure()
+            except Exception:
+                failure = None
+            if failure:
+                raise RuntimeError(f"下载失败：{failure}")
+            return {
+                "path": str(dest),
+                "filename": dest.name,
+                "suggested_filename": suggested,
+                "size": dest.stat().st_size if dest.exists() else 0,
+                "source": "click",
+            }
+        try:
+            referer = str(getattr(page, "url", "") or "")
+            resp = page.request.get(direct_url, timeout=int(timeout_ms), headers={"Referer": referer} if referer else {})
+        except Exception as exc:
+            raise RuntimeError(f"下载请求失败：{str(exc).splitlines()[0][:160]}") from exc
+        if not resp.ok:
+            raise RuntimeError(f"下载链接返回状态码 {resp.status}")
+        guessed = explicit or Path(urlsplit(direct_url).path).name or "download"
+        dest_name = _safe_download_name(guessed)
+        dest = (target_dir / dest_name) if explicit else _unique_download_path(target_dir / dest_name)
+        try:
+            dest.write_bytes(resp.body())
+        except Exception as exc:
+            raise RuntimeError(f"保存下载文件失败：{str(exc).splitlines()[0][:160]}") from exc
+        return {
+            "path": str(dest),
+            "filename": dest.name,
+            "suggested_filename": dest_name,
+            "size": dest.stat().st_size,
+            "source": "url",
+        }
 
     def eval_js(self, script: str) -> Any:
         page = self._ensure_page()

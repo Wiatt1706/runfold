@@ -30,6 +30,7 @@ import {
 import { api, type ProposalKind, type WorkflowMetricsResult, type WorkflowOptimizeResult } from '../../api/client'
 import { useCodeSync } from './useCodeSync'
 import { createNewStep } from '../../constants/actions'
+import { APP_VERSION } from '../../constants/release'
 import type { ActiveRunInfo, StepExecState, Workflow, WorkflowDiagnosis, WorkflowStep } from '../../types'
 import { WorkflowAssistant } from './WorkflowAssistant'
 import { RunToolbar } from './RunToolbar'
@@ -790,7 +791,26 @@ export const WorkflowWorkbench: React.FC<Props> = ({
 
   const handleExportJson = () => {
     if (!draft) return
-    const blob = new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' })
+    const bundle = {
+      schema: 'runfold.workflow',
+      schema_version: 1,
+      exported_at: new Date().toISOString(),
+      app_version: APP_VERSION,
+      workflow: {
+        name: draft.name,
+        description: draft.description,
+        category: draft.category,
+        tags: draft.tags,
+        mode: draft.mode,
+        steps: draft.steps,
+        script_code: draft.script_code,
+        variables: draft.variables,
+        inputs: draft.inputs,
+        outputs: draft.outputs,
+        settings: draft.settings,
+      },
+    }
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -804,17 +824,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
     if (!file) return
     try {
       const parsed = JSON.parse(await file.text())
-      const created = await api.createWorkflow({
-        name: (parsed.name || file.name) + ' (导入)',
-        description: parsed.description || '',
-        category: parsed.category || '导入',
-        tags: parsed.tags || [],
-        mode: parsed.mode || 'steps',
-        steps: parsed.steps || [],
-        script_code: parsed.script_code || '',
-        variables: parsed.variables || {},
-        settings: parsed.settings,
-      })
+      const created = await api.importWorkflowBundle(parsed)
       await onRefresh()
       onSelect(created.id)
       onNotify(`已导入「${created.name}」`, 'success')

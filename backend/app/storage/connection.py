@@ -168,6 +168,7 @@ class StorageBackend:
                     variables_json TEXT DEFAULT '{}',
                     prevent_overlap INTEGER DEFAULT 1,
                     max_retries INTEGER DEFAULT 0,
+                    timezone TEXT DEFAULT '',
                     last_run_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -269,6 +270,24 @@ class StorageBackend:
                 CREATE TABLE IF NOT EXISTS global_config (
                     key TEXT PRIMARY KEY,
                     value_text TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ai_usage_daily (
+                    day TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(day, model)
+                );
+
+                CREATE TABLE IF NOT EXISTS ai_budget_alerts (
+                    month TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(month, level)
                 );
 
                 CREATE TABLE IF NOT EXISTS assistant_memories (

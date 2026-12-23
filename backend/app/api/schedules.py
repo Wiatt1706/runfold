@@ -13,6 +13,7 @@ router = APIRouter(prefix="/api/schedules", tags=["schedules"])
 class CronPreviewReq(BaseModel):
     cron_expr: str
     count: int = 5
+    timezone: str = ""
 
 
 def check_schedule(data: ScheduleCreate):
@@ -84,7 +85,7 @@ def delete_schedule(schedule_id: str):
 @router.post("/cron-preview")
 def cron_preview(req: CronPreviewReq):
     try:
-        times = preview_cron_times(req.cron_expr, count=min(10, max(1, req.count)))
+        times = preview_cron_times(req.cron_expr, count=min(10, max(1, req.count)), tz_name=req.timezone)
         return {"valid": True, "next_times": times}
     except Exception as e:
         return {"valid": False, "error": str(e), "next_times": []}

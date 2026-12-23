@@ -33,7 +33,7 @@ jobs:
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
-          node --test --test-concurrency=1 tests/runtime.test.mjs tests/stepTree.test.mjs tests/chatStream.test.mjs tests/wakeVoice.test.mjs
+          pnpm test
           node node_modules/typescript/bin/tsc --noEmit --noUnusedLocals --noUnusedParameters
           node node_modules/vite/bin/vite.js build
 
@@ -67,6 +67,26 @@ jobs:
           } finally {
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }
+
+  cloud-relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: cloud-relay/go-relay/go.mod
+          cache-dependency-path: cloud-relay/go-relay/go.sum
+
+      - name: Test Python Cloud Relay
+        working-directory: cloud-relay
+        run: python3 -m py_compile server.py
+
+      - name: Test Go Cloud Relay
+        working-directory: cloud-relay/go-relay
+        run: go test ./...
 
   rust-native-core:
     runs-on: windows-latest

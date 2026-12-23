@@ -41,7 +41,7 @@ public class ScreenSharePlugin extends Plugin {
         }
         Intent service = new Intent(getContext(), ScreenShareService.class)
                 .putExtra("projection", result.getData())
-                .putExtra("control", call.getBoolean("control", false) && RemoteTouchService.available());
+                .putExtra("control", call.getBoolean("control", false));
         try {
             if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(service);
             else getContext().startService(service);
@@ -90,6 +90,21 @@ public class ScreenSharePlugin extends Plugin {
                 service.session(call);
             } catch (RuntimeException ex) {
                 call.reject("Screen session error", ex);
+            }
+        });
+    }
+
+    @PluginMethod public void capture(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            ScreenShareService service = ScreenShareService.active;
+            if (service == null) {
+                call.reject("Screen sharing stopped");
+                return;
+            }
+            try {
+                service.capture(call);
+            } catch (RuntimeException ex) {
+                call.reject("Frame unavailable", ex);
             }
         });
     }

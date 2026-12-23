@@ -1,9 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RemoteCursorInfo } from '../../types'
+import { isCapacitorNative } from '../../runtime'
+import { t } from '../../locale'
 import { connectHostRelay, relayEndpoint, type HostRelayState } from './mobileHostRelay'
 
 const STORAGE_KEY = 'runfold_mobile_host_identity_v1'
 const TRUSTED_KEY = 'runfold_mobile_host_trusted_v1'
+
+interface NativeScreenShare {
+  start: (opts?: { control?: boolean }) => Promise<void>
+  stop: () => Promise<void>
+  status: () => Promise<{ sharing?: boolean; accessibility?: boolean; control?: boolean }>
+  capture: (opts: { edge: number; quality: number; session?: string; force?: boolean }) => Promise<{ jpeg?: string; width?: number; height?: number }>
+  session?: (opts: Record<string, any>) => Promise<any>
+  settings?: () => Promise<void>
+}
+
+function nativeScreenShare(): NativeScreenShare | null {
+  if (!isCapacitorNative()) return null
+  const plugin = (window as any).Capacitor?.Plugins?.ScreenShare
+  if (!plugin || typeof plugin.start !== 'function' || typeof plugin.capture !== 'function') return null
+  return plugin as NativeScreenShare
+}
 
 export interface MobileIdentity {
   deviceId: string
@@ -136,6 +154,13 @@ export function useMobileHost() {
   const [activeSessions, setActiveSessions] = useState(0)
   const [remoteCursors, setRemoteCursors] = useState<RemoteCursorInfo[]>([])
   const [captureSource, setCaptureSource] = useState<'app' | 'screen'>('app')
+  const [nativeAccessibility, setNativeAccessibility] = useState<boolean | null>(null)
+  const screenShareRef = useRef<NativeScreenShare | null>(nativeScreenShare())
+  const nativeCapture = Boolean(screenShareRef.current)
+  const captureSourceRef = useRef<'app' | 'screen'>('app')
+  const captureRequestRef = useRef(false)
+  const browserCanCapture = typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+  const screenCaptureAvailable = nativeCapture || browserCanCapture
 
   const identityRef = useRef(identity)
   identityRef.current = identity
@@ -175,6 +200,30 @@ export function useMobileHost() {
       if (now - v.ts > 4500) cursorsRef.current.delete(k)
     }
     setRemoteCursors(Array.from(cursorsRef.current.values()))
+  }, [])
+
+  const callNativeSession = useCallback((payload: Record<string, any>): Promise<any> => {
+    const native = screenShareRef.current
+    if (!native?.session) return Promise.resolve(null)
+    return native.session(payload).catch(() => null)
+  }, [])
+
+  const syncNativeStatus = useCallback(async () => {
+    const native = screenShareRef.current
+    if (!native?.status) return
+    try {
+      const state = await native.status()
+      const sharing = Boolean(state?.sharing)
+      captureSourceRef.current = sharing ? 'screen' : 'app'
+      setCaptureSource(sharing ? 'screen' : 'app')
+      setNativeAccessibility(Boolean(state?.accessibility))
+    } catch { /* The native service may be restarting. */ }
+  }, [])
+
+  const openAccessibilitySettings = useCallback(async () => {
+    const native = screenShareRef.current
+    if (!native?.settings) return
+    try { await native.settings() } catch { /* ignore */ }
   }, [])
 
   const approvePending = useCallback((pendingId: string, approve: boolean, opts?: { control?: boolean; permanent?: boolean }) => {
@@ -217,35 +266,83 @@ export function useMobileHost() {
       if (s.peer.binding === binding) {
         s.closed = true
         sessionsRef.current.delete(n)
+        void callNativeSession({ nonce: n, op: 'close' })
       }
     }
     setActiveSessions(sessionsRef.current.size)
-  }, [])
+  }, [callNativeSession])
 
   const startScreenCapture = useCallback(async () => {
+    if (captureRequestRef.current) return false
+    captureRequestRef.current = true
     try {
+      const native = screenShareRef.current
+      if (native) {
+        const state = native.status ? await native.status().catch(() => null) : null
+        if (!state?.sharing) await native.start({ control: true })
+        captureSourceRef.current = 'screen'
+        setCaptureSource('screen')
+        return true
+      }
       if (!navigator.mediaDevices?.getDisplayMedia) return false
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 15 }, audio: false })
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false })
       mediaStreamRef.current = stream
       const vid = document.createElement('video')
       vid.srcObject = stream
       vid.muted = true
       await vid.play()
       videoElRef.current = vid
+      captureSourceRef.current = 'screen'
       setCaptureSource('screen')
       stream.getVideoTracks()[0]?.addEventListener('ended', () => {
         mediaStreamRef.current = null
         videoElRef.current = null
+        captureSourceRef.current = 'app'
         setCaptureSource('app')
       })
       return true
     } catch {
+      captureSourceRef.current = 'app'
       setCaptureSource('app')
       return false
+    } finally {
+      captureRequestRef.current = false
     }
   }, [])
 
-  const renderMobileFrameJpeg = useCallback(async (maxEdge: number, quality: number): Promise<Uint8Array> => {
+  const stopScreenCapture = useCallback(async () => {
+    const native = screenShareRef.current
+    if (native?.stop) {
+      try { await native.stop() } catch { /* Already stopped. */ }
+    }
+    mediaStreamRef.current?.getTracks().forEach(track => track.stop())
+    mediaStreamRef.current = null
+    videoElRef.current = null
+    captureSourceRef.current = 'app'
+    setCaptureSource('app')
+  }, [])
+
+  const renderMobileFrameJpeg = useCallback(async (maxEdge: number, quality: number, sessionId = '', force = false): Promise<Uint8Array> => {
+    const native = screenShareRef.current
+    if (native && captureSourceRef.current === 'screen') {
+      try {
+        const frame = await native.capture({
+          edge: Math.round(maxEdge),
+          quality: Math.round(quality * 100),
+          session: sessionId,
+          force,
+        })
+        if (!frame?.jpeg) return new Uint8Array(0)
+        const bin = atob(frame.jpeg)
+        const out = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+        return out
+      } catch {
+        // The user may stop projection from the system notification.
+        captureSourceRef.current = 'app'
+        setCaptureSource('app')
+      }
+    }
     const canvas = document.createElement('canvas')
     const vid = videoElRef.current
     if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
@@ -277,6 +374,7 @@ export function useMobileHost() {
         ctx.font = `${Math.max(9, Math.round(w * 0.055))}px system-ui, sans-serif`
         ctx.fillText(`ID: ${id.connectCode}`, 12, Math.round(h * 0.29))
         ctx.fillText('Runfold Mobile Host · Live', 12, Math.round(h * 0.35))
+        ctx.fillText(t('请在手机端开启屏幕共享', 'Enable screen sharing on phone'), 12, Math.round(h * 0.41))
         // Draw active remote cursor dots on fallback frame too
         for (const c of cursorsRef.current.values()) {
           ctx.beginPath()
@@ -310,19 +408,10 @@ export function useMobileHost() {
       syncCursors()
     }
     if (!sess.peer.control) return
-    if (op === 'down') {
-      const px = Math.round(x * window.innerWidth)
-      const py = Math.round(y * window.innerHeight)
-      const el = document.elementFromPoint(px, py) as HTMLElement | null
-      if (el) {
-        el.focus?.()
-        el.click?.()
-      }
-    } else if (op === 'scroll') {
-      const dy = typeof data.delta === 'number' ? -data.delta : (Number(data.amount) || 0) * -40
-      window.scrollBy({ top: dy, behavior: 'auto' })
+    if (['down', 'up', 'scroll', 'key', 'chord'].includes(op)) {
+      void callNativeSession({ nonce: sess.nonce, op: 'input', input: { ...data, op } })
     }
-  }, [syncCursors])
+  }, [callNativeSession, syncCursors])
 
   const handleRelayedHttp = useCallback(async (msg: any): Promise<{ status: number; headers: Record<string, string>; body: Uint8Array }> => {
     const method = String(msg.method || 'GET').toUpperCase()
@@ -422,7 +511,8 @@ export function useMobileHost() {
     if (path === '/api/remote/challenge' && method === 'POST') {
       const nonce = randomHex(16)
       noncesRef.current.set(nonce, Date.now() + 45_000)
-      return jsonRes(200, { nonce, binding: reqBinding || trustedRef.current[0]?.binding || '', stream: true, stream_start: true, ice: false, resume: false })
+      const webrtc = Boolean(screenShareRef.current && captureSourceRef.current === 'screen')
+      return jsonRes(200, { nonce, binding: reqBinding || trustedRef.current[0]?.binding || '', stream: true, stream_start: true, ice: false, resume: false, ws: false, webrtc })
     }
 
     if ((path === '/api/remote/stream' || path === '/api/remote/stream/start') && method === 'POST') {
@@ -443,9 +533,35 @@ export function useMobileHost() {
         deriveAesKey(matched.key, nonce, 'frames', 'encrypt'),
         deriveAesKey(matched.key, nonce, 'inputs', 'decrypt'),
       ])
-      sessionsRef.current.set(nonce, { nonce, peer: matched, videoKey, inputKey, sent: 0, profile: 'thumb', paused: false, closed: false })
+      const session = { nonce, peer: matched, videoKey, inputKey, sent: 0, profile: 'thumb', paused: false, closed: false }
+      sessionsRef.current.set(nonce, session)
+      // Grants a native control slot keyed by the session nonce (used by touch input and WebRTC).
+      await callNativeSession({ nonce, op: 'open', control: matched.control })
       setActiveSessions(sessionsRef.current.size)
       return jsonRes(200, { proof: await hmacHex(matched.key, nonce, 'stream-ready') })
+    }
+
+    if (path === '/api/remote/offer' && method === 'POST') {
+      const body = JSON.parse(dec.decode(rawBody) || '{}')
+      const nonce = String(body.nonce || '')
+      const sdp = String(body.sdp || '')
+      const sess = sessionsRef.current.get(nonce)
+      if (!sess || sess.closed) return jsonRes(409, { detail: '会话已结束' })
+      const native = screenShareRef.current
+      if (!sdp || !native?.session) return jsonRes(503, { detail: '手机端不支持实时画面通道' })
+      if (captureSourceRef.current !== 'screen') return jsonRes(409, { detail: '手机端尚未开启屏幕共享' })
+      try {
+        const reply = await native.session({
+          nonce,
+          op: 'answer',
+          sdp,
+          servers: Array.isArray(body.servers) ? body.servers : [],
+        })
+        if (!reply?.sdp) return jsonRes(503, { detail: '画面通道协商失败' })
+        return jsonRes(200, { sdp: reply.sdp, control: sess.peer.control })
+      } catch (e: any) {
+        return jsonRes(503, { detail: e?.message || '画面通道协商失败' })
+      }
     }
 
     if (path === '/api/remote/close' && method === 'POST') {
@@ -455,6 +571,7 @@ export function useMobileHost() {
         sess.closed = true
         sessionsRef.current.delete(sess.nonce)
         cursorsRef.current.delete(sess.nonce)
+        void callNativeSession({ nonce: sess.nonce, op: 'close' })
         setActiveSessions(sessionsRef.current.size)
         syncCursors()
       }
@@ -468,11 +585,11 @@ export function useMobileHost() {
       sess.profile = body.profile || sess.profile
       sess.paused = Boolean(body.paused)
       const edges: Record<string, [number, number]> = {
-        micro: [220, 0.45], thumb: [360, 0.56], preview: [540, 0.65],
-        economy: [720, 0.68], balanced: [960, 0.74], clear: [1280, 0.8],
+        micro: [220, 0.5], thumb: [340, 0.55], preview: [480, 0.6],
+        economy: [640, 0.63], balanced: [800, 0.66], clear: [960, 0.7],
       }
       const [edge, q] = edges[sess.profile] || edges.thumb
-      const jpg = sess.paused ? new Uint8Array(0) : await renderMobileFrameJpeg(edge, q)
+      const jpg = sess.paused ? new Uint8Array(0) : await renderMobileFrameJpeg(edge, q, sess.nonce, sess.sent === 0)
       sess.sent += 1
       const iv = new Uint8Array(12)
       new DataView(iv.buffer).setUint32(8, sess.sent)
@@ -524,13 +641,28 @@ export function useMobileHost() {
     }
 
     return jsonRes(404, { detail: 'Not found' })
-  }, [dispatchMobileInput, renderMobileFrameJpeg, syncCursors, syncPendingState])
+  }, [callNativeSession, dispatchMobileInput, renderMobileFrameJpeg, syncCursors, syncPendingState])
 
   useEffect(() => {
     setRelay({ connected: false })
     if (!hosting) return
     return connectHostRelay(identity, handleRelayedHttp, setRelay)
   }, [hosting, identity, handleRelayedHttp])
+
+  useEffect(() => {
+    if (!hosting) {
+      if (captureSourceRef.current === 'screen') void stopScreenCapture()
+      return
+    }
+    if (nativeCapture && captureSourceRef.current !== 'screen') void startScreenCapture()
+  }, [hosting, nativeCapture, startScreenCapture, stopScreenCapture])
+
+  useEffect(() => {
+    if (!hosting || !nativeCapture) return
+    void syncNativeStatus()
+    const timer = window.setInterval(() => { void syncNativeStatus() }, 2500)
+    return () => window.clearInterval(timer)
+  }, [hosting, nativeCapture, syncNativeStatus])
 
   const publicBase = relayEndpoint(identity.relayUrl).replace(/^ws/, 'http').replace(/\/ws\/device$/, '')
   const publicShareUrl = publicBase ? `${publicBase}/d/${identity.deviceId}` : ''
@@ -550,7 +682,12 @@ export function useMobileHost() {
     activeSessions,
     remoteCursors,
     captureSource,
+    nativeCapture,
+    screenCaptureAvailable,
+    nativeAccessibility,
     startScreenCapture,
+    stopScreenCapture,
+    openAccessibilitySettings,
     publicShareUrl,
   }
 }

@@ -1615,6 +1615,29 @@ class WorkflowRunner(StepExecutor):
                     "step_states": handle.step_states,
                 },
             )
+            if status == "failed":
+                try:
+                    cfg = db.get_global_config()
+                    if getattr(cfg, "notify_on_run_failure", False) is True:
+                        stored = db.get_run(run_id, include_logs=False) or {}
+                        trigger_type = str(stored.get("trigger_type") or "") if isinstance(stored, dict) else ""
+                        if not trigger_type.startswith("schedule"):
+                            from app.core.notifications import send_webhook_notification
+                            send_webhook_notification(
+                                title=f"Runfold 流程执行失败：{workflow.name}",
+                                body=f"运行 {run_id} 失败：{str(err_msg or '未知错误')[:500]}",
+                                event="workflow_failed",
+                                extra={
+                                    "run_id": run_id,
+                                    "workflow_id": workflow.id,
+                                    "workflow_name": workflow.name,
+                                    "trigger_type": trigger_type,
+                                    "error": str(err_msg or "")[:500],
+                                },
+                                database=db,
+                            )
+                except Exception:
+                    pass
 
     @staticmethod
     def _resolve_unified_steps(workflow: Workflow) -> list[WorkflowStep]:
@@ -1740,7 +1763,7 @@ class WorkflowRunner(StepExecutor):
                 broadcaster.emit("assist_changed", {"run_id": handle.run_id})
 
     _RETRIGGERABLE_UI_TYPES = frozenset({
-        "web_click", "web_scroll", "window_activate", "mouse_click", "uia_click", "ocr_click", "image_click",
+        "web_click", "web_scroll", "web_download", "window_activate", "mouse_click", "uia_click", "ocr_click", "image_click",
     })
     _COMMIT_ACTION_WORDS = (
         "发送", "提交", "支付", "付款", "确认支付", "删除", "清空", "注销", "下单", "购买", "转账",
@@ -1837,7 +1860,7 @@ class WorkflowRunner(StepExecutor):
             except Exception:
                 return None
 
-        if step.type not in ("web_click", "web_input", "web_extract", "web_select"):
+        if step.type not in ("web_click", "web_input", "web_extract", "web_select", "web_upload_file", "web_download"):
             return None
         sel = str(p.get("selector") or "").strip()
         if not sel:
@@ -2180,7 +2203,7 @@ class WorkflowRunner(StepExecutor):
                         ai_tok_delta = max(0, ai_tok_after - ai_tok_before)
                         url_after_step = self._current_web_url(ctx)
                         ctx.web.check_access(
-                            flush=live_step.type in ("web_goto", "web_click", "web_input", "web_select", "web_scroll", "web_extract"),
+                            flush=live_step.type in ("web_goto", "web_click", "web_input", "web_select", "web_scroll", "web_extract", "web_upload_file", "web_download"),
                             stop_text=settings.web_stop_text,
                         )
                         self._check_screen(live_step, ctx, settings, handle)

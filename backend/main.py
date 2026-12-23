@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -40,6 +41,7 @@ from app.config import (
     TEMPLATES_DIR,
     THUMBNAILS_DIR,
 )
+from app.api.local import is_remote_peer, same_origin_headers
 from app.frontend import mount_frontend
 from app.core.hotkey_manager import hotkey_manager
 from app.core.input_engine import ensure_dpi_aware
@@ -145,69 +147,67 @@ app = FastAPI(
 )
 
 
+_REMOTE_FORBIDDEN_PATHS = frozenset({
+    "/api/vault/config", "/api/tools/tunnel/start", "/api/tools/tunnel/stop",
+    "/api/tools/tunnel/check", "/api/tools/relay/connect", "/api/tools/relay/disconnect",
+    "/api/tools/mobile-info",
+})
+_PUBLIC_API_PREFIXES = (
+    "/api/health", "/api/webhooks/", "/api/remote/pair-request", "/api/remote/pair-status/",
+)
+_CORS_ORIGIN_REGEX = r"^(?:https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?|(?:capacitor|ionic)://localhost)$"
+
+
+def _extra_allowed_origins() -> list[str]:
+    raw = os.environ.get("RUNFOLD_ALLOWED_ORIGINS", "")
+    return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+
+
 @app.middleware("http")
 async def lan_pin_guard(request: Request, call_next):
-    """Protect LAN & Public Tunnel (Cloudflare/FRP) API and sensitive media endpoints with PIN while keeping localhost & CORS preflight frictionless."""
+    """Protect API/media endpoints from cross-site localhost abuse and require PIN for LAN/tunnel access."""
     if request.method == "OPTIONS":
         return await call_next(request)
     path = request.url.path
-    is_protected = (
-        (path.startswith("/api/") and not path.startswith(("/api/health", "/api/webhooks/", "/api/remote/pair-request", "/api/remote/pair-status/")))
-        or path.startswith("/media/approvals/")
-        or path.startswith("/media/screenshots/")
+    is_api = path.startswith("/api/")
+    is_media = path.startswith("/media/")
+    if not (is_api or is_media):
+        return await call_next(request)
+
+    client_host = request.client.host if request.client else "127.0.0.1"
+    is_remote = is_remote_peer(client_host, request.headers)
+    if not is_remote:
+        if not same_origin_headers(request.headers):
+            return JSONResponse(status_code=403, content={"detail": "禁止跨站访问本机接口"})
+        return await call_next(request)
+
+    if is_api and path.startswith(_PUBLIC_API_PREFIXES):
+        return await call_next(request)
+
+    pin = (db.get_global_config().mobile_pin or "").strip()
+    if not pin:
+        return JSONResponse(status_code=403, content={"detail": "公网或局域网访问需要先在电脑端设置手机访问口令"})
+    norm_path = path.rstrip("/")
+    if norm_path in _REMOTE_FORBIDDEN_PATHS:
+        return JSONResponse(status_code=403, content={"detail": "请在电脑本机管理网络与配对设置"})
+    provided = request.headers.get("X-AutoForge-Pin") or request.query_params.get("pin") or ""
+    binding_hdr = (request.headers.get("X-Runfold-Binding") or "").strip()
+    trusted_remote = (
+        norm_path.startswith("/api/remote/")
+        and not norm_path.startswith("/api/remote/local")
+        and bool(binding_hdr)
+        and remote.access.has_binding(binding_hdr)
     )
-    if is_protected:
-        client_host = request.client.host if request.client else "127.0.0.1"
-        is_proxied_remote = any(k in request.headers for k in ("cf-connecting-ip", "x-forwarded-for", "x-runfold-relayed"))
-        is_remote = is_proxied_remote or (client_host not in ("127.0.0.1", "::1", "localhost", "testclient"))
-        if is_remote:
-            pin = (db.get_global_config().mobile_pin or "").strip()
-            if is_proxied_remote and not pin:
-                return JSONResponse(status_code=403, content={"detail":"公网访问需要先在电脑上设置手机口令"})
-            if path.rstrip("/") in {"/api/vault/config", "/api/tools/tunnel/start",
-                                    "/api/tools/tunnel/stop", "/api/tools/tunnel/check",
-                                    "/api/tools/relay/connect",
-                                    "/api/tools/relay/disconnect", "/api/tools/mobile-info"}:
-                return JSONResponse(status_code=403, content={"detail":"请在电脑本机管理网络与配对设置"})
-            norm_path = path.rstrip("/")
-            if not pin and (
-                norm_path in {
-                    "/api/workflows/plan",
-                    "/api/workflows/architect",
-                    "/api/workflows/architect/poll",
-                    "/api/workflows/abstract",
-                    "/api/workflows/transcribe",
-                    "/api/pools/ai-generate",
-                }
-                or norm_path.endswith("/optimize")
-                or (norm_path.startswith("/api/workflows/") and (
-                    {"versions", "proposals"} & set(norm_path.split("/")) or "version_id" in request.query_params
-                ))
-                or (norm_path.startswith("/api/pools/") and norm_path.endswith("/resolve"))
-                or norm_path.startswith("/api/tools/recorder/")
-                or (norm_path.startswith("/api/tools/skills") and request.method != "GET")
-                or norm_path == "/api/mcp"
-                or norm_path.startswith("/api/vault/memories")
-            ):
-                return JSONResponse(status_code=403, content={"detail": "请先在电脑端设置手机访问口令"})
-            if pin:
-                provided = request.headers.get("X-AutoForge-Pin") or request.query_params.get("pin") or ""
-                binding_hdr = (request.headers.get("X-Runfold-Binding") or "").strip()
-                trusted_remote = (
-                    path.startswith("/api/remote/")
-                    and not path.startswith("/api/remote/local")
-                    and bool(binding_hdr)
-                    and remote.access.has_binding(binding_hdr)
-                )
-                if provided != pin and not trusted_remote:
-                    return JSONResponse(status_code=401, content={"detail": "需要访问口令 (PIN)", "pin_required": True})
+    if not trusted_remote and not hmac.compare_digest(provided.encode(), pin.encode()):
+        return JSONResponse(status_code=401, content={"detail": "需要访问口令 (PIN)", "pin_required": True})
     return await call_next(request)
 
 
-# Register CORSMiddleware AFTER lan_pin_guard so it wraps outermost (even 401 responses carry CORS headers for Android APK!)
+# Register CORSMiddleware AFTER lan_pin_guard so it wraps outermost (even 401 responses carry CORS headers for the mobile app).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_extra_allowed_origins(),
+    allow_origin_regex=_CORS_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -268,13 +268,14 @@ def health():
 @app.websocket("/ws/events")
 async def ws_events(websocket: WebSocket):
     client_host = websocket.client.host if websocket.client else "127.0.0.1"
-    is_proxied_remote = bool(websocket.headers.get("cf-connecting-ip") or websocket.headers.get("x-forwarded-for"))
-    is_remote = is_proxied_remote or (client_host not in ("127.0.0.1", "::1", "localhost", "testclient"))
-    if is_remote:
-        pin = (db.get_global_config().mobile_pin or "").strip()
-        if (is_proxied_remote and not pin) or (pin and (websocket.query_params.get("pin") or "") != pin):
-            await websocket.close(code=4401)
-            return
+    is_remote = is_remote_peer(client_host, websocket.headers)
+    if not is_remote and not same_origin_headers(websocket.headers):
+        await websocket.close(code=4403)
+        return
+    pin = (db.get_global_config().mobile_pin or "").strip()
+    if is_remote and (not pin or not hmac.compare_digest((websocket.query_params.get("pin") or "").encode(), pin.encode())):
+        await websocket.close(code=4401)
+        return
     await websocket.accept()
     feed = None
     try:

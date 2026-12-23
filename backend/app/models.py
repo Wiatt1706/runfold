@@ -178,6 +178,7 @@ class ScheduleCreate(BaseModel):
     variables: dict[str, Any] = Field(default_factory=dict)
     prevent_overlap: bool = True
     max_retries: int = 0
+    timezone: str = Field(default="", max_length=64)
 
 
 class ScheduleUpdate(BaseModel):
@@ -192,6 +193,7 @@ class ScheduleUpdate(BaseModel):
     variables: Optional[dict[str, Any]] = None
     prevent_overlap: Optional[bool] = None
     max_retries: Optional[int] = None
+    timezone: Optional[str] = Field(default=None, max_length=64)
 
 
 class Schedule(ScheduleCreate):
@@ -218,6 +220,13 @@ class GlobalConfig(BaseModel):
     ai_model: str = "gpt-4o"
     ai_vision_model: str = "gpt-4o"
     ai_fast_model: str = ""  # Optional low-latency model for fast L2 intent routing & simple checks
+    ai_fallback_model: str = ""  # Optional fallback model used when the primary model call fails
+    # Global monthly AI guardrails (0 = unlimited). Costs use user-supplied per-million prices.
+    ai_monthly_token_budget: int = Field(default=0, ge=0, le=100_000_000)
+    ai_monthly_cost_budget: float = Field(default=0.0, ge=0, le=1_000_000)
+    ai_input_price_per_m: float = Field(default=0.0, ge=0, le=10_000)
+    ai_output_price_per_m: float = Field(default=0.0, ge=0, le=10_000)
+    ai_budget_alert_percent: int = Field(default=80, ge=0, le=100)
     ai_realtime_provider: Literal[
         "pragmatic",
         "hybrid_stream",
@@ -251,6 +260,7 @@ class GlobalConfig(BaseModel):
     cloudflare_tunnel_token: str = ""  # Optional Cloudflare named tunnel token
     notify_webhook_url: str = ""
     notify_webhook_type: Literal["generic", "bark", "feishu", "dingtalk", "wecom", "ntfy"] = "generic"
+    notify_on_run_failure: bool = False  # Push manual/webhook workflow failures through the global webhook
     # Multi-task Concurrency & Multi-user Cloud Relay Hub
     max_background_workers: int = 4
     cloud_relay_url: str = ""  # e.g. wss://relay.autoforge.app/ws/device

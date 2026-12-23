@@ -1,19 +1,30 @@
-name: Release Desktop (.exe) & Android (.apk)
+name: Release Track (Desktop .exe / Android .apk)
 
 on:
   push:
     tags:
       - "v*"
+      - "desktop-v*"
+      - "mobile-v*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version without leading v (e.g. 2.2.0)"
+      target:
+        description: "Release track: desktop, mobile, or all"
         required: true
-        default: "2.2.0"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - desktop
+          - mobile
+      version:
+        description: "Release version without leading v (e.g. 2.26.0)"
+        required: true
+        default: "2.26.0"
       notes:
         description: "Release changelog summary"
         required: false
-        default: "Runfold 双端正式发行版（Windows 安装包 + Android 移动工作台 APK）"
+        default: "Runfold 正式发行版"
 
 permissions:
   contents: write
@@ -28,23 +39,50 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      target: ${{ steps.meta.outputs.target }}
     steps:
       - id: meta
         shell: bash
+        env:
+          INPUT_TARGET: ${{ github.event.inputs.target }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            VER="${{ github.event.inputs.version }}"
+            TARGET="${INPUT_TARGET:-all}"
+            VER="${INPUT_VERSION:-}"
             VER="${VER#v}"
-            TAG="v${VER}"
+            case "$TARGET" in
+              desktop) TAG="desktop-v${VER}" ;;
+              mobile) TAG="mobile-v${VER}" ;;
+              *) TARGET="all"; TAG="v${VER}" ;;
+            esac
           else
             TAG="${GITHUB_REF_NAME}"
-            VER="${TAG#v}"
+            if [[ "$TAG" == desktop-v* ]]; then
+              TARGET="desktop"
+              VER="${TAG#desktop-v}"
+            elif [[ "$TAG" == mobile-v* ]]; then
+              TARGET="mobile"
+              VER="${TAG#mobile-v}"
+            elif [[ "$TAG" == v* ]]; then
+              TARGET="all"
+              VER="${TAG#v}"
+            else
+              echo "Unsupported release tag: $TAG" >&2
+              exit 1
+            fi
+          fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "target=${TARGET}" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: resolve-meta
+    if: needs.resolve-meta.outputs.target != 'mobile'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -67,11 +105,17 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Sync Release Version Metadata
+        env:
+          RELEASE_TARGET: ${{ needs.resolve-meta.outputs.target }}
+          RELEASE_VERSION: ${{ needs.resolve-meta.outputs.version }}
+        run: python scripts/sync_version.py --target "$env:RELEASE_TARGET" --version "$env:RELEASE_VERSION"
+
       - name: Build & Check Frontend SPA
         working-directory: frontend
         run: |
           pnpm install
-          node --test --test-concurrency=1 tests/runtime.test.mjs tests/stepTree.test.mjs tests/chatStream.test.mjs tests/wakeVoice.test.mjs
+          pnpm test
           node node_modules/typescript/bin/tsc --noEmit --noUnusedLocals --noUnusedParameters
           pnpm run build
 
@@ -115,6 +159,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           $env:AUTOFORGE_DATA_DIR = $tmp
           python -m unittest discover -s . -p "test_*.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+
+      - name: Run Backend verify_all E2E Suite
+        working-directory: backend
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "runfold-verify-data"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $env:AUTOFORGE_DATA_DIR = $tmp
+          python verify_all.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 
@@ -245,6 +300,7 @@ jobs:
 
   build-android:
     needs: resolve-meta
+    if: needs.resolve-meta.outputs.target != 'desktop'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -271,10 +327,17 @@ jobs:
       - name: Setup Gradle dependency cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Sync Release Version Metadata
+        env:
+          RELEASE_TARGET: ${{ needs.resolve-meta.outputs.target }}
+          RELEASE_VERSION: ${{ needs.resolve-meta.outputs.version }}
+        run: python3 scripts/sync_version.py --target "$RELEASE_TARGET" --version "$RELEASE_VERSION"
+
       - name: Build Frontend SPA
         working-directory: frontend
         run: |
           pnpm install
+          pnpm test
           pnpm run build
 
       - name: Install Capacitor & Prepare Hardened Android Project
@@ -357,7 +420,11 @@ jobs:
 
   publish-release:
     needs: [resolve-meta, build-windows, build-android]
+    if: ${{ always() && needs.resolve-meta.result == 'success' && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-manifest
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -365,41 +432,90 @@ jobs:
           fetch-depth: 0
 
       - name: Download Windows Installer
+        if: needs.resolve-meta.outputs.target != 'mobile'
         uses: actions/download-artifact@v4
         with:
           name: windows-installer
           path: release-assets
 
       - name: Download Android APK
+        if: needs.resolve-meta.outputs.target != 'desktop'
         uses: actions/download-artifact@v4
         with:
           name: android-apk
           path: release-assets
 
-      - name: Generate latest.json Update Manifest
+      - name: Generate latest.json Update Manifest (merge per-platform tracks)
         shell: bash
         env:
           VER: ${{ needs.resolve-meta.outputs.version }}
           TAG: ${{ needs.resolve-meta.outputs.tag }}
+          TARGET: ${{ needs.resolve-meta.outputs.target }}
           REPO: ${{ github.repository }}
           INPUT_NOTES: ${{ github.event.inputs.notes }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 - <<'PY'
-          import json, os, subprocess
+          import json, os, subprocess, urllib.request
           from datetime import datetime, timezone
           from pathlib import Path
 
           ver = os.environ["VER"]
           tag = os.environ["TAG"]
+          target = os.environ["TARGET"]
           repo = os.environ["REPO"]
           assets_dir = Path("release-assets")
+          now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-          win_name = f"Runfold-Setup-{ver}.exe"
-          apk_name = f"Runfold-Mobile-{ver}.apk"
-          win_sha = (assets_dir / "windows.sha256").read_text().strip()
-          win_size = int((assets_dir / "windows.size").read_text().strip() or "0")
-          apk_sha = (assets_dir / "android.sha256").read_text().strip()
-          apk_size = int((assets_dir / "android.size").read_text().strip() or "0")
+          def fetch_previous():
+              headers = {"User-Agent": "runfold-release", "Accept": "application/vnd.github+json"}
+              token = os.environ.get("GITHUB_TOKEN")
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              try:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=headers
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      releases = json.loads(resp.read().decode("utf-8"))
+                  for rel in releases:
+                      if rel.get("draft") or rel.get("prerelease"):
+                          continue
+                      for asset in rel.get("assets") or []:
+                          if asset.get("name") != "latest.json":
+                              continue
+                          url = asset.get("url") or asset.get("browser_download_url")
+                          if not url:
+                              continue
+                          h = dict(headers)
+                          h["Accept"] = "application/octet-stream"
+                          try:
+                              with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=15) as r2:
+                                  return json.loads(r2.read().decode("utf-8"))
+                          except Exception:
+                              alt = asset.get("browser_download_url")
+                              if alt and alt != url:
+                                  with urllib.request.urlopen(urllib.request.Request(alt, headers={"User-Agent": "runfold-release"}), timeout=15) as r2:
+                                      return json.loads(r2.read().decode("utf-8"))
+              except Exception as exc:
+                  print(f"Previous manifest unavailable, starting fresh: {exc}")
+              return {}
+
+          def previous_section(prev, name, legacy_key):
+              sec = prev.get(name)
+              if isinstance(sec, dict) and sec.get("version"):
+                  return dict(sec)
+              legacy_assets = prev.get(legacy_key)
+              prev_ver = str(prev.get("version") or "").lstrip("vV")
+              if isinstance(legacy_assets, dict) and legacy_assets.get("filename") and prev_ver:
+                  return {
+                      "version": prev_ver,
+                      "tag": str(prev.get("tag") or ""),
+                      "released_at": str(prev.get("released_at") or ""),
+                      "notes": str(prev.get("notes") or ""),
+                      legacy_key: legacy_assets,
+                  }
+              return {}
 
           notes = (os.environ.get("INPUT_NOTES") or "").strip()
           if not notes:
@@ -410,26 +526,57 @@ jobs:
               except Exception:
                   notes = ""
           if not notes:
-              notes = f"Runfold v{ver} 双端正式发布（Windows 安装包 + Android 移动工作台 APK）。"
+              notes = f"Runfold v{ver} 正式发布。"
 
+          prev = fetch_previous()
+          desktop = previous_section(prev, "desktop", "windows")
+          mobile = previous_section(prev, "mobile", "android")
+
+          if target in ("desktop", "all"):
+              win_name = f"Runfold-Setup-{ver}.exe"
+              desktop = {
+                  "version": ver,
+                  "tag": tag,
+                  "released_at": now,
+                  "notes": notes,
+                  "windows": {
+                      "filename": win_name,
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{win_name}",
+                      "sha256": (assets_dir / "windows.sha256").read_text().strip(),
+                      "size_bytes": int((assets_dir / "windows.size").read_text().strip() or "0"),
+                  },
+              }
+
+          if target in ("mobile", "all"):
+              apk_name = f"Runfold-Mobile-{ver}.apk"
+              mobile = {
+                  "version": ver,
+                  "tag": tag,
+                  "released_at": now,
+                  "notes": notes,
+                  "android": {
+                      "filename": apk_name,
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+                      "sha256": (assets_dir / "android.sha256").read_text().strip(),
+                      "size_bytes": int((assets_dir / "android.size").read_text().strip() or "0"),
+                  },
+              }
+
+          desktop_version = str(desktop.get("version") or "")
+          mobile_version = str(mobile.get("version") or "")
           manifest = {
-              "version": ver,
-              "tag": tag,
-              "released_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "schema": 2,
+              "version": desktop_version or mobile_version or ver,
+              "tag": desktop.get("tag") or mobile.get("tag") or tag,
+              "released_at": now,
               "notes": notes,
               "mandatory": False,
-              "windows": {
-                  "filename": win_name,
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{win_name}",
-                  "sha256": win_sha,
-                  "size_bytes": win_size,
-              },
-              "android": {
-                  "filename": apk_name,
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
-                  "sha256": apk_sha,
-                  "size_bytes": apk_size,
-              },
+              "release_page": f"https://github.com/{repo}/releases",
+              "desktop": desktop,
+              "mobile": mobile,
+              # Legacy top-level fields mirror the desktop track for older clients.
+              "windows": desktop.get("windows") or {},
+              "android": mobile.get("android") or {},
           }
           (assets_dir / "latest.json").write_text(
               json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -438,6 +585,21 @@ jobs:
           print(json.dumps(manifest, ensure_ascii=False, indent=2))
           PY
 
+      - name: Stage Release Assets
+        shell: bash
+        env:
+          TARGET: ${{ needs.resolve-meta.outputs.target }}
+        run: |
+          mkdir -p release-assets/upload
+          cp release-assets/latest.json release-assets/upload/
+          if [ "$TARGET" != "mobile" ]; then
+            cp release-assets/Runfold-Setup-*.exe release-assets/upload/
+          fi
+          if [ "$TARGET" != "desktop" ]; then
+            cp release-assets/Runfold-Mobile-*.apk release-assets/upload/
+          fi
+          ls -lh release-assets/upload
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -445,6 +607,4 @@ jobs:
           name: Runfold ${{ needs.resolve-meta.outputs.tag }}
           body_path: release-assets/RELEASE_NOTES.md
           files: |
-            release-assets/Runfold-Setup-*.exe
-            release-assets/Runfold-Mobile-*.apk
-            release-assets/latest.json
+            release-assets/upload/*

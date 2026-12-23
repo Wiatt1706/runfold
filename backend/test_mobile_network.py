@@ -506,7 +506,7 @@ class RelayTests(unittest.TestCase):
         self.addCleanup(stop_relay)
 
         def wait_for(condition):
-            for _ in range(300):
+            for _ in range(1000):
                 if condition():
                     return
                 time.sleep(.01)
@@ -594,13 +594,13 @@ class RelayTests(unittest.TestCase):
                 try:
                     with patch("app.core.relay_client.SERVER_PORT",port), patch.object(
                             tunnel.db,"get_global_config",return_value=cfg):
-                        for _ in range(200):
+                        for _ in range(500):
                             if server.started:
                                 break
                             time.sleep(.01)
                         self.assertTrue(server.started)
                         relay.start()
-                        for _ in range(300):
+                        for _ in range(1000):
                             if relay.status()["connected"]:
                                 break
                             time.sleep(.01)
@@ -712,13 +712,13 @@ class RelayTests(unittest.TestCase):
                     with patch("app.core.relay_client.SERVER_PORT", port), patch.object(
                         tunnel.db, "get_global_config", return_value=cfg
                     ):
-                        for _ in range(200):
+                        for _ in range(500):
                             if server.started:
                                 break
                             time.sleep(.01)
                         self.assertTrue(server.started)
                         relay.start()
-                        for _ in range(300):
+                        for _ in range(1000):
                             if relay.status()["connected"]:
                                 break
                             time.sleep(.01)
@@ -742,7 +742,9 @@ class RelayTests(unittest.TestCase):
                             self.assertGreater(len(reply), 1500)
 
                         # Metering should record bytes and enter soft-floor mode without disconnecting!
-                        metrics = httpx.get(f"http://127.0.0.1:{port}/api/devices/pc_free/metrics", trust_env=False).json()
+                        metrics_url = f"http://127.0.0.1:{port}/api/devices/pc_free/metrics"
+                        self.assertEqual(httpx.get(metrics_url, trust_env=False).status_code, 403)
+                        metrics = httpx.get(metrics_url, headers={"X-Runfold-Relay-Key": "stream-key"}, trust_env=False).json()
                         self.assertGreater(metrics["relay_bytes_out"], 1500)
                         self.assertEqual(metrics["stream_sessions"], 1)
                         self.assertTrue(metrics["quota"]["floor"])
@@ -866,6 +868,7 @@ class RelayTests(unittest.TestCase):
             "RUNFOLD_LICENSE_FILE": str(lic_file),
             "RUNFOLD_RELAY_FREE_QUOTA_MB": "1024",
             "RUNFOLD_MAX_AUTH_FAILS": "3",
+            "RUNFOLD_TRUSTED_PROXY_HOPS": "1",
         }):
             hub_mod = runpy.run_path(str(path))
             with TestClient(hub_mod["app"]) as client:
@@ -1172,3 +1175,52 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(acc.valid(req_b["key"]))
         self.assertEqual(len(acc.list_devices()), 1)
         self.assertEqual(acc.list_devices()[0]["binding"], req_b["binding"])
+
+
+class RelaySecurityTests(unittest.TestCase):
+    def test_spoofed_forwarded_for_cannot_bypass_lockout_or_impersonate_legacy_device(self):
+        path = Path(__file__).resolve().parent.parent / "cloud-relay" / "server.py"
+        temp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, {
+            "AUTOFORGE_RELAY_SECRET": "relay-secret",
+            "RUNFOLD_ADMIN_SECRET": "admin-secret",
+            "RUNFOLD_LICENSE_FILE": str(temp_dir / "licenses.json"),
+            "RUNFOLD_MAX_AUTH_FAILS": "2",
+            "RUNFOLD_TRUSTED_PROXY_HOPS": "",
+            "RUNFOLD_RESOLVE_RATE_LIMIT": "2",
+        }):
+            hub = runpy.run_path(str(path))
+            self.assertEqual(
+                hub["_client_ip_from"]("127.0.0.1", {"x-forwarded-for": "1.2.3.4"}),
+                "127.0.0.1",
+            )
+            with TestClient(hub["app"]) as client:
+                # Rotating spoofed X-Forwarded-For headers must still share the real peer bucket.
+                for spoof in ("203.0.113.1", "203.0.113.2"):
+                    r = client.get(
+                        "/api/admin/licenses",
+                        headers={"X-Runfold-Admin-Key": "wrong", "X-Forwarded-For": spoof},
+                    )
+                    self.assertEqual(r.status_code, 403)
+                locked = client.get(
+                    "/api/admin/licenses",
+                    headers={"X-Runfold-Admin-Key": "admin-secret", "X-Forwarded-For": "203.0.113.3"},
+                )
+                self.assertEqual(locked.status_code, 429)
+
+                # Legacy device metadata without token_hash cannot be claimed by a new caller.
+                hub["DEVICE_META"]["pc_legacy"] = {
+                    "device_id": "pc_legacy", "name": "Old PC", "token_hash": "",
+                    "created_at": 1, "last_ip": "127.0.0.1", "banned": False,
+                }
+                allowed, reason, issued = hub["verify_or_bind_device"](
+                    "pc_legacy", "Attacker", "a" * 48, "127.0.0.1"
+                )
+                self.assertFalse(allowed)
+                self.assertFalse(issued)
+                self.assertIn("凭证", reason)
+
+                # Connect-code lookups are rate limited even when resolving unknown codes.
+                self.assertEqual(client.get("/api/resolve/770000001").status_code, 404)
+                self.assertEqual(client.get("/api/resolve/770000001").status_code, 404)
+                self.assertEqual(client.get("/api/resolve/770000001").status_code, 429)

@@ -190,7 +190,7 @@ export function SchedulerView({ schedules, workflows, onRefresh, onNotify }: Pro
               </div>
               <div className="schedule-rule">
                 <div title={s.cron_expr || ''}>{rule(s)}</div>
-                <small>{modes[s.trigger_type]}{s.prevent_overlap && t(' · 防重叠',' · Skip overlaps')}</small>
+                <small>{modes[s.trigger_type]}{s.timezone && ' · ' + s.timezone}{s.prevent_overlap && t(' · 防重叠',' · Skip overlaps')}{s.max_retries > 0 && t(` · 重试 ${s.max_retries} 次`, ` · ${s.max_retries} retries`)}</small>
               </div>
               <div className="schedule-next">
                 {s.enabled && s.next_run_at ? <strong className="next-run" title={filters.active}><span className="next-label">{t('下次执行 ','Next run ')}</span>{s.next_run_at}</strong> :
@@ -223,7 +223,7 @@ export function SchedulerView({ schedules, workflows, onRefresh, onNotify }: Pro
         </>}
       </div>
       <div className="ops-bottom bar"><small className="tools"><Clock3 size={14}/>
-        {t('按工作台电脑的本地时间执行，请保持开机。','Schedules use the host PC’s local time. Keep it awake.')}
+        {t('默认按工作台电脑本地时间执行，可为每个计划指定时区；请保持开机。','Schedules default to the host PC’s local time and support a per-schedule timezone. Keep it awake.')}
       </small>
         <div className="tools">
           {filtered && !!visible.length && <button className="ghost" onClick={reset}>{t('清除筛选','Clear filters')}</button>}
@@ -281,7 +281,7 @@ function ScheduleHistory({ schedule, close }: { schedule: Schedule; close: () =>
     <div className="ops-section bar">
       <div className="min-w-0 flex-1">
         <strong className="block truncate" title={schedule.name}>{schedule.name}</strong>
-        <small>{t('最近 20 次触发 · 本地时间', 'Latest 20 triggers · Local time')}</small>
+        <small>{t('最近 20 次触发', 'Latest 20 triggers')} · {schedule.timezone || t('本地时间', 'Local time')}</small>
       </div>
       <Refresh busy={loading} onClick={() => { setRows(undefined); setError(''); refresh(n => n + 1) }}/>
     </div>
@@ -297,6 +297,7 @@ function ScheduleHistory({ schedule, close }: { schedule: Schedule; close: () =>
               {t('计划时间', 'Scheduled')} · {new Date(row.scheduled_for).toLocaleString(t('zh-CN', 'en-US'))}
             </time>
             <div className="tools">
+              {!!row.retry_count && <span className="badge warn">{t(`重试 ${row.retry_count} 次`, `Retry ${row.retry_count}`)}</span>}
               {!!(row.version_id || row.version_number) && <span className="badge info">{versionLabel(row)}</span>}
               <span className={'badge ' + outcome.tone}>{outcome.label}</span>
             </div>
@@ -366,6 +367,8 @@ function ScheduleForm({
   const [unit, setUnit] = useState(value?.interval_seconds ? 1 : 60)
   const [once, setOnce] = useState(value?.run_at?.replace(' ', 'T') || '')
   const [overlap, setOverlap] = useState(value?.prevent_overlap ?? true)
+  const [timezone, setTimezone] = useState(value?.timezone || '')
+  const [retries, setRetries] = useState(value?.max_retries ?? 0)
   const [vars, setVars] = useState(JSON.stringify(value?.variables || {}, null, 2))
   const [error, setError] = useState('')
   const [preview, setPreview] = useState<{ expr: string; next_times: string[]; valid: boolean }>()
@@ -382,7 +385,7 @@ function ScheduleForm({
     setPreview(undefined)
     const timer = setTimeout(async () => {
       try {
-        const data = await api.cronPreview(cron, 5)
+        const data = await api.cronPreview(cron, 5, timezone.trim())
         if (valid) setPreview({ ...data, expr: cron })
       } catch {
         if (valid) setPreview({ expr: cron, valid: false, next_times: [] })
@@ -392,7 +395,7 @@ function ScheduleForm({
       valid = false
       clearTimeout(timer)
     }
-  }, [cron, mode])
+  }, [cron, mode, timezone])
   const pattern = weekly(cron)
   const ready = mode !== 'cron' || (preview?.valid && preview.expr === cron)
   return (
@@ -419,6 +422,8 @@ function ScheduleForm({
           trigger_type: mode,
           variables,
           prevent_overlap: overlap,
+          max_retries: Math.max(0, Math.min(5, Math.floor(retries || 0))),
+          timezone: timezone.trim(),
           cron_expr: mode === 'cron' ? cron.trim() : null,
           interval_seconds: mode === 'interval' ? interval * unit : null,
           run_at: mode === 'once' ? once : null,
@@ -518,7 +523,7 @@ function ScheduleForm({
             <input required value={cron} onChange={(e) => setCron(e.target.value)} />
           </label>
           <div className={'note ' + (preview && !ready ? 'bad' : 'info')}>
-            <strong>{t('未来 5 次执行', 'Next 5 runs')}</strong>
+            <strong>{t('未来 5 次执行', 'Next 5 runs')}{timezone.trim() && ' · ' + timezone.trim()}</strong>
             <div className="time-preview">
               {!preview
                 ? '…'
@@ -550,10 +555,21 @@ function ScheduleForm({
           </label>
         </div>
       )}
-      <label className="tools">
-        <input type="checkbox" checked={overlap} onChange={(e) => setOverlap(e.target.checked)} />
-        {t('流程仍在运行时跳过本次执行', 'Skip if the workflow is already running')}
+      <label className="field">
+        {t('时区（可选，IANA 名称，例如 Asia/Shanghai）', 'Timezone (optional IANA name, e.g. Asia/Shanghai)')}
+        <input value={timezone} placeholder="Asia/Shanghai" onChange={(e) => setTimezone(e.target.value)} />
       </label>
+      <div className="two">
+        <label className="tools">
+          <input type="checkbox" checked={overlap} onChange={(e) => setOverlap(e.target.checked)} />
+          {t('流程仍在运行时跳过本次执行', 'Skip if the workflow is already running')}
+        </label>
+        <label className="field">
+          {t('失败自动重试次数（0–5）', 'Automatic retries on failure (0–5)')}
+          <input type="number" min={0} max={5} step={1} value={retries}
+            onChange={(e) => setRetries(Math.max(0, Math.min(5, Number(e.target.value) || 0)))} />
+        </label>
+      </div>
       <details>
         <summary>{t('运行变量', 'Run variables')} · JSON</summary>
         <textarea className="wide font-mono" rows={5} value={vars} onChange={(e) => setVars(e.target.value)} />

@@ -9,7 +9,7 @@ cd cloud-relay
 docker compose up -d --build
 ```
 
-配合 Nginx 反向代理开启 HTTPS/WSS（推荐绑定域名如 `relay.yourdomain.com`）：
+配合 Nginx 反向代理开启 HTTPS/WSS（推荐绑定域名如 `relay.yourdomain.com`）。反向代理后请在容器环境中设置 `RUNFOLD_TRUSTED_PROXY_HOPS=1`（多级代理按实际层数配置），中继才会采信 `X-Forwarded-For` 中的客户端 IP；升级旧版中继后，缺少 `token_hash` 的历史设备记录默认会被拒绝绑定，如确需迁移期兼容可临时设置 `RUNFOLD_ALLOW_LEGACY_DEVICE_BIND=1`：
 
 ```nginx
 server {

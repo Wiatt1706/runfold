@@ -20,6 +20,7 @@ services:
       - RUNFOLD_UNLIMITED_DEVICES=${RUNFOLD_UNLIMITED_DEVICES:-}
       - RUNFOLD_ADMIN_SECRET=${RUNFOLD_ADMIN_SECRET:-}
       - RUNFOLD_LICENSE_FILE=/data/licenses.json
+      - RUNFOLD_TRUSTED_PROXY_HOPS=1
       - AUTOFORGE_PROXY_TIMEOUT=35
     volumes:
       - relay_data:/data

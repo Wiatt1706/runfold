@@ -14,6 +14,9 @@ import org.webrtc.*;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class ScreenShareService extends Service {
@@ -29,6 +32,13 @@ public final class ScreenShareService extends Service {
     private SurfaceTextureHelper texture;
     private ScreenCapturerAndroid capturer;
     private final AtomicReference<PluginCall> snapshot = new AtomicReference<>();
+    private final Object frameLock = new Object();
+    private final HashMap<String, Long> frameSignatures = new HashMap<>();
+    private I420Buffer latestFrame;
+    private long latestHash;
+    private long lastRequestAt;
+    private long lastStoredAt;
+    private ExecutorService encodePool;
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -66,10 +76,15 @@ public final class ScreenShareService extends Service {
             capturer.initialize(texture, getApplicationContext(), source.getCapturerObserver());
             track = factory.createVideoTrack("screen", source);
             track.addSink(this::onFrame);
+            encodePool = Executors.newSingleThreadExecutor();
             resize(true);
             active = this;
         } catch (RuntimeException | LinkageError e) {
             android.util.Log.e("Runfold", "Screen capture failed", e);
+            if (encodePool != null) {
+                encodePool.shutdownNow();
+                encodePool = null;
+            }
             stopSelf();
         }
         return START_NOT_STICKY;
@@ -110,6 +125,10 @@ public final class ScreenShareService extends Service {
                 peers.remove(id);
                 peer.close();
             }
+            synchronized (frameLock) { frameSignatures.remove(id); }
+        } else if (op.equals("frame")) {
+            capture(call);
+            return;
         } else if (peer == null) {
             call.reject("Unknown session");
             return;
@@ -120,42 +139,183 @@ public final class ScreenShareService extends Service {
             peer.close();
         } else if (op.equals("input")) {
             if (call.getObject("input") != null) RemoteTouchService.accept(id, call.getObject("input"));
-        } else if (op.equals("frame")) {
-            if (!snapshot.compareAndSet(null, call)) { call.resolve(); return; }
-            main.postDelayed(() -> { if (snapshot.compareAndSet(call, null)) call.resolve(); }, 650);
-            return;
         }
         call.resolve();
     }
 
-    // JPEG is only needed for the legacy HTTPS fallback. WebRTC frames stay on the GPU.
-    private void onFrame(VideoFrame frame) {
-        PluginCall call = snapshot.getAndSet(null);
-        if (call == null) return;
-        VideoFrame.Buffer raw = frame.getBuffer();
-        int edge = Math.min(1080, Math.max(240, call.getInt("edge", 720)));
-        float scale = Math.min(1f, (float) edge / Math.max(raw.getWidth(), raw.getHeight()));
-        int w = Math.round(raw.getWidth() * scale) & ~1, h = Math.round(raw.getHeight() * scale) & ~1;
-        VideoFrame.Buffer small = raw.cropAndScale(0, 0, raw.getWidth(), raw.getHeight(), w, h);
-        VideoFrame.I420Buffer yuv = small.toI420();
+    private static int clamp(int value, int low, int high) {
+        return Math.max(low, Math.min(high, value));
+    }
+
+    private static JSObject emptyFrame() {
+        JSObject result = new JSObject();
+        result.put("jpeg", "");
+        return result;
+    }
+
+    // Pull-based JPEG snapshot of the real device screen for relay/HTTPS sessions.
+    void capture(PluginCall call) {
+        lastRequestAt = SystemClock.uptimeMillis();
+        int edge = clamp(call.getInt("edge", 720), 160, 1440);
+        int quality = clamp(call.getInt("quality", 65), 20, 95);
+        String session = call.getString("session", "");
+        boolean force = call.getBoolean("force", false);
+        I420Buffer frame = null;
+        boolean duplicate = false;
+        synchronized (frameLock) {
+            if (latestFrame != null) {
+                if (!session.isEmpty()) {
+                    long signature = latestHash * 1000003L ^ (((long) edge) << 20) ^ quality;
+                    Long previous = frameSignatures.get(session);
+                    if (!force && previous != null && previous == signature) duplicate = true;
+                    else frameSignatures.put(session, signature);
+                }
+                if (!duplicate) {
+                    frame = latestFrame;
+                    frame.retain();
+                }
+            }
+        }
+        if (duplicate) {
+            call.resolve(emptyFrame());
+            return;
+        }
+        if (frame != null) {
+            submitEncode(call, frame, edge, quality);
+            return;
+        }
+        if (!snapshot.compareAndSet(null, call)) {
+            call.resolve(emptyFrame());
+            return;
+        }
+        main.postDelayed(() -> {
+            if (snapshot.compareAndSet(call, null)) call.resolve(emptyFrame());
+        }, 900);
+    }
+
+    private void submitEncode(PluginCall call, I420Buffer frame, int edge, int quality) {
+        ExecutorService pool = encodePool;
+        if (pool == null) {
+            frame.release();
+            call.resolve(emptyFrame());
+            return;
+        }
         try {
-            ByteBuffer nv = ByteBuffer.allocateDirect(w * h * 3 / 2);
-            YuvHelper.I420ToNV12(yuv.getDataY(), yuv.getStrideY(), yuv.getDataV(), yuv.getStrideV(),
-                    yuv.getDataU(), yuv.getStrideU(), nv, w, h);
-            byte[] data = new byte[nv.capacity()];
-            nv.rewind();
-            nv.get(data);
+            pool.execute(() -> {
+                try {
+                    call.resolve(encodeJpeg(frame, edge, quality));
+                } catch (RuntimeException e) {
+                    call.reject("Frame unavailable", e);
+                } finally {
+                    frame.release();
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            frame.release();
+            call.resolve(emptyFrame());
+        }
+    }
+
+    private void onFrame(VideoFrame frame) {
+        long now = SystemClock.uptimeMillis();
+        PluginCall pending = snapshot.getAndSet(null);
+        if (pending == null && now - lastRequestAt > 15_000) return;
+        I420Buffer copy = null;
+        try {
+            copy = frame.getBuffer().toI420();
+        } catch (RuntimeException e) {
+            copy = null;
+        }
+        boolean store = copy != null && (pending != null || now - lastStoredAt >= 45);
+        long hash = store ? hashFrame(copy) : 0L;
+        I420Buffer snap = null;
+        synchronized (frameLock) {
+            if (store) {
+                if (latestFrame != null) latestFrame.release();
+                latestFrame = copy;
+                latestHash = hash;
+                copy = null;
+                lastStoredAt = now;
+            }
+            if (pending != null && latestFrame != null) {
+                snap = latestFrame;
+                snap.retain();
+            }
+        }
+        if (copy != null) copy.release();
+        if (pending == null) return;
+        if (snap == null) {
+            pending.resolve(emptyFrame());
+            return;
+        }
+        submitEncode(pending, snap, clamp(pending.getInt("edge", 720), 160, 1440),
+                clamp(pending.getInt("quality", 65), 20, 95));
+    }
+
+    // Sampled signature detects screen changes cheaply enough to skip unchanged frames.
+    private static long hashFrame(I420Buffer frame) {
+        int strideY = frame.getStrideY(), strideU = frame.getStrideU(), strideV = frame.getStrideV();
+        int chromaHeight = (frame.getHeight() + 1) / 2;
+        long hash = 1125899906842597L;
+        hash = hashPlane(hash, frame.getDataY(), (long) strideY * frame.getHeight());
+        hash = hashPlane(hash, frame.getDataU(), (long) strideU * chromaHeight);
+        return hashPlane(hash, frame.getDataV(), (long) strideV * chromaHeight);
+    }
+
+    private static long hashPlane(long hash, ByteBuffer plane, long length) {
+        ByteBuffer data = plane.duplicate();
+        int limit = Math.min(data.limit(), (int) Math.min(Integer.MAX_VALUE, length));
+        for (int i = 0; i < limit; i += 64) hash = 31 * hash + data.get(i);
+        return hash;
+    }
+
+    private static JSObject encodeJpeg(I420Buffer frame, int edge, int quality) {
+        int sw = frame.getWidth();
+        int sh = frame.getHeight();
+        float scale = Math.min(1f, (float) edge / Math.max(sw, sh));
+        int w = Math.max(2, Math.round(sw * scale)) & ~1;
+        int h = Math.max(2, Math.round(sh * scale)) & ~1;
+        I420Buffer scaled = frame.cropAndScale(0, 0, sw, sh, w, h);
+        try {
+            byte[] nv21 = toNv21(scaled, w, h);
             ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
-            new YuvImage(data, ImageFormat.NV21, w, h, null).compressToJpeg(new Rect(0, 0, w, h), 65, jpeg);
+            boolean ok = new YuvImage(nv21, ImageFormat.NV21, w, h, null)
+                    .compressToJpeg(new Rect(0, 0, w, h), quality, jpeg);
+            if (!ok) throw new IllegalStateException("JPEG encode failed");
             JSObject result = new JSObject();
             result.put("jpeg", Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP));
-            call.resolve(result);
-        } catch (RuntimeException e) {
-            call.reject("Frame unavailable", e);
+            result.put("width", w);
+            result.put("height", h);
+            return result;
         } finally {
-            yuv.release();
-            small.release();
+            scaled.release();
         }
+    }
+
+    private static byte[] toNv21(I420Buffer frame, int w, int h) {
+        byte[] out = new byte[w * h * 3 / 2];
+        ByteBuffer yData = frame.getDataY();
+        int yStride = frame.getStrideY();
+        int pos = 0;
+        for (int row = 0; row < h; row++) {
+            ByteBuffer line = yData.duplicate();
+            line.position(row * yStride);
+            line.get(out, pos, w);
+            pos += w;
+        }
+        ByteBuffer uData = frame.getDataU();
+        ByteBuffer vData = frame.getDataV();
+        int uStride = frame.getStrideU();
+        int vStride = frame.getStrideV();
+        int cw = (w + 1) / 2;
+        int ch = (h + 1) / 2;
+        for (int row = 0; row < ch; row++) {
+            for (int col = 0; col < cw; col++) {
+                out[pos++] = vData.get(row * vStride + col);
+                out[pos++] = uData.get(row * uStride + col);
+            }
+        }
+        return out;
     }
 
     @Override public void onDestroy() {
@@ -164,7 +324,19 @@ public final class ScreenShareService extends Service {
         for (PhonePeer peer : peers.values()) peer.close();
         peers.clear();
         PluginCall pending = snapshot.getAndSet(null);
-        if (pending != null) pending.reject("Screen sharing stopped");
+        if (pending != null) pending.resolve(emptyFrame());
+        synchronized (frameLock) {
+            frameSignatures.clear();
+            if (latestFrame != null) {
+                latestFrame.release();
+                latestFrame = null;
+            }
+            latestHash = 0;
+        }
+        if (encodePool != null) {
+            encodePool.shutdownNow();
+            encodePool = null;
+        }
         if (capturer != null) {
             try { capturer.stopCapture(); } catch (RuntimeException ignored) {}
             capturer.dispose();

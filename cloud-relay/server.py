@@ -46,10 +46,19 @@ STREAM_HANDSHAKE_TIMEOUT_SEC = float(os.environ.get("RUNFOLD_STREAM_TIMEOUT", "8
 MAX_STREAMS_PER_DEVICE = int(os.environ.get("RUNFOLD_MAX_STREAMS_PER_DEVICE", "16"))
 
 app = FastAPI(title="AutoForge Cloud Relay Hub", version="2.2.0")
+_CORS_ORIGIN_REGEX = r"^(?:https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?|(?:capacitor|ionic)://localhost)$"
+
+
+def _extra_cors_origins() -> list[str]:
+    raw = os.environ.get("RUNFOLD_RELAY_ALLOWED_ORIGINS", "")
+    return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_extra_cors_origins(),
+    allow_origin_regex=_CORS_ORIGIN_REGEX,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -130,11 +139,46 @@ _MAX_AUTH_FAILS = int(os.environ.get("RUNFOLD_MAX_AUTH_FAILS", "6") or "6")
 _LOCKOUT_SEC = 900.0
 
 
+def _trusted_proxy_hops() -> int:
+    try:
+        return max(0, int(os.environ.get("RUNFOLD_TRUSTED_PROXY_HOPS", "0") or "0"))
+    except ValueError:
+        return 0
+
+
+def _client_ip_from(peer: str, headers) -> str:
+    hops = _trusted_proxy_hops()
+    peer = peer or "unknown"
+    if hops <= 0:
+        return peer
+    chain = [item.strip() for item in (headers.get("x-forwarded-for") or "").split(",") if item.strip()]
+    if not chain:
+        return peer
+    idx = len(chain) - hops
+    return chain[max(0, idx)]
+
+
 def _client_ip(request: Request) -> str:
-    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if xff:
-        return xff
-    return request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    return _client_ip_from(peer, request.headers)
+
+
+# Sliding-window limiter for unauthenticated connect-code lookups
+_RESOLVE_HITS: dict[str, list[float]] = {}
+_RESOLVE_WINDOW_SEC = 60.0
+_RESOLVE_MAX_PER_WINDOW = int(os.environ.get("RUNFOLD_RESOLVE_RATE_LIMIT", "60") or "60")
+
+
+def _check_resolve_rate_limit(ip: str) -> None:
+    if _RESOLVE_MAX_PER_WINDOW <= 0:
+        return
+    now = time.monotonic()
+    arr = [t for t in _RESOLVE_HITS.get(ip, []) if now - t < _RESOLVE_WINDOW_SEC]
+    if len(arr) >= _RESOLVE_MAX_PER_WINDOW:
+        _RESOLVE_HITS[ip] = arr
+        raise HTTPException(429, "识别码查询过于频繁，请稍后重试")
+    arr.append(now)
+    _RESOLVE_HITS[ip] = arr
 
 
 def _check_rate_limit(ip: str) -> None:
@@ -201,7 +245,9 @@ def verify_or_bind_device(device_id: str, device_name: str, supplied_token: str,
                 meta["name"] = device_name
                 _save_devices_meta()
             return True, "", ""
-        # Legacy registered device upgrading to token auth
+        # Legacy records without a token hash cannot prove device ownership.
+        if os.environ.get("RUNFOLD_ALLOW_LEGACY_DEVICE_BIND", "0") != "1":
+            return False, "该设备凭证已失效，请联系管理员重新绑定", ""
         issued = ""
         if len(clean_tok) >= 24:
             meta["token_hash"] = _hash_token(clean_tok)
@@ -574,12 +620,31 @@ def relay_metrics():
     }
 
 
+def _require_device_access(request: Request, device_id: str, admin_key: str = "", device_token: str = "") -> None:
+    supplied_admin = (admin_key or request.headers.get("x-runfold-admin-key") or "").strip()
+    if supplied_admin:
+        _require_admin(request, supplied_admin)
+        return
+    relay_key = (request.headers.get("x-runfold-relay-key") or "").strip()
+    if RELAY_SECRET and hmac.compare_digest(relay_key.encode(), RELAY_SECRET.encode()):
+        return
+    expected = str((DEVICE_META.get(device_id) or {}).get("token_hash") or "")
+    token = (device_token or request.headers.get("x-runfold-device-token") or "").strip()
+    if expected and token and hmac.compare_digest(_hash_token(token), expected):
+        return
+    if not RELAY_SECRET and not _admin_secret():
+        return
+    raise HTTPException(403, "需要管理员密钥或设备凭证")
+
+
 @app.get("/api/resolve/{code_or_id}")
-def resolve_device_code(code_or_id: str):
+def resolve_device_code(code_or_id: str, request: Request):
     """Resolve a 9-digit Sunlogin-style connect code or device_id into relay endpoint info."""
+    _check_resolve_rate_limit(_client_ip(request))
     raw = (code_or_id or "").strip()
     digits = "".join(ch for ch in raw if ch.isdigit())
-    dev_id = CODE_INDEX.get(digits) if len(digits) == 9 else None
+    by_code = len(digits) == 9
+    dev_id = CODE_INDEX.get(digits) if by_code else None
     if not dev_id:
         dev_id = raw if raw in DEVICES else None
     dev = DEVICES.get(dev_id) if dev_id else None
@@ -589,7 +654,7 @@ def resolve_device_code(code_or_id: str):
         "device_id": dev.device_id,
         "device_name": dev.device_name,
         "device_kind": dev.device_kind,
-        "connect_code": dev.connect_code,
+        "connect_code": dev.connect_code if by_code else "",
         "logo": dev.logo,
         "color": dev.color,
         "online": True,
@@ -598,7 +663,9 @@ def resolve_device_code(code_or_id: str):
 
 
 @app.get("/api/devices/{device_id}/status")
-def device_status(device_id: str):
+def device_status(device_id: str, request: Request, x_runfold_admin_key: str = Header(default=""),
+                  x_runfold_device_token: str = Header(default="")):
+    _require_device_access(request, device_id, x_runfold_admin_key, x_runfold_device_token)
     dev = DEVICES.get(device_id)
     if not dev:
         return {"device_id": device_id, "online": False, "quota": quota_status(device_id)}
@@ -618,7 +685,9 @@ def device_status(device_id: str):
 
 
 @app.get("/api/devices/{device_id}/metrics")
-def device_metrics(device_id: str):
+def device_metrics(device_id: str, request: Request, x_runfold_admin_key: str = Header(default=""),
+                   x_runfold_device_token: str = Header(default="")):
+    _require_device_access(request, device_id, x_runfold_admin_key, x_runfold_device_token)
     rec = get_usage(device_id)
     return {
         "device_id": device_id,
@@ -635,7 +704,9 @@ def device_metrics(device_id: str):
 
 
 @app.get("/api/devices/{device_id}/license")
-def get_device_license(device_id: str):
+def get_device_license(device_id: str, request: Request, x_runfold_admin_key: str = Header(default=""),
+                       x_runfold_device_token: str = Header(default="")):
+    _require_device_access(request, device_id, x_runfold_admin_key, x_runfold_device_token)
     return {
         "device_id": device_id,
         "license": device_license(device_id),
@@ -825,15 +896,22 @@ class BanDeviceReq(BaseModel):
 @app.post("/api/admin/devices/ban")
 async def admin_ban_device(req: BanDeviceReq, request: Request, x_runfold_admin_key: str = Header(default="")):
     _require_admin(request, x_runfold_admin_key)
-    meta = DEVICE_META.setdefault(req.device_id, {
-        "device_id": req.device_id,
-        "name": req.device_id,
-        "token_hash": "",
-        "created_at": int(time.time()),
-        "last_ip": "",
-        "banned": False,
-    })
+    meta = DEVICE_META.get(req.device_id)
+    if meta is None and not req.banned:
+        return {"ok": True, "device_id": req.device_id, "banned": False}
+    if meta is None:
+        meta = DEVICE_META.setdefault(req.device_id, {
+            "device_id": req.device_id,
+            "name": req.device_id,
+            "token_hash": "",
+            "created_at": int(time.time()),
+            "last_ip": "",
+            "banned": True,
+        })
     meta["banned"] = bool(req.banned)
+    if not req.banned and not meta.get("token_hash"):
+        # A placeholder created only by an admin ban must not block a fresh registration.
+        DEVICE_META.pop(req.device_id, None)
     _save_devices_meta()
     if req.banned:
         dev = DEVICES.get(req.device_id)
@@ -967,8 +1045,8 @@ async def ws_device_tunnel(websocket: WebSocket, device_id: str):
     raw_color = (websocket.query_params.get("color") or "#365ce5").strip()
     device_color = raw_color if len(raw_color) == 7 and raw_color.startswith("#") else "#365ce5"
     supplied_tok = websocket.headers.get("x-runfold-device-token") or websocket.query_params.get("token") or ""
-    xff = (websocket.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    ws_ip = xff or (websocket.client.host if websocket.client else "unknown")
+    peer_host = websocket.client.host if websocket.client else "unknown"
+    ws_ip = _client_ip_from(peer_host, websocket.headers)
     allowed, reason, issued_tok = verify_or_bind_device(device_id, device_name, supplied_tok, ws_ip)
     if not allowed:
         await websocket.close(code=4403, reason=reason[:120])

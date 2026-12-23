@@ -50,8 +50,12 @@ func TestResolveOnlineDevices(t *testing.T) {
 	register("mob_test", "kind=mobile&code=771234568&name=Phone&logo=bolt&color=%23059669")
 	for _, target := range []string{"771234568", "771%20234%20568", "771-234-568", "mob_test"} {
 		phone := resolve(target, 200)
+		wantCode := "771234568"
+		if target == "mob_test" {
+			wantCode = ""
+		}
 		if phone["device_id"] != "mob_test" || phone["device_kind"] != "mobile" || phone["device_name"] != "Phone" ||
-			phone["base_path"] != "/d/mob_test" || phone["connect_code"] != "771234568" || phone["online"] != true ||
+			phone["base_path"] != "/d/mob_test" || phone["connect_code"] != wantCode || phone["online"] != true ||
 			phone["logo"] != "bolt" || phone["color"] != "#059669" || len(phone) != 8 {
 			t.Fatalf("unexpected phone: %v", phone)
 		}
@@ -90,17 +94,20 @@ func TestMobileStreamRouting(t *testing.T) {
 	for _, tt := range []struct {
 		method  string
 		suffix  string
+		origin  string
 		upgrade bool
 		status  int
 		cors    string
 	}{
-		{http.MethodOptions, "", false, http.StatusNoContent, "*"},
-		{http.MethodPost, "", false, http.StatusServiceUnavailable, "*"},
-		{http.MethodPost, "/start", false, http.StatusServiceUnavailable, "*"},
-		{http.MethodGet, "", true, http.StatusServiceUnavailable, ""},
+		{http.MethodOptions, "", "https://localhost", false, http.StatusNoContent, "https://localhost"},
+		{http.MethodPost, "", "https://localhost", false, http.StatusServiceUnavailable, "https://localhost"},
+		{http.MethodPost, "/start", "https://mobile.example", false, http.StatusServiceUnavailable, ""},
+		{http.MethodGet, "", "", true, http.StatusServiceUnavailable, ""},
 	} {
 		req := httptest.NewRequest(tt.method, "/d/pc_test/api/remote/stream"+tt.suffix, nil)
-		req.Header.Set("Origin", "https://mobile.example")
+		if tt.origin != "" {
+			req.Header.Set("Origin", tt.origin)
+		}
 		if tt.upgrade {
 			req.Header.Set("Connection", "Upgrade")
 			req.Header.Set("Upgrade", "websocket")

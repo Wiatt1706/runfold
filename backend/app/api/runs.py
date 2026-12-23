@@ -1,7 +1,10 @@
 from __future__ import annotations
+import json
+import time
 from typing import Literal, Optional
 from fastapi import APIRouter, HTTPException, Response
 
+from app.config import APP_VERSION
 from app.core.approval_engine import approval_manager
 from app.core.runner import runner
 from app.core.scheduler import schedule_manager
@@ -115,6 +118,63 @@ def get_run_metrics(run_id: str):
     if not db.get_run_status(run_id):
         raise HTTPException(status_code=404, detail="运行记录不存在")
     return {"run_id": run_id, "steps": db.get_run_step_metrics(run_id)}
+
+
+@router.get("/{run_id}/export")
+def export_run(run_id: str, format: Literal["json", "text"] = "json"):
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    metrics = db.get_run_step_metrics(run_id)
+    exported_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    if format == "text":
+        lines = [
+            f"Workflow: {run.get('workflow_name', '')}",
+            f"Run ID: {run.get('id', '')}",
+            f"Status: {run.get('status', '')}",
+            f"Trigger: {run.get('trigger_type', '')}",
+            f"Version: {run.get('version_number') or '-'}",
+            f"Started: {run.get('started_at', '')}",
+            f"Finished: {run.get('finished_at') or '-'}",
+            f"Duration: {run.get('duration_ms', 0)} ms",
+            f"Steps: {run.get('completed_steps', 0)}/{run.get('total_steps', 0)}",
+        ]
+        if run.get("error_message"):
+            lines.append(f"Error: {run['error_message']}")
+        lines.extend(["", "== Step metrics =="])
+        for step in metrics:
+            lines.append(
+                f"- {step.get('step_name') or step.get('step_id')} [{step.get('status')}] "
+                f"{step.get('duration_ms', 0)}ms tokens={step.get('ai_tokens', 0)} "
+                f"retries={step.get('retry_count', 0)} {step.get('error_message') or ''}".rstrip()
+            )
+        lines.extend(["", "== Logs =="])
+        for log in run.get("logs") or []:
+            parts = [f"[{log.get('timestamp', '')}]", str(log.get("level", "")).upper()]
+            if log.get("step_name") or log.get("step_id"):
+                parts.append(f"[{log.get('step_name') or log.get('step_id')}]")
+            parts.append(str(log.get("message", "")))
+            lines.append(" ".join(parts))
+        filename = f"runfold-run-{run_id}.txt"
+        return Response(
+            content="\n".join(lines) + "\n",
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    bundle = {
+        "schema": "runfold.run",
+        "schema_version": 1,
+        "exported_at": exported_at,
+        "app_version": APP_VERSION,
+        "run": run,
+        "step_metrics": metrics,
+    }
+    filename = f"runfold-run-{run_id}.json"
+    return Response(
+        content=json.dumps(bundle, ensure_ascii=False, indent=2, default=str),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/{run_id}/status")

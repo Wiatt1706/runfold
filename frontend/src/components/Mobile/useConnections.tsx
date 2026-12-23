@@ -5,7 +5,8 @@ import { takeInvitation, type SavedPCHost } from '../../api/client'
 import { pairDevice, pollPair, requestPair, saveApprovedDevice, withdrawPair } from '../../api/remote'
 import { probeMobileHost } from '../../api/mobileProbe'
 import { registerCompanionSW } from '../../utils/mobileNotify'
-import { APP_VERSION } from '../../constants/release'
+import { APP_VERSION, MOBILE_APP_VERSION } from '../../constants/release'
+import { isCapacitorNative } from '../../runtime'
 import {
   checkMobileAppUpdate,
   dismissVersion,
@@ -319,7 +320,7 @@ export function useConnections({hosts, activeHostId, save, select, remove, showT
   </div>
 
   const pairFooter = <footer className="pair-footer">
-    <button onClick={switchLanguage}>v{APP_VERSION} · {tr('English','中文')}</button>
+    <button onClick={switchLanguage}>v{isCapacitorNative() ? MOBILE_APP_VERSION : APP_VERSION} · {tr('English','中文')}</button>
     <button disabled={checkingUpdate} onClick={() => runMobileUpdateCheck(true)}>
       <Download size={14}/> {checkingUpdate ? tr('检查中...','Checking…') : mobileUpdate?.hasUpdate
         ? tr('更新到 ', 'Update to ') + mobileUpdate.latestVersion : tr('检查更新', 'Check for updates')}

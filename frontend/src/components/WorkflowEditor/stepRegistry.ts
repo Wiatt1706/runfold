@@ -454,6 +454,27 @@ export function buildStepVisualSummary(
       break
     }
 
+    case 'web_upload_file': {
+      if (p.within_current_card) chips.push({ kind: 'flag', label: '卡片内', tone: 'emerald' })
+      chips.push({ kind: 'selector', label: p.selector || '未选择上传控件' })
+      const files = String(p.file_path || '').split(/\r?\n/).filter(Boolean)
+      if (files.length) chips.push({ kind: 'text', value: files.length > 1 ? `${files.length} 个文件` : files[0] })
+      plainText = `${p.selector || ''} ⇧ ${p.file_path || ''}`
+      break
+    }
+
+    case 'web_download': {
+      const out = String(p.save_to || 'download_path')
+      outputVar = out
+      if (p.within_current_card) chips.push({ kind: 'flag', label: '卡片内', tone: 'emerald' })
+      chips.push(p.selector
+        ? { kind: 'selector', prefix: '下载', label: p.selector }
+        : { kind: 'target', prefix: '下载', label: p.url || p.filename || '文件' })
+      chips.push({ kind: 'var_out', name: out })
+      plainText = `下载 ${p.filename || p.url || p.selector || ''} → {{${out}}}`
+      break
+    }
+
     case 'human_approval': {
       const out = String(p.save_to || 'client_feedback')
       outputVar = out

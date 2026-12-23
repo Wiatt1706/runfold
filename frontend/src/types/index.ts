@@ -122,6 +122,7 @@ export interface Schedule extends WorkflowVersionRef {
   variables: Record<string, any>
   prevent_overlap: boolean
   max_retries: number
+  timezone?: string
   next_run_at?: string | null
   last_run_at?: string | null
   created_at: string
@@ -596,6 +597,12 @@ export interface GlobalConfig {
   ai_model: string
   ai_vision_model: string
   ai_fast_model?: string
+  ai_fallback_model?: string
+  ai_monthly_token_budget?: number
+  ai_monthly_cost_budget?: number
+  ai_input_price_per_m?: number
+  ai_output_price_per_m?: number
+  ai_budget_alert_percent?: number
   ai_realtime_provider?: AudioEngineId
   ai_realtime_model?: string
   ai_realtime_fps?: number
@@ -619,6 +626,7 @@ export interface GlobalConfig {
   cloudflare_tunnel_token?: string
   notify_webhook_url: string
   notify_webhook_type: 'generic' | 'bark' | 'feishu' | 'dingtalk' | 'wecom' | 'ntfy'
+  notify_on_run_failure?: boolean
   max_background_workers?: number
   cloud_relay_url?: string
   cloud_relay_secret?: string
@@ -627,6 +635,21 @@ export interface GlobalConfig {
   connect_code?: string
   device_logo?: string
   device_color?: string
+}
+
+export interface AiUsageStatus {
+  month: string
+  calls: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  estimated_cost_usd: number
+  token_budget: number
+  cost_budget_usd: number
+  token_percent: number
+  cost_percent: number
+  alert_percent: number
+  by_model?: Record<string, { calls: number; prompt_tokens: number; completion_tokens: number; total_tokens: number }>
 }
 
 export type StreamLodTier = 'paused' | 'micro' | 'thumb' | 'preview' | 'economy' | 'balanced' | 'clear'
@@ -706,7 +729,6 @@ export interface CanvasPrefs {
   snap_enabled: boolean
   show_grid: boolean
   show_cursors: boolean
-  show_minimap: boolean
   bandwidth_mode: 'auto' | 'eco' | 'high'
 }
 

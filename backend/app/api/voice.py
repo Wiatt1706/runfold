@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from app.api.local import is_remote_peer, same_origin_headers
 from app.core.live_session import (
     RealtimeBridgeConfig,
     create_live_session,
@@ -27,19 +28,16 @@ def _is_remote_ws(websocket: WebSocket) -> tuple[bool, bool]:
     client_host = websocket.client.host if websocket.client else "127.0.0.1"
     is_proxied = any(
         websocket.headers.get(h)
-        for h in ("cf-connecting-ip", "x-forwarded-for", "x-runfold-relayed")
+        for h in ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-runfold-relayed")
     )
-    is_remote = is_proxied or (
-        client_host not in ("127.0.0.1", "::1", "localhost", "testclient")
-    )
-    return is_remote, is_proxied
+    return is_remote_peer(client_host, websocket.headers), is_proxied
 
 
 def _is_voice_ws_authorized(websocket: WebSocket) -> tuple[bool, bool]:
-    """Enforce PIN on remote & proxied connections to protect live computer-control voice sessions."""
+    """Enforce same-origin locally and PIN remotely for computer-control voice sessions."""
     is_remote, _is_proxied = _is_remote_ws(websocket)
     if not is_remote:
-        return True, False
+        return same_origin_headers(websocket.headers), False
     pin = (db.get_global_config().mobile_pin or "").strip()
     provided = (
         websocket.query_params.get("pin")

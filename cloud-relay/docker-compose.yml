@@ -9,4 +9,6 @@ services:
       - PORT=18800
       # 可选：设置接入密钥，防止未授权主机接入你的私人中继集群
       - AUTOFORGE_RELAY_SECRET=
+      # 反向代理（Nginx/Caddy）后设置为 1，多级代理按实际层数配置
+      - RUNFOLD_TRUSTED_PROXY_HOPS=0
       - AUTOFORGE_PROXY_TIMEOUT=35

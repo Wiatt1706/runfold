@@ -1,54 +1,84 @@
-# Runfold 双端发版与自动更新操作指南
+# Runfold 双端分轨道发版与自动更新操作指南
 
-本项目已打通 **「本地门禁验证 → 一键版本同步打标 → GitHub Actions 云端自动构建 Windows `.exe` & Android `.apk` → 官网自动直链 → PC 与手机自动弹窗升级」** 正式发版闭环。
-
----
-
-## 一、正式发版前必检清单（Pre-Release Gate）
-
-在推进版本号并打 tag 之前，务必先确认以下事项：
-
-1. **版本同步范围**（`.\scripts\release.ps1` 会自动同步全部 6 处）：
-   - `backend/app/config.py` (`APP_VERSION`)
-   - `frontend/src/constants/release.ts` (`APP_VERSION`)
-   - `frontend/package.json` (`version`)
-   - `mobile-app/package.json` (`version`)
-   - `packaging/AutoForgeSetup.iss` (`MyAppVersion`)
-   - `packaging/version_info.txt` (`filevers` / `prodvers` / `FileVersion` / `ProductVersion`)
-2. **敏感文件与测试缓存隔离**：
-   - `data/autoforge.db`、`.vault.key`、`packaging/.release.env`、`packaging/bin/` 与 `*.keystore` / `*.pfx` 已由 `.gitignore` 严格排除，切勿强制 `git add -f`。
-   - 提交前运行 `git status -s` 确认无临时附件目录（如 `.codex-attachments/`）误入暂存区。
-3. **跨端关键能力就绪**：
-   - Windows 安装版默认在浏览器打开工作台。构建机需有 Rust、Windows 链接工具和 WebView2。打包脚本先用 `scripts/build-runo.ps1 -Force` 编译，再将 `runfold-runo.exe` 及所需加载库放入 `_internal/bin/runo`。PyInstaller 完成后用隔离的本机服务检查隐藏窗口启动和首次裁剪。安装后验证默认快捷方式和双击托盘只打开网页，再通过托盘菜单和「Runfold - Runo 悬浮助手」快捷方式分别手动启动助手。
-   - **Windows 桌面打包**：`packaging/autoforge.spec` 显式采集全部 `app.*` 子模块（含 `storage`、`engine`、`ai_abstractor`、`ai_optimizer`），并由 `AutoForgeStudio.exe --self-test` 冻结自检验证。
-   - **Android 移动工作台**：`mobile-app/scripts/prepare-android.mjs` 已注入 `RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`、`CAMERA` 与明文局域网访问权限，支持手机端 AI 语音指令与扫码配对。
+项目采用 **桌面端（Windows）与手机 App（Android）独立版本、独立打包、独立更新** 的发布模型。未改动的平台不会被重新构建，也不会被新的版本号覆盖。
 
 ---
 
-## 二、一键检查与发版命令
+## 一、发布轨道与标签约定
 
-在项目根目录 PowerShell 中执行（不传 `-Push` 可先仅做本地门禁校验与提交打标，确认无误后再推远端）：
+| 轨道 | 触发标签 | 同步的版本文件 | CI 产物 |
+| --- | --- | --- | --- |
+| Windows 桌面端 | `desktop-vX.Y.Z` | `backend/app/config.py`、`frontend/src/constants/release.ts` (`APP_VERSION`)、`frontend/package.json`、`packaging/AutoForgeSetup.iss`、`packaging/version_info.txt` | `Runfold-Setup-X.Y.Z.exe` + `latest.json` |
+| Android App | `mobile-vX.Y.Z` | `mobile-app/package.json`、`frontend/src/constants/release.ts` (`MOBILE_APP_VERSION`) | `Runfold-Mobile-X.Y.Z.apk` + `latest.json` |
+| 双端联合发布 | `vX.Y.Z` | 以上全部（两端使用同一版本号） | `.exe` + `.apk` + `latest.json` |
 
-```powershell
-.\scripts\release.ps1 -Version 2.16.0 -Notes "- 统一模块化存储与量化执行内核`n- 新增 AI 语音双轨指令、录制抽象与瓶颈一键优化`n- 新增手机端 AI 远程总控与步骤量化指标面板"
+`latest.json` 现在按平台分区保存，各平台客户端只比较自己轨道的最新版本：
+
+```json
+{
+  "schema": 2,
+  "desktop": { "version": "2.26.0", "tag": "desktop-v2.26.0", "windows": { "filename": "Runfold-Setup-2.26.0.exe", "url": "...", "sha256": "...", "size_bytes": 0 } },
+  "mobile":  { "version": "2.3.0",  "tag": "mobile-v2.3.0",  "android": { "filename": "Runfold-Mobile-2.3.0.apk", "url": "...", "sha256": "...", "size_bytes": 0 } },
+  "windows": { "...": "兼容旧客户端，镜像 desktop.windows" },
+  "android": { "...": "兼容旧客户端，镜像 mobile.android" }
+}
 ```
 
-`release.ps1` 将依次自动执行完整发版门禁：
-1. 同步 6 处代码与安装程序版本元数据；
-2. 前端单元测试 (`node --test`) + 严格 TypeScript 检查 (`tsc --noEmit --noUnusedLocals --noUnusedParameters`) + `pnpm run build`；
-3. 在临时隔离 `AUTOFORGE_DATA_DIR` 中运行后端全量回归 (`unittest discover`)、`verify_all.py`（含语音/量化/审批/调试闭环）与 `desktop_entry.py --self-test`；
-4. 若当前已关联 Git 远程仓库，自动提交并创建 Annotated Tag；追加 `-Push` 即可触发云端 CI 正式发版。
+单端发布时，CI 会先读取上一个 Release 中的 `latest.json`，只替换本次发布平台的区块，保留另一平台的最新产物，避免出现“发布桌面端后手机端提示错误版本”或下载链接失效。
 
-### 如需本地产出 Windows 正式安装包（含 PyInstaller 打包与自检）
+---
+
+## 二、发版前必检清单
+
+1. **确认发布范围**：只改桌面端代码用 `desktop`，只改手机 App / 原生能力用 `mobile`，两端都要发用 `all`。共享的 `frontend/` 会被两端打包，仅改动 `frontend/` 时脚本会要求显式指定目标。
+2. **敏感文件与测试缓存隔离**：`data/autoforge.db`、`.vault.key`、`packaging/.release.env`、`packaging/bin/` 与 `*.keystore` / `*.pfx` 已由 `.gitignore` 严格排除，切勿强制 `git add -f`。
+3. **桌面端关键能力**：`scripts/build-runo.ps1 -Force` 编译 `runfold-runo.exe`；`packaging/autoforge.spec` 采集全部 `app.*` 子模块并由 `--self-test` 冻结自检。
+4. **Android 关键能力**：`mobile-app/scripts/prepare-android.mjs` 注入权限、原生插件与版本号；发布构建必须配置持久签名 Keystore，保证老用户可覆盖安装。
+
+---
+
+## 三、分轨道发布命令
+
+在项目根目录 PowerShell 执行（不传 `-Push` 先做本地门禁校验与提交打标，确认后再推远端）：
 
 ```powershell
-.\packaging\build-windows.ps1 -Version 2.16.0
+# 仅发布桌面端（只跑前端 + 后端/Rust/桌面自检，不构建 APK）
+.\scripts\release.ps1 -Target desktop -Version 2.26.0 -Notes "- 桌面端功能与稳定性更新"
+
+# 仅发布手机 App（只跑前端校验，不跑桌面端后端门禁与 Windows 打包）
+.\scripts\release.ps1 -Target mobile -Version 2.3.0 -Notes "- 手机 App 原生能力更新"
+
+# 双端同版本联合发布
+.\scripts\release.ps1 -Target all -Version 2.27.0 -Notes "- 双端同步发布"
+
+# 不写 -Target 时进入 auto 模式：
+# 仅 mobile-app/ 改动 -> mobile；仅 backend/packaging/runo-desktop/native-core 等改动 -> desktop；
+# 跨端或仅有共享 frontend/ 改动时脚本会直接报错并要求显式指定，避免误发。
+.\scripts\release.ps1 -Version 2.26.0
 ```
+
+`release.ps1` 自动完成：
+1. 只同步目标轨道对应的版本元数据；
+2. 前端单测、严格 TypeScript 检查与 Vite 构建（两端都需要，手机端会内嵌前端产物）；
+3. 桌面端额外执行 Rust 检查、后端全量单测、`verify_all.py` 与 `desktop_entry.py --self-test`；
+4. 提交版本变更并创建对应轨道标签：`desktop-vX.Y.Z` / `mobile-vX.Y.Z` / `vX.Y.Z`；
+5. 追加 `-Push` 后推送分支与标签，触发 GitHub Actions 仅构建对应平台。
+
+### 手动触发（无标签场景）
+
+在 GitHub Actions 页面运行 `Release Track (Desktop .exe / Android .apk)`，选择 `target`（`all` / `desktop` / `mobile`）与版本号。手动触发假定源码版本常量已经与输入版本一致。
+
+### 本地构建桌面安装包
+
+```powershell
+.\packaging\build-windows.ps1 -Version 2.26.0
+```
+
 > 说明：若本地已放置 `packaging/bin/cloudflared.exe` 与 Inno Setup 6，该脚本会在 PyInstaller 构建后自动执行 `AutoForgeStudio.exe --self-test` 并打包 `dist-release/Runfold-Setup-<version>.exe`（未安装 Inno Setup 时自动输出便携压缩包）。
 
 ---
 
-## 三、GitHub Actions 密钥与持久签名配置
+## 四、GitHub Actions 密钥与持久签名配置
 
 在仓库 **Settings → Secrets and variables → Actions** 中按需配置：
 
@@ -63,7 +93,16 @@
 
 ---
 
-## 四、双端连接与升级验证
+## 五、客户端更新检测与旧版兼容
+
+- **桌面端**（`backend/app/core/updater.py`）：优先读取清单中的 `desktop` 分区；GitHub API 回退时会扫描 Release 列表，选取最新包含 Windows 安装包的版本；遇到仅含 `mobile` 分区的清单会跳过，不会误把手机版本当成桌面版本。
+- **手机 App**（`frontend/src/utils/appUpdater.ts`）：使用 `MOBILE_APP_VERSION` 比较 `mobile` 分区；GitHub 回退扫描最新包含 `.apk` 的 Release，兼容 `mobile-v` 与旧版 `v` 标签。
+- **旧客户端兼容**：清单顶层仍保留 `version` / `windows` / `android` 字段（镜像桌面端轨道），旧版客户端可继续收到桌面端更新；建议旧版手机 App 尽快升级到支持独立手机轨道的版本。
+- **官网 / Edge `/api/latest`**：请直接透传 `latest.json` 内容（保留 `desktop` / `mobile` 分区），不要只挑出顶层版本号重新拼装；若必须兼容旧字段，请至少保留 `desktop.version` 与 `mobile.version`。
+
+---
+
+## 六、双端连接与升级验证
 
 1. **局域网直连（零成本即开即用）**：手机与电脑同一 Wi-Fi → 电脑端右上角「连接手机」复制地址（如 `http://192.168.x.x:18765/mobile?pin=xxxxxx`）→ 手机端扫码或粘贴绑定即可。
 2. **4G/5G 跨网穿透与桌面远控**：配置隧道或私有中继，并按 [远程桌面说明](REMOTE_DESKTOP.md) 核验画质与键盘控制通路。

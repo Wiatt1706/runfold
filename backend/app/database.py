@@ -6,6 +6,7 @@ import sqlite3
 from app.config import DB_PATH, SECRET_KEY_PATH
 from app.models import DataPoolCreate, WorkflowCreate, new_id
 from app.storage.connection import NETWORK_SECRETS, StorageBackend, VaultCipher as _BaseVaultCipher, utc_now_iso
+from app.storage.ai_usage_repo import AiUsageRepositoryMixin
 from app.storage.fleet_repo import FleetRepositoryMixin
 from app.storage.memory_repo import MemoryRepositoryMixin
 from app.storage.metrics_repo import MetricsRepositoryMixin
@@ -33,6 +34,7 @@ class Database(
     ScheduleRepositoryMixin,
     RunRepositoryMixin,
     MetricsRepositoryMixin,
+    AiUsageRepositoryMixin,
     PoolRepositoryMixin,
     VaultRepositoryMixin,
     MemoryRepositoryMixin,
@@ -52,6 +54,10 @@ class Database(
 
     def _connect(self) -> sqlite3.Connection:
         return self._raw_connect()
+
+    def reload_cipher(self) -> None:
+        """Reload the Fernet key after restoring a backup whose vault key changed."""
+        self._cipher = VaultCipher()
 
     def save_workspace_draft(self, pool: DataPoolCreate | None, workflow: WorkflowCreate | None) -> dict:
         """Commit reviewed objects together, with name checks on the same write snapshot."""

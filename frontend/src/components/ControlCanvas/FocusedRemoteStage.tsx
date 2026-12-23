@@ -405,25 +405,29 @@ export const FocusedRemoteStage: React.FC<Props> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            className="cc-focus-tool"
-            data-active={kbCaptured}
-            onClick={() => setKbCaptured(v => !v)}
-            title={t('物理键盘透传开关（Shift+Esc 返回画布）', 'Keyboard forwarding')}
-          >
-            <Keyboard size={14} />
-          </button>
+          {!isMobile && (
+            <>
+              <button
+                type="button"
+                className="cc-focus-tool"
+                data-active={kbCaptured}
+                onClick={() => setKbCaptured(v => !v)}
+                title={t('物理键盘透传开关（Shift+Esc 返回画布）', 'Keyboard forwarding')}
+              >
+                <Keyboard size={14} />
+              </button>
 
-          <button
-            type="button"
-            className="cc-focus-tool"
-            data-active={clipOpen}
-            onClick={() => setClipOpen(v => !v)}
-            title={t('发送文字到远端剪贴板/粘贴', 'Push text to clipboard')}
-          >
-            <ClipboardPaste size={14} />
-          </button>
+              <button
+                type="button"
+                className="cc-focus-tool"
+                data-active={clipOpen}
+                onClick={() => setClipOpen(v => !v)}
+                title={t('发送文字到远端剪贴板/粘贴', 'Push text to clipboard')}
+              >
+                <ClipboardPaste size={14} />
+              </button>
+            </>
+          )}
 
           <button type="button" className="cc-focus-tool" onClick={saveScreenshot} title={t('保存远端截图', 'Save screenshot')}>
             <Camera size={14} />
@@ -436,7 +440,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
       </header>
 
       {/* Popover: Remote Clipboard Text Push */}
-      {clipOpen && (
+      {!isMobile && clipOpen && (
         <div className="cc-focus-popover">
           <textarea
             rows={3}

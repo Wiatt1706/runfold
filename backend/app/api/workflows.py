@@ -4,9 +4,10 @@ import sqlite3
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
 from app.api.chat import ChatPoll, chat_response, poll_chat
 from app.api.local import local_only
+from app.config import APP_VERSION
 from app.api.versions import router as versions_router, version_errors
 from app.core.ai_abstractor import abstract_workflow_with_ai
 from app.core.ai_architect import run_architect
@@ -587,6 +588,70 @@ def delete_workflow(workflow_id: str):
         raise HTTPException(status_code=404, detail="工作流不存在")
     hotkey_manager.reload()
     return {"ok": True}
+
+
+@router.get("/{workflow_id}/export")
+def export_workflow(workflow_id: str):
+    wf = db.get_workflow(workflow_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="工作流不存在")
+    return {
+        "schema": "runfold.workflow",
+        "schema_version": 1,
+        "exported_at": utc_now_iso(),
+        "app_version": APP_VERSION,
+        "workflow": {
+            "name": wf.name,
+            "description": wf.description,
+            "category": wf.category,
+            "tags": wf.tags,
+            "mode": wf.mode,
+            "steps": [s.model_dump(mode="json") for s in wf.steps],
+            "script_code": wf.script_code,
+            "variables": wf.variables,
+            "inputs": [i.model_dump(mode="json") for i in wf.inputs],
+            "outputs": [o.model_dump(mode="json") for o in wf.outputs],
+            "settings": wf.settings.model_dump(mode="json"),
+        },
+    }
+
+
+_IMPORT_WORKFLOW_FIELDS = frozenset({
+    "name", "description", "category", "tags", "mode", "steps", "script_code",
+    "variables", "inputs", "outputs", "settings",
+})
+
+
+@router.post("/import", response_model=Workflow)
+def import_workflow(payload: dict[str, Any]):
+    source = payload.get("workflow") if isinstance(payload.get("workflow"), dict) else payload
+    if not isinstance(source, dict):
+        raise HTTPException(status_code=422, detail="无效的流程导出文件")
+    fields = {key: value for key, value in source.items() if key in _IMPORT_WORKFLOW_FIELDS}
+    raw_name = str(fields.get("name") or "").strip()
+    if not raw_name:
+        raise HTTPException(status_code=422, detail="流程名称不能为空")
+    raw_steps = fields.get("steps")
+    if isinstance(raw_steps, list) and len(raw_steps) > 2000:
+        raise HTTPException(status_code=422, detail="流程步骤数量过多")
+    try:
+        data = WorkflowCreate.model_validate({**fields, "name": raw_name[:64], "hotkey": None})
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        raise HTTPException(status_code=422, detail=f"流程格式无效: {first.get('msg', '')}") from exc
+    existing = {wf.name for wf in db.list_workflows()}
+    name = data.name
+    if name in existing:
+        base = name[:56]
+        idx = 1
+        while True:
+            suffix = " (导入)" if idx == 1 else f" (导入 {idx})"
+            candidate = (base + suffix)[:64]
+            if candidate not in existing:
+                name = candidate
+                break
+            idx += 1
+    return create_workflow(data.model_copy(update={"name": name, "hotkey": None}))
 
 
 @router.post("/{workflow_id}/duplicate", response_model=Workflow)

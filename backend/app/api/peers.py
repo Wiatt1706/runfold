@@ -13,7 +13,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
-from app.api.local import local_only
+from app.api.local import local_only, same_origin_headers
 from app.config import SERVER_PORT
 from app.core.relay_client import _ws_to_http_base, ensure_device_identity, normalize_relay_url, relay_client, relay_endpoint
 from app.core.remote import access
@@ -534,7 +534,7 @@ async def proxy_peer_http(peer_id: str, subpath: str, request: Request):
 async def proxy_peer_stream_ws(websocket: WebSocket, peer_id: str):
     """Local WebSocket bridge for a paired peer's binary AES-GCM desktop stream."""
     host = websocket.client.host if websocket.client else ""
-    if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+    if host not in ("127.0.0.1", "::1", "localhost", "testclient") or not same_origin_headers(websocket.headers):
         await websocket.close(code=4403)
         return
     peer = db.get_remote_peer(peer_id, include_secrets=True)

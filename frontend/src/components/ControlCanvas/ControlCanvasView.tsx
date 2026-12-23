@@ -82,7 +82,6 @@ const DEFAULT_PREFS: CanvasPrefs = {
   snap_enabled: true,
   show_grid: true,
   show_cursors: true,
-  show_minimap: false,
   bandwidth_mode: 'auto',
 }
 

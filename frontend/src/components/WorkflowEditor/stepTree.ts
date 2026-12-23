@@ -848,7 +848,7 @@ export function stepLinks(steps: WorkflowStep[], step: WorkflowStep, defaultDela
   if (before?.enabled) {
     if (before.type === 'web_wait' && before.params.selector && !p.selector &&
         ['visible', 'attached'].includes(before.params.state || 'visible') &&
-        ['web_click','web_input','web_select','web_extract'].includes(step.type)) {
+        ['web_click','web_input','web_select','web_extract','web_upload_file'].includes(step.type)) {
       suggest('使用上一步等待的元素', {selector: before.params.selector})
     }
     const key = before.type === 'set_var' ? before.params.key : before.params.save_to

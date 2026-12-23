@@ -328,7 +328,6 @@ class FleetRepositoryMixin:
             "snap_enabled": True,
             "show_grid": True,
             "show_cursors": True,
-            "show_minimap": True,
             "bandwidth_mode": "auto",  # auto | eco | high
         }
         with self._tx() as conn:  # type: ignore[attr-defined]
