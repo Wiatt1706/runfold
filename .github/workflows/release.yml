@@ -431,9 +431,9 @@ jobs:
           fi
           cat apksigner.txt
 
-          SIGNER_SUBJECT=$(grep -m1 "Signer #1 certificate DN:" apksigner.txt | sed 's/^.*Signer #1 certificate DN: //' || true)
-          SIGNER_SHA256=$(grep -m1 "Signer #1 certificate SHA-256 digest:" apksigner.txt | sed 's/^.*digest: //' | tr 'A-F' 'a-f' | tr -d ':' || true)
-          SIGNER_SHA1=$(grep -m1 "Signer #1 certificate SHA-1 digest:" apksigner.txt | sed 's/^.*digest: //' | tr 'A-F' 'a-f' | tr -d ':' || true)
+          SIGNER_SUBJECT=$(grep -m1 -E "(V[0-9.]+ Signer:|Signer #1) certificate DN:" apksigner.txt | sed -E 's/^.*certificate DN: //' | tr -d '\r' || true)
+          SIGNER_SHA256=$(grep -m1 -E "(V[0-9.]+ Signer:|Signer #1) certificate SHA-256 digest:" apksigner.txt | sed -E 's/^.*digest: //' | tr -d '\r' | tr 'A-F' 'a-f' | tr -d ':' || true)
+          SIGNER_SHA1=$(grep -m1 -E "(V[0-9.]+ Signer:|Signer #1) certificate SHA-1 digest:" apksigner.txt | sed -E 's/^.*digest: //' | tr -d '\r' | tr 'A-F' 'a-f' | tr -d ':' || true)
           if [[ -z "$SIGNER_SHA256" ]]; then
             echo "ERROR: failed to read signer certificate from apksigner output."
             exit 1
