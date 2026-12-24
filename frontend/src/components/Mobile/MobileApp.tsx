@@ -6,7 +6,7 @@ import {
 import { t } from '../../locale'
 import { clientRoute } from '../../runtime'
 import type { ActiveRunInfo, ApprovalItem } from '../../types'
-import { onApprovalTap, requestAlertPermissions, triggerUrgentNotification } from '../../utils/mobileNotify'
+import { ensurePushSubscription, onApprovalTap, requestAlertPermissions, triggerUrgentNotification } from '../../utils/mobileNotify'
 import { RunfoldIcon } from '../ui/BrandIcons'
 import { ConsoleHome, deviceStatus, pendingCount } from './ConsoleHome'
 import { DevicePin } from './DevicePin'
@@ -121,8 +121,30 @@ export function MobileApp() {
   const online = device.status === 'online'
   const locked = device.status === 'locked'
   useEffect(() => onApprovalTap(({hostId,approvalId}) => {
-    if (!remote && hosts.some(h=>h.id===hostId)) navigate({id:hostId,tab:'approvals',focus:'approval:'+approvalId})
+    if (remote) return
+    const targetId = hosts.some(h => h.id === hostId) ? hostId
+      : page && hosts.some(h => h.id === page.id) ? page.id : hosts[0]?.id
+    if (targetId !== undefined) navigate({id:targetId,tab:'approvals',focus:'approval:'+approvalId})
   }),[hosts,page,remote])
+  // Cold-start notification tap: the service worker forwards the target in the URL.
+  useEffect(() => {
+    const raw = new URLSearchParams(location.search).get('pushTarget')
+    if (!raw) return
+    try {
+      const target = JSON.parse(raw)
+      const url = new URL(location.href)
+      url.searchParams.delete('pushTarget')
+      history.replaceState(history.state, '', url.toString())
+      if (target && typeof target.approvalId === 'string' && target.approvalId) {
+        const targetId = hosts.some(h => h.id === target.hostId) ? target.hostId : hosts[0]?.id
+        if (targetId !== undefined) navigate({id:targetId,tab:'approvals',focus:'approval:'+target.approvalId})
+      } else navigate({id:hosts[0]?.id ?? '', tab:'monitor'})
+    } catch { /* ignore malformed push target */ }
+  },[])
+  useEffect(() => {
+    if (!alerts || !hosts.length) return
+    void ensurePushSubscription(hosts)
+  }, [alerts, hosts])
   useEffect(() => {
     if (!page || intent.current !== page) return
     if (remote || device.status === 'offline' || locked) {
@@ -155,7 +177,9 @@ export function MobileApp() {
   async function enableAlerts() {
     const {granted} = await requestAlertPermissions()
     setAlerts(granted)
-    showToast(granted ? t('已开启系统通知和提示铃声','Alerts enabled') :
+    const push = granted ? await ensurePushSubscription(hosts) : false
+    showToast(granted ? (push ? t('已开启系统通知和后台推送','Alerts and background push enabled') :
+      t('已开启系统通知和提示铃声','Alerts enabled')) :
       t('已开启提示铃声，可在系统设置中允许通知','Sound enabled. Allow notifications in system settings.'))
   }
 

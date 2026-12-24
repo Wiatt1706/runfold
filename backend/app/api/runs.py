@@ -209,6 +209,38 @@ def delete_run(run_id: str):
     return {"ok": True}
 
 
+@router.post("/{run_id}/rerun")
+def rerun_run(run_id: str):
+    old = db.get_run(run_id, include_logs=False)
+    if not old:
+        raise HTTPException(404, "运行记录不存在")
+    if old.get("status") in ("queued", "running"):
+        raise HTTPException(409, "运行尚未结束，请先停止或等待完成后再重新运行")
+    version_id = str(old.get("version_id") or "")
+    bundle = None
+    if version_id:
+        try:
+            bundle = db.get_workflow_bundle(old["workflow_id"], version_id)
+        except ValueError as exc:
+            raise HTTPException(409, "该运行绑定的发布版本已不存在，无法重新运行") from exc
+        workflow = bundle.get(old["workflow_id"])
+    else:
+        workflow = db.get_workflow(old["workflow_id"])
+    if not workflow:
+        raise HTTPException(404, "关联工作流不存在，无法重新运行")
+    variables = old.get("variables") if isinstance(old.get("variables"), dict) else {}
+    try:
+        new_run_id = runner.start_workflow_async(
+            workflow, override_vars=variables, trigger_type="rerun",
+            version_id=version_id, frozen_workflows=bundle,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not new_run_id:
+        raise HTTPException(409, "无法创建新的运行，流程可能正在运行且配置为跳过冲突")
+    return {"ok": True, "run_id": new_run_id}
+
+
 @router.post("/{run_id}/stop")
 def stop_run(run_id: str):
     return {"ok": runner.stop_run(run_id)}

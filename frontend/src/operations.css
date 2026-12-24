@@ -447,6 +447,7 @@
 .pool-table .pool-heading:not([aria-sort=none]) button { color: #2457d7; }
 .schedule-heading { position: sticky; top: 0; z-index: 1; background: #f5f8fd; }
 .pool-table tbody td { height: 35px; background: inherit; }
+.pool-table tbody tr { content-visibility: auto; contain-intrinsic-size: auto 38px; }
 .pool-table tbody tr { background: white; }
 .pool-table tbody tr:hover, .pool-table tbody tr:focus-within,
 .pool-table tbody tr[data-checked=true], .schedule-row:not(.schedule-heading):hover { background: #f1f6ff; }
@@ -679,6 +680,7 @@ body.pool-col-resizing, body.pool-col-resizing * { cursor: col-resize !important
 .runs-view .ops-list { background: #f8fafe; }
 .runs-view .ops-list > .stack { gap: 7px; }
 .runs-view .list-rows { padding-inline: 7px; }
+.runs-view .list-rows button.ops-row { content-visibility: auto; contain-intrinsic-size: auto 74px; }
 .runs-view button.ops-row { margin: 0 0 2px; padding: 10px 11px; border-radius: 9px; }
 .runs-view button.ops-row[aria-current=true] { border-color: #d6e4ff; background: #eaf1ff; box-shadow: inset 3px 0 var(--accent); }
 .runs-view .ops-row .row-text { gap: 4px; }
@@ -701,6 +703,7 @@ body.pool-col-resizing, body.pool-col-resizing * { cursor: col-resize !important
 .ops-ui .run-filters :is(select,input[type=date]) { padding-inline: 6px; font-size: 12px; }
 .ops-ui .run-meta { gap: 6px 20px; font-size: 12px; }
 .run-log { padding: 0 0 14px; background: #fcfdff; scrollbar-gutter: stable; }
+.run-log .log-line { content-visibility: auto; contain-intrinsic-size: auto 32px; }
 .run-log .code-block { margin: 12px var(--inset); }
 .run-log .log-line:hover { background: #eef4ff; }
 .run-log .log-line[data-level=error] { color: #9b243f; background: #fff5f7; }

@@ -894,6 +894,7 @@ class WorkflowRunner(StepExecutor):
         priority: Optional[int] = None,
         on_conflict: Optional[str] = None,
         schedule_occurrence: tuple[str, str, str, str] | None = None,
+        schedule_allow_late: bool = False,
         version_id: str = "",
         frozen_workflows: dict[str, Workflow] | None = None,
     ) -> str:
@@ -933,6 +934,7 @@ class WorkflowRunner(StepExecutor):
                     *schedule_occurrence, workflow.id, workflow.name, trigger_type, total, merged_vars,
                     overlapping=self.is_workflow_running(workflow.id), conflict_reason=reason,
                     expected_version_id=version_id, expected_version_number=version_number,
+                    allow_late=schedule_allow_late,
                 )
                 if not run_id:
                     return ""

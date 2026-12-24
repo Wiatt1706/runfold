@@ -89,6 +89,77 @@ def preview_cron_times(cron_expr: str, count: int = 5, tz_name: str = "") -> lis
     return times
 
 
+def _catch_up_max_age_seconds() -> int:
+    raw = os.environ.get("RUNFOLD_SCHEDULE_CATCH_UP_MAX_SEC", "").strip()
+    if raw:
+        try:
+            return max(60, int(float(raw)))
+        except ValueError:
+            pass
+    return 24 * 3600
+
+
+def _parse_utc(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _once_already_ran(sch: Schedule, dt_utc: datetime) -> bool:
+    last = _parse_utc(getattr(sch, "last_run_at", None))
+    return bool(last and last >= dt_utc)
+
+
+def latest_missed_fire_time(sch: Schedule, now: Optional[datetime] = None) -> Optional[datetime]:
+    """Return the latest missed fire time within the catch-up window, if any."""
+    if not sch.enabled or not getattr(sch, "catch_up_missed", False):
+        return None
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    lower = now_utc - timedelta(seconds=_catch_up_max_age_seconds())
+    for value in (getattr(sch, "last_run_at", None), getattr(sch, "updated_at", None)):
+        parsed = _parse_utc(value)
+        if parsed and parsed > lower:
+            lower = parsed
+    if sch.trigger_type == "cron" and sch.cron_expr:
+        try:
+            parts = str(sch.cron_expr).strip().split()
+            if len(parts) not in (5, 6):
+                return None
+            expr = " ".join(parts[1:] + [parts[0]]) if len(parts) == 6 else " ".join(parts)
+            tz = _resolve_timezone(getattr(sch, "timezone", "")) or now_utc.astimezone().tzinfo
+            local_now = now_utc.astimezone(tz)
+            previous = croniter(expr, local_now).get_prev(datetime)
+            if previous is None:
+                return None
+            if previous.tzinfo is None:
+                previous = previous.replace(tzinfo=tz)
+            previous_utc = previous.astimezone(timezone.utc)
+            if lower < previous_utc <= now_utc:
+                return previous_utc
+        except Exception:
+            return None
+        return None
+    if sch.trigger_type == "interval" and sch.interval_seconds:
+        seconds = max(5, int(sch.interval_seconds))
+        anchor = _parse_utc(getattr(sch, "updated_at", None))
+        if anchor is None:
+            return None
+        start = anchor + timedelta(seconds=seconds)
+        if start > now_utc:
+            return None
+        ticks = int((now_utc - start).total_seconds() // seconds)
+        tick = start + timedelta(seconds=seconds * ticks)
+        if lower < tick <= now_utc:
+            return tick
+    return None
+
+
 def validate_schedule(sch):
     tz = _resolve_timezone(getattr(sch, "timezone", ""))
     if sch.trigger_type == "cron":
@@ -160,7 +231,7 @@ class ScheduleManager:
         self._scheduler.add_job(run_retention_hygiene, "interval", days=1, id=_OCCURRENCE_CLEANUP_JOB)
         for sch in db.list_schedules():
             if sch.enabled:
-                self._add_job(sch)
+                self._add_job(sch, catch_up=True)
 
     def sync_schedule(self, schedule: Optional[Schedule], schedule_id: str = "") -> None:
         if not self._started:
@@ -179,7 +250,7 @@ class ScheduleManager:
             return job.next_run_time.strftime("%Y-%m-%d %H:%M:%S")
         return None
 
-    def _add_job(self, sch: Schedule) -> None:
+    def _add_job(self, sch: Schedule, *, catch_up: bool = False) -> None:
         trigger: Any = None
         try:
             if sch.trigger_type == "cron" and sch.cron_expr:
@@ -196,6 +267,17 @@ class ScheduleManager:
                 now = datetime.now(timezone.utc)
                 if dt > now:
                     trigger = DateTrigger(run_date=dt.astimezone(self._scheduler.timezone))
+                elif (catch_up and sch.catch_up_missed
+                      and now - dt <= timedelta(seconds=_catch_up_max_age_seconds())
+                      and not _once_already_ran(sch, dt)):
+                    broadcaster.emit("toast", {
+                        "level": "info", "message": f"定时任务「{sch.name}」启动后补跑错过的单次计划",
+                    })
+                    self._fire_schedule(
+                        sch.id, scheduled_instant(dt), schedule_revision(sch),
+                        sch.version_id, sch.version_number, allow_late=True,
+                    )
+                    return
                 elif now - dt <= timedelta(days=OCCURRENCE_RETENTION_DAYS) and (
                     not sch.last_run_at or sch.last_run_at < dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
                 ):
@@ -220,6 +302,16 @@ class ScheduleManager:
             coalesce=True,
             misfire_grace_time=MISFIRE_GRACE_SECONDS,
         )
+        if catch_up and sch.catch_up_missed and sch.trigger_type in ("cron", "interval"):
+            missed = latest_missed_fire_time(sch)
+            if missed is not None:
+                broadcaster.emit("toast", {
+                    "level": "info", "message": f"定时任务「{sch.name}」启动后补跑错过的最近一次计划",
+                })
+                self._fire_schedule(
+                    sch.id, scheduled_instant(missed), schedule_revision(sch),
+                    sch.version_id, sch.version_number, allow_late=True,
+                )
 
     def _notify_failure(self, sch: Schedule, message: str, attempts: int = 0) -> None:
         try:
@@ -338,7 +430,8 @@ class ScheduleManager:
         self._fire_schedule(event.job_id, instant, *event.retval)
 
     def _fire_schedule(self, schedule_id: str, instant: str, revision: str,
-                       version_id: str | None = None, version_number: int | None = None) -> None:
+                       version_id: str | None = None, version_number: int | None = None,
+                       *, allow_late: bool = False) -> None:
         def record(status, reason):
             db.record_schedule_outcome(schedule_id, instant, status, reason,
                                        expected_version_id=version_id, expected_version_number=version_number)
@@ -368,6 +461,7 @@ class ScheduleManager:
             run_id = runner.start_workflow_async(
                 wf, override_vars=sch.variables, trigger_type=f"schedule:{sch.name}",
                 schedule_occurrence=(sch.id, instant, revision, workflow_revision(wf)),
+                schedule_allow_late=allow_late,
                 version_id=sch.version_id, frozen_workflows=bundle,
             )
             if not run_id:

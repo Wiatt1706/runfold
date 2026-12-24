@@ -239,24 +239,21 @@ jobs:
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_CERT_SHA1: ${{ secrets.WINDOWS_CERT_SHA1 }}
+          WINDOWS_SIGNING_REQUIRED: ${{ vars.WINDOWS_SIGNING_REQUIRED }}
         run: |
+          $ErrorActionPreference = "Stop"
           $ver = "${{ needs.resolve-meta.outputs.version }}"
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $required = "$env:WINDOWS_SIGNING_REQUIRED".Trim().ToLower() -in @("1", "true", "yes")
+          $report = Join-Path $PWD "dist-release\windows.signing.json"
 
-          # Optional commercial Authenticode code signing (eliminates Windows SmartScreen when cert secret is configured)
-          $certPath = ""
-          $signtool = ""
-          if ($env:WINDOWS_CERT_PFX_BASE64) {
-            $certPath = Join-Path $env:RUNNER_TEMP "autoforge_codesign.pfx"
-            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -Last 1 -ExpandProperty FullName
-            if ($signtool) {
-              & $signtool sign /f $certPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\AutoForgeStudio\AutoForgeStudio.exe"
-              if ($LASTEXITCODE -ne 0) { throw "signtool failed on AutoForgeStudio.exe" }
-              & $signtool sign /f $certPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\AutoForgeStudio\_internal\bin\runo\runfold-runo.exe"
-              if ($LASTEXITCODE -ne 0) { throw "signtool failed on runfold-runo.exe" }
-            }
-          }
+          # Authenticode sign app binaries before packaging; verifies chain, timestamp and optional thumbprint pin.
+          $appBinaries = @(
+            "dist\AutoForgeStudio\AutoForgeStudio.exe",
+            "dist\AutoForgeStudio\_internal\bin\runo\runfold-runo.exe"
+          )
+          & (Join-Path $PWD "scripts\sign-windows.ps1") -Files $appBinaries -Required:$required -ReportPath $report
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { $iscc = (Get-Command iscc).Source }
@@ -264,10 +261,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
           $exe = (Resolve-Path "dist-release\Runfold-Setup-$ver.exe").Path
-          if ($certPath -and $signtool) {
-            & $signtool sign /f $certPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed on Setup exe" }
-          }
+          & (Join-Path $PWD "scripts\sign-windows.ps1") -Files @($exe) -Required:$required -ReportPath $report
 
           # REAL end-to-end Windows Installer & Start Menu Shortcut smoke test (guarantees ZERO 0x80070003 / shortcut errors!)
           $testDir = Join-Path $env:RUNNER_TEMP "af_install_smoke"
@@ -297,6 +291,7 @@ jobs:
             dist-release/Runfold-Setup-*.exe
             dist-release/windows.sha256
             dist-release/windows.size
+            dist-release/windows.signing.json
 
   build-android:
     needs: resolve-meta
@@ -344,23 +339,44 @@ jobs:
         working-directory: mobile-app
         env:
           APP_VERSION: ${{ needs.resolve-meta.outputs.version }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           npm install
           npx cap add android
           npx cap sync android
           node scripts/prepare-android.mjs
 
-      - name: Configure Release Signing Keystore (optional secret)
+      - name: Configure Release Signing Keystore (fail-closed when required)
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_SIGNING_REQUIRED: ${{ vars.ANDROID_SIGNING_REQUIRED }}
         run: |
+          required=$(echo "${ANDROID_SIGNING_REQUIRED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+          if [[ "$required" == "1" || "$required" == "true" || "$required" == "yes" ]]; then required="true"; else required="false"; fi
+          echo "ANDROID_SIGNING_REQUIRED=$required" >> "$GITHUB_ENV"
           if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            if [[ -z "$ANDROID_KEYSTORE_PASSWORD" || -z "$ANDROID_KEY_ALIAS" || -z "$ANDROID_KEY_PASSWORD" ]]; then
+              echo "ERROR: ANDROID_KEYSTORE_BASE64 is set but keystore password / alias / key password secrets are incomplete."
+              exit 1
+            fi
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/mobile-app/release.keystore"
+            if [[ ! -s "$GITHUB_WORKSPACE/mobile-app/release.keystore" ]]; then
+              echo "ERROR: decoded Android release keystore is empty."
+              exit 1
+            fi
             echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/mobile-app/release.keystore" >> "$GITHUB_ENV"
             echo "Configured custom release keystore."
+          elif [[ "$required" == "true" ]]; then
+            echo "ERROR: ANDROID_SIGNING_REQUIRED=true but ANDROID_KEYSTORE_BASE64 is not configured."
+            exit 1
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret set; falling back to built-in Android debug signing so APK is immediately installable."
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; falling back to Android debug signing (set repository variable ANDROID_SIGNING_REQUIRED=true for production releases)."
           fi
 
       - name: Build Signed Android APK
@@ -387,7 +403,10 @@ jobs:
 
       - name: Collect & Verify Signed Android APK
         shell: bash
+        env:
+          ANDROID_SIGNING_SHA256: ${{ secrets.ANDROID_SIGNING_SHA256 }}
         run: |
+          set -euo pipefail
           VER="${{ needs.resolve-meta.outputs.version }}"
           mkdir -p dist-release
           APK_SRC=$(find mobile-app/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
@@ -400,12 +419,64 @@ jobs:
 
           # Verify APK contains bundled web SPA & is validly signed for real Android installation
           unzip -l "$APK_OUT" | grep -q "assets/public/index.html"
-          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
-          if [[ -n "$APKSIGNER" ]]; then
-            "$APKSIGNER" verify --verbose --print-certs "$APK_OUT"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -z "$APKSIGNER" ]]; then
+            echo "ERROR: apksigner not found; refusing to publish an unverified APK."
+            exit 1
           fi
+          if ! "$APKSIGNER" verify --verbose --print-certs "$APK_OUT" > apksigner.txt; then
+            cat apksigner.txt
+            echo "ERROR: apksigner verification failed."
+            exit 1
+          fi
+          cat apksigner.txt
 
-          sha256sum "$APK_OUT" | awk '{print $1}' | tr -d '\n' > dist-release/android.sha256
+          SIGNER_SUBJECT=$(grep -m1 "Signer #1 certificate DN:" apksigner.txt | sed 's/^.*Signer #1 certificate DN: //' || true)
+          SIGNER_SHA256=$(grep -m1 "Signer #1 certificate SHA-256 digest:" apksigner.txt | sed 's/^.*digest: //' | tr 'A-F' 'a-f' | tr -d ':' || true)
+          SIGNER_SHA1=$(grep -m1 "Signer #1 certificate SHA-1 digest:" apksigner.txt | sed 's/^.*digest: //' | tr 'A-F' 'a-f' | tr -d ':' || true)
+          if [[ -z "$SIGNER_SHA256" ]]; then
+            echo "ERROR: failed to read signer certificate from apksigner output."
+            exit 1
+          fi
+          IS_RELEASE=true
+          if [[ "$SIGNER_SUBJECT" == *"Android Debug"* ]]; then IS_RELEASE=false; fi
+          if [[ "${ANDROID_SIGNING_REQUIRED:-false}" == "true" && "$IS_RELEASE" != "true" ]]; then
+            echo "ERROR: ANDROID_SIGNING_REQUIRED=true but the APK is signed with the Android debug certificate."
+            exit 1
+          fi
+          EXPECTED=$(echo "${ANDROID_SIGNING_SHA256:-}" | tr 'A-F' 'a-f' | tr -d ': ')
+          if [[ -n "$EXPECTED" && "$EXPECTED" != "$SIGNER_SHA256" ]]; then
+            echo "ERROR: APK signer SHA-256 mismatch: expected $EXPECTED, got $SIGNER_SHA256"
+            exit 1
+          fi
+          SCHEMES=$(grep -E "Verified using v[0-9]" apksigner.txt | sed 's/^[[:space:]]*//' | paste -sd ';' - || true)
+          APK_SHA256=$(sha256sum "$APK_OUT" | awk '{print $1}')
+          export ANDROID_SIGNING_REQUIRED="${ANDROID_SIGNING_REQUIRED:-false}" SIGNING_REQUIRED="${ANDROID_SIGNING_REQUIRED:-false}" \
+            SIGNER_SUBJECT="$SIGNER_SUBJECT" SIGNER_SHA256="$SIGNER_SHA256" SIGNER_SHA1="$SIGNER_SHA1" \
+            IS_RELEASE="$IS_RELEASE" SCHEMES="$SCHEMES" APK_SHA256="$APK_SHA256" \
+            EXPECTED_SIGNING_SHA256="${EXPECTED:-}"
+          python3 - <<'PY'
+          import json, os, pathlib, time
+          report = {
+              "schema": "runfold.android.signing",
+              "schema_version": 1,
+              "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "signed": True,
+              "release_certificate": os.environ.get("IS_RELEASE") == "true",
+              "signing_required": os.environ.get("SIGNING_REQUIRED") == "true",
+              "signer_subject": os.environ.get("SIGNER_SUBJECT", ""),
+              "signer_sha256": os.environ.get("SIGNER_SHA256", ""),
+              "signer_sha1": os.environ.get("SIGNER_SHA1", ""),
+              "expected_sha256": os.environ.get("EXPECTED_SIGNING_SHA256", ""),
+              "verified_schemes": [s for s in os.environ.get("SCHEMES", "").split(";") if s],
+              "apk_sha256": os.environ.get("APK_SHA256", ""),
+          }
+          pathlib.Path("dist-release/android.signing.json").write_text(
+              json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+          )
+          PY
+
+          printf '%s' "$APK_SHA256" > dist-release/android.sha256
           stat -c%s "$APK_OUT" | tr -d '\n' > dist-release/android.size
           ls -lh "$APK_OUT"
 
@@ -417,6 +488,7 @@ jobs:
             dist-release/Runfold-Mobile-*.apk
             dist-release/android.sha256
             dist-release/android.size
+            dist-release/android.signing.json
 
   publish-release:
     needs: [resolve-meta, build-windows, build-android]
@@ -594,9 +666,11 @@ jobs:
           cp release-assets/latest.json release-assets/upload/
           if [ "$TARGET" != "mobile" ]; then
             cp release-assets/Runfold-Setup-*.exe release-assets/upload/
+            if [ -f release-assets/windows.signing.json ]; then cp release-assets/windows.signing.json release-assets/upload/; fi
           fi
           if [ "$TARGET" != "desktop" ]; then
             cp release-assets/Runfold-Mobile-*.apk release-assets/upload/
+            if [ -f release-assets/android.signing.json ]; then cp release-assets/android.signing.json release-assets/upload/; fi
           fi
           ls -lh release-assets/upload
 

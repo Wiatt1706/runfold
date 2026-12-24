@@ -169,6 +169,7 @@ class StorageBackend:
                     prevent_overlap INTEGER DEFAULT 1,
                     max_retries INTEGER DEFAULT 0,
                     timezone TEXT DEFAULT '',
+                    catch_up_missed INTEGER DEFAULT 0,
                     last_run_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -288,6 +289,19 @@ class StorageBackend:
                     level TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(month, level)
+                );
+
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    endpoint TEXT PRIMARY KEY,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    host_label TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_success_at TEXT,
+                    failure_count INTEGER NOT NULL DEFAULT 0,
+                    disabled INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS assistant_memories (

@@ -190,7 +190,7 @@ export function SchedulerView({ schedules, workflows, onRefresh, onNotify }: Pro
               </div>
               <div className="schedule-rule">
                 <div title={s.cron_expr || ''}>{rule(s)}</div>
-                <small>{modes[s.trigger_type]}{s.timezone && ' · ' + s.timezone}{s.prevent_overlap && t(' · 防重叠',' · Skip overlaps')}{s.max_retries > 0 && t(` · 重试 ${s.max_retries} 次`, ` · ${s.max_retries} retries`)}</small>
+                <small>{modes[s.trigger_type]}{s.timezone && ' · ' + s.timezone}{s.prevent_overlap && t(' · 防重叠',' · Skip overlaps')}{s.max_retries > 0 && t(` · 重试 ${s.max_retries} 次`, ` · ${s.max_retries} retries`)}{s.catch_up_missed && t(' · 错过补跑',' · Catch up missed')}</small>
               </div>
               <div className="schedule-next">
                 {s.enabled && s.next_run_at ? <strong className="next-run" title={filters.active}><span className="next-label">{t('下次执行 ','Next run ')}</span>{s.next_run_at}</strong> :
@@ -369,6 +369,7 @@ function ScheduleForm({
   const [overlap, setOverlap] = useState(value?.prevent_overlap ?? true)
   const [timezone, setTimezone] = useState(value?.timezone || '')
   const [retries, setRetries] = useState(value?.max_retries ?? 0)
+  const [catchUp, setCatchUp] = useState(value?.catch_up_missed ?? false)
   const [vars, setVars] = useState(JSON.stringify(value?.variables || {}, null, 2))
   const [error, setError] = useState('')
   const [preview, setPreview] = useState<{ expr: string; next_times: string[]; valid: boolean }>()
@@ -424,6 +425,7 @@ function ScheduleForm({
           prevent_overlap: overlap,
           max_retries: Math.max(0, Math.min(5, Math.floor(retries || 0))),
           timezone: timezone.trim(),
+          catch_up_missed: catchUp,
           cron_expr: mode === 'cron' ? cron.trim() : null,
           interval_seconds: mode === 'interval' ? interval * unit : null,
           run_at: mode === 'once' ? once : null,
@@ -570,6 +572,10 @@ function ScheduleForm({
             onChange={(e) => setRetries(Math.max(0, Math.min(5, Number(e.target.value) || 0)))} />
         </label>
       </div>
+      <label className="tools">
+        <input type="checkbox" checked={catchUp} onChange={(e) => setCatchUp(e.target.checked)} />
+        {t('启动时若错过最近一次计划，自动补跑一次（最多 24 小时内）', 'Catch up the latest missed run once after startup (within 24 hours)')}
+      </label>
       <details>
         <summary>{t('运行变量', 'Run variables')} · JSON</summary>
         <textarea className="wide font-mono" rows={5} value={vars} onChange={(e) => setVars(e.target.value)} />

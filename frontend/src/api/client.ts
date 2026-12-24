@@ -104,6 +104,8 @@ export interface ArchitectResult {
       variables?: Record<string, any>
       prevent_overlap?: boolean
       max_retries?: number
+      catch_up_missed?: boolean
+      timezone?: string
     }>
   }
   tool_trace: Array<{ round: number; tool: string; ok: boolean }>
@@ -568,6 +570,7 @@ export const api = {
   resumeRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/resume`, { method: 'POST' }),
   stepOverRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/step-over`, { method: 'POST' }),
   retryStepRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/retry-step`, { method: 'POST' }),
+  rerun: (id: string) => req<{ ok: boolean; run_id?: string }>(`/api/runs/${id}/rerun`, { method: 'POST' }),
   skipStepRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/skip-step`, { method: 'POST' }),
   takeoverRecordRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/takeover-record`, { method: 'POST' }),
   restoreStudioForRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/restore-studio`, { method: 'POST' }),

@@ -244,6 +244,7 @@ def export_diagnostics():
                         "trigger_type": s.trigger_type, "cron_expr": s.cron_expr,
                         "interval_seconds": s.interval_seconds, "timezone": s.timezone,
                         "enabled": s.enabled, "max_retries": s.max_retries,
+                        "catch_up_missed": s.catch_up_missed,
                         "last_run_at": s.last_run_at, "version_number": s.version_number,
                     }
                     for s in db.list_schedules()[:100]

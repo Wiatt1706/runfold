@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownToLine, ArrowUpToLine, Copy, Download, History, ListOrdered, Maximize2, PanelLeftClose, PanelLeftOpen, Pause, Play, Square, Trash2, Workflow } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpToLine, Copy, Download, History, ListOrdered, Maximize2, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Square, Trash2, Workflow } from 'lucide-react'
 import { api, type RunStepMetric } from '../../api/client'
 import { t } from '../../locale'
 import { Back, Empty, Operations, OpsDialog, Pager, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
@@ -299,6 +299,15 @@ export function RunsView({ runs, queue, activeRuns, selectedRunId, onSelectRun, 
                     </button>}
                     <button className="danger" disabled={busy} onClick={() => act(() => api.stopRun(run.id))}><Square/>{t('急停','Stop')}</button>
                   </>}
+                  {!running && <button className="run-action" disabled={busy}
+                    title={t('用相同版本和变量重新运行','Run again with the same version and variables')}
+                    aria-label={t('重新运行','Rerun')}
+                    onClick={() => ask(t('重新运行','Rerun'),
+                      t('将使用相同版本与变量重新执行该流程，可能重复此前的操作。确认继续？','This reruns the workflow with the same version and variables and may repeat earlier actions. Continue?'),
+                      () => act(async () => {
+                        await api.rerun(run.id)
+                        onNotify(t('已创建新的运行','New run created'), 'success')
+                      }))}><RotateCcw/><span>{t('重新运行','Rerun')}</span></button>}
                   <button className="run-action" title={t('导出完整记录（含日志与步骤指标）','Export full record with logs and metrics')}
                     aria-label={t('导出完整记录','Export full record')} onClick={exportBundle}><Download/><span>{t('记录包','Record')}</span></button>
                   <button className="primary run-action" title={editLabel} aria-label={editLabel} onClick={() => onEdit(run.workflow_id)}>

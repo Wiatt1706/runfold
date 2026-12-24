@@ -100,6 +100,11 @@ async def lifespan(_app: FastAPI):
         try:
             try_load_native_sensory_motor()
             broadcaster.add_hook(relay_client.forward_event)
+            try:
+                from app.core import push_service
+                broadcaster.add_hook(push_service.on_event)
+            except Exception:
+                pass
             ensure_device_identity()
             recorder.set_callbacks(on_change=_on_recorder_change, on_finish=_on_recorder_finish)
             schedule_manager.start()
@@ -133,6 +138,11 @@ async def lifespan(_app: FastAPI):
                 logging.exception("关闭服务时保存录制失败")
             remote.access.disconnect()
             keep_awake_guard.stop()
+            try:
+                from app.core import push_service
+                broadcaster.remove_hook(push_service.on_event)
+            except Exception:
+                pass
             relay_client.stop()
             hotkey_manager.stop()
             tunnel_manager.stop(persist=False)

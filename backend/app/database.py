@@ -7,6 +7,7 @@ from app.config import DB_PATH, SECRET_KEY_PATH
 from app.models import DataPoolCreate, WorkflowCreate, new_id
 from app.storage.connection import NETWORK_SECRETS, StorageBackend, VaultCipher as _BaseVaultCipher, utc_now_iso
 from app.storage.ai_usage_repo import AiUsageRepositoryMixin
+from app.storage.push_repo import PushRepositoryMixin
 from app.storage.fleet_repo import FleetRepositoryMixin
 from app.storage.memory_repo import MemoryRepositoryMixin
 from app.storage.metrics_repo import MetricsRepositoryMixin
@@ -35,6 +36,7 @@ class Database(
     RunRepositoryMixin,
     MetricsRepositoryMixin,
     AiUsageRepositoryMixin,
+    PushRepositoryMixin,
     PoolRepositoryMixin,
     VaultRepositoryMixin,
     MemoryRepositoryMixin,

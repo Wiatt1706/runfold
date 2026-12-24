@@ -1,3 +1,5 @@
+.live-log-line { content-visibility: auto; contain-intrinsic-size: auto 22px; }
+
 .studio-nav {
   --rail: 224px;
   width: var(--rail);

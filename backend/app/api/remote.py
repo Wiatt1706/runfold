@@ -355,6 +355,45 @@ def pair_status(pending_id: str):
     return res
 
 
+class PushSubscribeReq(BaseModel):
+    endpoint: str = Field(min_length=8, max_length=2048)
+    p256dh: str = Field(min_length=16, max_length=256)
+    auth: str = Field(min_length=8, max_length=128)
+    label: str = Field(default="", max_length=80)
+    host: str = Field(default="", max_length=80)
+
+
+class PushUnsubscribeReq(BaseModel):
+    endpoint: str = Field(min_length=8, max_length=2048)
+
+
+@router.get("/push/key", dependencies=[Depends(pin_required)])
+def push_key():
+    from app.core.push_service import public_key
+    return {
+        "public_key": public_key(db),
+        "count": db.count_push_subscriptions(),
+    }
+
+
+@router.post("/push/subscribe", dependencies=[Depends(pin_required)])
+def push_subscribe(req: PushSubscribeReq):
+    from app.core.push_service import validate_endpoint, validate_subscription_keys
+    try:
+        endpoint = validate_endpoint(req.endpoint)
+        p256dh, auth = validate_subscription_keys(req.p256dh, req.auth)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.upsert_push_subscription(endpoint, p256dh, auth, label=req.label, host_label=req.host)
+    return {"ok": True, "count": db.count_push_subscriptions()}
+
+
+@router.post("/push/unsubscribe", dependencies=[Depends(pin_required)])
+def push_unsubscribe(req: PushUnsubscribeReq):
+    db.delete_push_subscription(req.endpoint.strip())
+    return {"ok": True, "count": db.count_push_subscriptions()}
+
+
 class Pair(Proof):
     client: str = Field(pattern="^[a-f0-9]{64}$")
 

@@ -179,6 +179,7 @@ class ScheduleCreate(BaseModel):
     prevent_overlap: bool = True
     max_retries: int = 0
     timezone: str = Field(default="", max_length=64)
+    catch_up_missed: bool = False
 
 
 class ScheduleUpdate(BaseModel):
@@ -194,6 +195,7 @@ class ScheduleUpdate(BaseModel):
     prevent_overlap: Optional[bool] = None
     max_retries: Optional[int] = None
     timezone: Optional[str] = Field(default=None, max_length=64)
+    catch_up_missed: Optional[bool] = None
 
 
 class Schedule(ScheduleCreate):

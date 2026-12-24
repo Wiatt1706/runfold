@@ -39,11 +39,12 @@ import type {
 } from './types'
 import type { CreationOptions } from './components/Blueprints/BlueprintsView'
 import { DashboardView } from './components/Dashboard/DashboardView'
-import { SettingsModal, SECTIONS, type SettingsSection } from './components/SettingsModal'
+import { SECTIONS, type SettingsSection } from './components/settingsSections'
 import { APP_VERSION } from './constants/release'
-import { DesktopShare } from './components/DesktopShare'
 import { checkRun, localShare } from './api/remote'
 
+const SettingsModal = React.lazy(() => import('./components/SettingsModal').then(m => ({ default: m.SettingsModal })))
+const DesktopShare = React.lazy(() => import('./components/DesktopShare').then(m => ({ default: m.DesktopShare })))
 const WorkflowWorkbench = React.lazy(() => import('./components/WorkflowEditor/WorkflowWorkbench').then(m => ({ default: m.WorkflowWorkbench })))
 const ScreenToolsView = React.lazy(() => import('./components/ScreenTools/ScreenToolsView').then(m => ({ default: m.ScreenToolsView })))
 const CreateWorkflowDialog = React.lazy(() => import('./components/Blueprints/BlueprintsView').then(m => ({ default: m.CreateWorkflowDialog })))
@@ -107,6 +108,7 @@ export default function DesktopStudioApp() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
 
   const openSettings = useCallback((sec: SettingsSection = 'general') => {
+    void import('./components/SettingsModal')
     setSettingsSection(sec)
     setSettingsOpen(true)
   }, [])
@@ -811,7 +813,7 @@ export default function DesktopStudioApp() {
                 <div className="text-[#80868b]">等待任务执行输出...</div>
               ) : (
                 liveLogs.map((l, i) => (
-                  <div key={i} className="flex items-start gap-2.5 leading-relaxed">
+                  <div key={i} className="live-log-line flex items-start gap-2.5 leading-relaxed">
                     <span className="text-[#80868b] shrink-0 tabular-nums">{l.timestamp}</span>
                     <span
                       className={
@@ -885,15 +887,17 @@ export default function DesktopStudioApp() {
         </footer>
       </div>
 
-      {/* System settings */}
-      <SettingsModal
-        open={settingsOpen}
-        initialSection={settingsSection}
-        updateInfo={updateInfo}
-        onCheckUpdate={(force) => checkDesktopUpdate(Boolean(force), false)}
-        onClose={() => setSettingsOpen(false)}
-        onNotify={notify}
-      />
+      {/* System settings (lazy chunk) */}
+      {settingsOpen && <React.Suspense fallback={null}>
+        <SettingsModal
+          open={settingsOpen}
+          initialSection={settingsSection}
+          updateInfo={updateInfo}
+          onCheckUpdate={(force) => checkDesktopUpdate(Boolean(force), false)}
+          onClose={() => setSettingsOpen(false)}
+          onNotify={notify}
+        />
+      </React.Suspense>}
 
       {/* Command palette */}
       {cmdOpen && (
@@ -974,10 +978,12 @@ export default function DesktopStudioApp() {
         </div>
       )}
 
-      {showMobileModal && mobileInfo && <DesktopShare initial={mobileInfo}
-        close={()=>setShowMobileModal(false)} refresh={refreshShare}
-        settings={()=>{setShowMobileModal(false);openSettings('network')}}
-        test={async()=>{await api.createDemoApproval();await refreshAll();notify(t('已发送模拟协助请求','Test request sent'),'success')}}/>}
+      {showMobileModal && mobileInfo && <React.Suspense fallback={null}>
+        <DesktopShare initial={mobileInfo}
+          close={()=>setShowMobileModal(false)} refresh={refreshShare}
+          settings={()=>{setShowMobileModal(false);openSettings('network')}}
+          test={async()=>{await api.createDemoApproval();await refreshAll();notify(t('已发送模拟协助请求','Test request sent'),'success')}}/>
+      </React.Suspense>}
 
       {/* Google Material 3 Light Toast Stack */}
       <div className="fixed bottom-5 right-5 z-[90] space-y-2 max-w-[min(384px,90vw)] pointer-events-none">

@@ -1,24 +1,91 @@
-import { isCapacitorNative, clientRoute } from '../runtime'
+import { isCapacitorNative } from '../runtime'
+import { req } from '../api/client'
 
 /**
  * Unified Mobile Alerting Bridge:
  * 1. Native Capacitor LocalNotifications (when compiled as Android .apk / iOS .ipa)
- * 2. Service Worker / Web Notification API (PWA & Mobile Browser)
+ * 2. Service Worker Web Push + Web Notification API (PWA & Mobile Browser)
  * 3. Offline Web Audio dual-tone chime + Haptic vibration
  */
 
 let audioCtx: AudioContext | null = null
+let pushActive = false
+let pushSync: Promise<boolean> | null = null
 
 export { isCapacitorNative }
 
-export async function registerCompanionSW(): Promise<void> {
-  if ('serviceWorker' in navigator && !isCapacitorNative() && !clientRoute.relay) {
-    try {
-      await navigator.serviceWorker.register('./sw.js')
-    } catch {
-      // ignore if served over non-https LAN without SW privilege
-    }
+export function isPushActive(): boolean {
+  return pushActive
+}
+
+export async function registerCompanionSW(): Promise<ServiceWorkerRegistration | null> {
+  if (!('serviceWorker' in navigator) || isCapacitorNative()) return null
+  try {
+    return await navigator.serviceWorker.register('./sw.js')
+  } catch {
+    // ignore if served over non-https LAN without SW privilege
+    return null
   }
+}
+
+function urlBase64ToBytes(value: string): Uint8Array {
+  const raw = atob((value + '='.repeat((4 - (value.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/'))
+  return Uint8Array.from(raw, ch => ch.charCodeAt(0))
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index])
+}
+
+export function ensurePushSubscription(hosts: { baseUrl: string; pin: string }[]): Promise<boolean> {
+  if (pushSync) return pushSync
+  pushSync = (async () => {
+    try {
+      if (isCapacitorNative() || !('serviceWorker' in navigator) || !('PushManager' in window)
+          || !('Notification' in window) || Notification.permission !== 'granted') return false
+      const registration = await registerCompanionSW()
+      if (!registration) return false
+      let key: { public_key: string } | null = null
+      for (const host of hosts) {
+        try {
+          key = await req<{ public_key: string }>('/api/remote/push/key', undefined, host)
+          if (key?.public_key) break
+        } catch { /* try next computer */ }
+      }
+      if (!key?.public_key) return false
+      const applicationServerKey = urlBase64ToBytes(key.public_key)
+      let subscription = await registration.pushManager.getSubscription()
+      const existingKey = subscription?.options.applicationServerKey
+      if (!subscription || !existingKey || !sameBytes(new Uint8Array(existingKey), applicationServerKey)) {
+        if (subscription) await subscription.unsubscribe().catch(() => {})
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: applicationServerKey as BufferSource,
+        })
+      }
+      const payload = subscription.toJSON()
+      if (!payload.endpoint || !payload.keys?.p256dh || !payload.keys?.auth) return false
+      const body = JSON.stringify({
+        endpoint: payload.endpoint,
+        p256dh: payload.keys.p256dh,
+        auth: payload.keys.auth,
+        label: navigator.platform || '',
+        host: '',
+      })
+      let subscribed = false
+      for (const host of hosts) {
+        try {
+          await req('/api/remote/push/subscribe', { method: 'POST', body }, host)
+          subscribed = true
+        } catch { /* one unreachable computer must not disable the rest */ }
+      }
+      pushActive = subscribed
+      return subscribed
+    } catch {
+      return false
+    }
+  })().finally(() => { pushSync = null })
+  return pushSync
 }
 
 export function playAlertChime(): void {
@@ -77,12 +144,15 @@ export async function requestAlertPermissions(): Promise<{ granted: boolean; cha
 }
 
 type ApprovalTarget = {hostId:string; approvalId:string}
+type TapPayload = {hostId?:string; approvalId?:string}
 const tap = 'runfold:approval-tap'
 
 export function onApprovalTap(open: (target:ApprovalTarget)=>void) {
   let alive = true
-  const receive = (data?: ApprovalTarget) => {
-    if (alive && typeof data?.hostId === 'string' && typeof data.approvalId === 'string') open(data)
+  const receive = (data?: TapPayload) => {
+    if (alive && typeof data?.approvalId === 'string' && data.approvalId) {
+      open({hostId: typeof data.hostId === 'string' ? data.hostId : '', approvalId: data.approvalId})
+    }
   }
   const message = (e:MessageEvent) => {
     if (e.source && e.source === navigator.serviceWorker.controller && e.data?.type === tap) receive(e.data.target)
@@ -102,6 +172,8 @@ export function onApprovalTap(open: (target:ApprovalTarget)=>void) {
 }
 
 export async function triggerUrgentNotification(title: string, body: string, target?:ApprovalTarget): Promise<void> {
+  // Web Push already wakes the device with an OS notification while hidden.
+  if (typeof document !== 'undefined' && document.hidden && pushActive) return
   // 1. Vibration + crisp sound chime
   try {
     navigator.vibrate?.([180, 80, 220, 80, 180])

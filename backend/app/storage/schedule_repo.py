@@ -66,6 +66,7 @@ class ScheduleRepositoryMixin:
             prevent_overlap=bool(row["prevent_overlap"]),
             max_retries=row["max_retries"] or 0,
             timezone=(row["timezone"] or "") if "timezone" in row.keys() else "",
+            catch_up_missed=bool(row["catch_up_missed"]) if "catch_up_missed" in row.keys() else False,
             last_run_at=row["last_run_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -109,8 +110,8 @@ class ScheduleRepositoryMixin:
                 INSERT INTO schedules (
                     id, workflow_id, name, enabled, trigger_type, cron_expr,
                     interval_seconds, run_at, variables_json, prevent_overlap,
-                    max_retries, timezone, created_at, updated_at, version_id, version_number
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_retries, timezone, catch_up_missed, created_at, updated_at, version_id, version_number
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -125,6 +126,7 @@ class ScheduleRepositoryMixin:
                     1 if data.prevent_overlap else 0,
                     data.max_retries,
                     (data.timezone or "").strip(),
+                    1 if data.catch_up_missed else 0,
                     now,
                     now,
                     data.version_id,
@@ -158,7 +160,7 @@ class ScheduleRepositoryMixin:
                 UPDATE schedules SET
                     name = ?, enabled = ?, trigger_type = ?, cron_expr = ?,
                     interval_seconds = ?, run_at = ?, variables_json = ?,
-                    prevent_overlap = ?, max_retries = ?, timezone = ?, updated_at = ?, version_id = ?, version_number = ?
+                    prevent_overlap = ?, max_retries = ?, timezone = ?, catch_up_missed = ?, updated_at = ?, version_id = ?, version_number = ?
                 WHERE id = ?
                 """,
                 (
@@ -172,6 +174,7 @@ class ScheduleRepositoryMixin:
                     1 if merged["prevent_overlap"] else 0,
                     merged["max_retries"],
                     (merged.get("timezone") or "").strip(),
+                    1 if merged.get("catch_up_missed") else 0,
                     updated_at,
                     version_id,
                     number,
@@ -211,9 +214,11 @@ class ScheduleRepositoryMixin:
         workflow_id: str, workflow_name: str, trigger_type: str, total_steps: int,
         variables: dict[str, Any], *, overlapping: bool = False, conflict_reason: str = "",
         expected_version_id: str | None = None, expected_version_number: int | None = None,
+        allow_late: bool = False,
     ) -> str:
         """Claim the tick and persist its queued run in one SQLite transaction."""
         instant = scheduled_instant(datetime.fromisoformat(scheduled_for))
+        late = not _in_dispatch_window(instant)
         now = utc_now_iso()
         with self._tx() as conn:  # type: ignore[attr-defined]
             claimed = conn.execute(
@@ -240,7 +245,7 @@ class ScheduleRepositoryMixin:
                 expected_version_id != sch.version_id or expected_version_number != sch.version_number
             ):
                 reason = "计划版本已变更"
-            elif not _in_dispatch_window(instant):
+            elif late and not allow_late:
                 status, reason = "missed", "已超出计划触发时间窗口"
             elif sch.prevent_overlap and overlapping:
                 reason = "此流程正在运行或已排队"
@@ -264,8 +269,8 @@ class ScheduleRepositoryMixin:
             run_id = insert_run(conn, workflow_id, workflow_name, trigger_type, total_steps, variables,
                                 queued=True, version_id=sch.version_id, version_number=sch.version_number, now=now)
             conn.execute(
-                "UPDATE schedule_occurrences SET run_id = ? WHERE schedule_id = ? AND scheduled_for = ?",
-                (run_id, schedule_id, instant),
+                "UPDATE schedule_occurrences SET run_id = ?, reason = ? WHERE schedule_id = ? AND scheduled_for = ?",
+                (run_id, "启动后补跑错过的计划" if late else "", schedule_id, instant),
             )
             conn.execute("UPDATE schedules SET last_run_at = ? WHERE id = ?", (now, schedule_id))
             return run_id

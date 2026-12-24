@@ -123,6 +123,7 @@ export interface Schedule extends WorkflowVersionRef {
   prevent_overlap: boolean
   max_retries: number
   timezone?: string
+  catch_up_missed?: boolean
   next_run_at?: string | null
   last_run_at?: string | null
   created_at: string

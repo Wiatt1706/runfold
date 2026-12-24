@@ -185,6 +185,19 @@ fs.writeFileSync(manifestPath, manifest, 'utf8')
 console.log('Patched AndroidManifest.xml with cleartext LAN + notification permissions.')
 
 // 5. Patch android/app/build.gradle (versionCode, versionName, and release signing)
+const keystorePath = (process.env.ANDROID_KEYSTORE_PATH || '').trim()
+const signingRequired = ['1', 'true', 'yes'].includes((process.env.ANDROID_SIGNING_REQUIRED || '').trim().toLowerCase())
+const keystoreConfigured = Boolean(keystorePath && fs.existsSync(keystorePath))
+if (signingRequired && !keystoreConfigured) {
+  throw new Error('ANDROID_SIGNING_REQUIRED is enabled but ANDROID_KEYSTORE_PATH is missing or unreadable')
+}
+if (keystoreConfigured && (!process.env.ANDROID_KEYSTORE_PASSWORD || !process.env.ANDROID_KEY_ALIAS || !process.env.ANDROID_KEY_PASSWORD)) {
+  throw new Error('Android release keystore requires ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD')
+}
+if (!keystoreConfigured && !signingRequired) {
+  console.warn('Android release signing is not configured; Gradle will fall back to debug signing. Set ANDROID_SIGNING_REQUIRED=true for production.')
+}
+
 const gradlePath = path.join(appDir, 'build.gradle')
 let gradle = fs.readFileSync(gradlePath, 'utf8')
 if (!gradle.includes('io.github.webrtc-sdk:android:')) {
@@ -197,13 +210,25 @@ gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${version}"`)
 if (!gradle.includes('AUTOFORGE_RELEASE_SIGNING')) {
   const signingSnippet = `
     // AUTOFORGE_RELEASE_SIGNING
+    def releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    def releaseKeystoreConfigured = releaseKeystorePath && new File(releaseKeystorePath).exists()
+    def releaseSigningRequired = (System.getenv("ANDROID_SIGNING_REQUIRED") ?: "").trim().toLowerCase() in ["1", "true", "yes"]
+    if (releaseSigningRequired && !releaseKeystoreConfigured) {
+        throw new GradleException("ANDROID_SIGNING_REQUIRED is enabled but ANDROID_KEYSTORE_PATH is missing or unreadable")
+    }
     signingConfigs {
-        if (System.getenv("ANDROID_KEYSTORE_PATH") && new File(System.getenv("ANDROID_KEYSTORE_PATH")).exists()) {
+        if (releaseKeystoreConfigured) {
             release {
-                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))
-                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "autoforge123"
-                keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "autoforge"
-                keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: "autoforge123"
+                def storePass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                def keyAliasValue = System.getenv("ANDROID_KEY_ALIAS")
+                def keyPass = System.getenv("ANDROID_KEY_PASSWORD")
+                if (!storePass || !keyAliasValue || !keyPass) {
+                    throw new GradleException("Missing ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD")
+                }
+                storeFile file(releaseKeystorePath)
+                storePassword storePass
+                keyAlias keyAliasValue
+                keyPassword keyPass
             }
         }
     }
@@ -211,7 +236,7 @@ if (!gradle.includes('AUTOFORGE_RELEASE_SIGNING')) {
   gradle = gradle.replace('buildTypes {', `${signingSnippet}\n    buildTypes {`)
   gradle = gradle.replace(
     /buildTypes\s*\{\s*release\s*\{/,
-    `buildTypes {\n        release {\n            signingConfig ((System.getenv("ANDROID_KEYSTORE_PATH") && new File(System.getenv("ANDROID_KEYSTORE_PATH")).exists()) ? signingConfigs.release : signingConfigs.debug)`
+    `buildTypes {\n        release {\n            signingConfig (releaseKeystoreConfigured ? signingConfigs.release : signingConfigs.debug)`
   )
 }
 

@@ -231,6 +231,8 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
             ...(sch.variables ? { variables: sch.variables } : {}),
             ...(sch.prevent_overlap !== undefined ? { prevent_overlap: sch.prevent_overlap } : {}),
             ...(sch.max_retries !== undefined ? { max_retries: sch.max_retries } : {}),
+            ...(sch.timezone ? { timezone: sch.timezone } : {}),
+            ...(sch.catch_up_missed !== undefined ? { catch_up_missed: sch.catch_up_missed } : {}),
           })
         }
         scheduleLabel = planned[0].cron_expr || t('已配置定时', 'Scheduled')

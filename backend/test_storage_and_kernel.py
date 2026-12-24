@@ -1012,6 +1012,265 @@ class FeatureOptimizationTests(unittest.TestCase):
                 conn.execute("DELETE FROM ai_usage_daily")
                 conn.execute("DELETE FROM ai_budget_alerts")
 
+    def test_web_push_crypto_subscriptions_and_api(self):
+        import base64
+        import json
+        import os
+        import time
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from app.core import push_service
+
+        ua_private = ec.generate_private_key(ec.SECP256R1())
+        ua_public = ua_private.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint,
+        )
+        auth_secret = os.urandom(16)
+        def b64(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+        p256dh = b64(ua_public)
+        auth = b64(auth_secret)
+
+        # RFC 8291 encryption round-trip.
+        payload = json.dumps({"title": "后台提醒", "body": "审批等待处理"}, ensure_ascii=False).encode()
+        encrypted = push_service.encrypt_payload(payload, p256dh, auth)
+        salt, record_size, id_len = encrypted[:16], int.from_bytes(encrypted[16:20], "big"), encrypted[20]
+        as_public = encrypted[21:21 + id_len]
+        ciphertext = encrypted[21 + id_len:]
+        self.assertEqual(record_size, 4096)
+        self.assertEqual(len(as_public), 65)
+        as_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), as_public)
+        shared = ua_private.exchange(ec.ECDH(), as_key)
+        ikm = push_service._hkdf(shared, auth_secret, b"WebPush: info\x00" + ua_public + as_public, 32)
+        cek = push_service._hkdf(ikm, salt, b"Content-Encoding: aes128gcm\x00", 16)
+        nonce = push_service._hkdf(ikm, salt, b"Content-Encoding: nonce\x00", 12)
+        plain = AESGCM(cek).decrypt(nonce, ciphertext, None)
+        self.assertEqual(plain[:-1], payload)
+        self.assertEqual(plain[-1], 2)
+
+        # VAPID key is stable, stored encrypted and signs valid ES256 tokens.
+        public_key = push_service.public_key(db)
+        self.assertEqual(public_key, push_service.public_key(db))
+        with db._tx() as conn:
+            stored = conn.execute("SELECT value_text FROM global_config WHERE key = 'push_vapid_private'").fetchone()
+        self.assertTrue(stored)
+        self.assertNotIn("BEGIN PRIVATE KEY", stored["value_text"])
+        endpoint = "https://fcm.googleapis.com/fcm/send/runfold-test"
+        auth_header = push_service.build_vapid_authorization(endpoint, db)
+        self.assertTrue(auth_header.startswith("vapid t="))
+        token = auth_header[len("vapid t="):].split(", k=", 1)[0]
+        header_b64, claims_b64, sig_b64 = token.split(".")
+        claims = json.loads(push_service.decode_b64url(claims_b64))
+        self.assertEqual(claims["aud"], "https://fcm.googleapis.com")
+        self.assertGreater(claims["exp"], int(time.time()))
+        raw_sig = push_service.decode_b64url(sig_b64)
+        r = int.from_bytes(raw_sig[:32], "big")
+        s = int.from_bytes(raw_sig[32:], "big")
+        pub_key = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), push_service.decode_b64url(public_key),
+        )
+        pub_key.verify(
+            encode_dss_signature(r, s), f"{header_b64}.{claims_b64}".encode("ascii"),
+            ec.ECDSA(hashes.SHA256()),
+        )
+
+        # Subscription lifecycle and failure auto-disable.
+        db.upsert_push_subscription(endpoint, p256dh, auth, label="phone", host_label="pc")
+        self.assertEqual(db.count_push_subscriptions(), 1)
+        for _ in range(5):
+            db.mark_push_result(endpoint, False)
+        self.assertEqual(db.count_push_subscriptions(), 0)
+        disabled = db.list_push_subscriptions(include_disabled=True)
+        self.assertTrue(any(row["endpoint"] == endpoint and row["disabled"] == 1 for row in disabled))
+        db.upsert_push_subscription(endpoint, p256dh, auth, label="phone", host_label="pc")
+        self.assertEqual(db.count_push_subscriptions(), 1)
+        db.mark_push_result(endpoint, True)
+        db.delete_push_subscription(endpoint)
+        self.assertEqual(db.count_push_subscriptions(), 0)
+
+        # Event bridge respects approval and failure notification semantics.
+        with patch.object(push_service, "notify_mobile") as notify:
+            push_service.on_event("approval_created", {
+                "id": "apr_test", "title": "确认提交", "workflow_name": "日报流程", "prompt": "请检查截图",
+            }, database=db)
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[2], {"approvalId": "apr_test"})
+
+        orig = db.get_global_config()
+        try:
+            db.save_global_config(orig.model_copy(update={"mobile_pin": "2468"}))
+            with self._local_client() as client:
+                headers = {"X-AutoForge-Pin": "2468"}
+                key_resp = client.get("/api/remote/push/key", headers=headers)
+                self.assertEqual(key_resp.status_code, 200)
+                self.assertEqual(key_resp.json()["public_key"], public_key)
+                bad = client.post("/api/remote/push/subscribe", headers=headers, json={
+                    "endpoint": "http://127.0.0.1/push", "p256dh": p256dh, "auth": auth,
+                })
+                self.assertEqual(bad.status_code, 422)
+                subscribed = client.post("/api/remote/push/subscribe", headers=headers, json={
+                    "endpoint": endpoint, "p256dh": p256dh, "auth": auth, "label": "phone", "host": "pc",
+                })
+                self.assertEqual(subscribed.status_code, 200)
+                self.assertGreaterEqual(subscribed.json()["count"], 1)
+                removed = client.post("/api/remote/push/unsubscribe", headers=headers, json={"endpoint": endpoint})
+                self.assertEqual(removed.status_code, 200)
+                self.assertEqual(removed.json()["count"], 0)
+        finally:
+            db.save_global_config(orig)
+            db.delete_push_subscription(endpoint)
+
+    def test_rerun_completed_run_reuses_version_variables_and_rejects_active(self):
+        from app.api import runs as runs_api
+        from app.database import utc_now_iso
+
+        wf = db.create_workflow(WorkflowCreate(name="重跑验证流程", steps=[]))
+        run_id = db.create_run(wf.id, wf.name, "manual", 0, {"order": "A-1"}, queued=False)
+        db.update_run(run_id, status="failed", finished_at=utc_now_iso(), error_message="boom")
+        active_id = ""
+        missing_version_id = db.create_run(
+            wf.id, wf.name, "manual", 0, {}, queued=False, version_id="ver_missing",
+        )
+        db.update_run(missing_version_id, status="completed", finished_at=utc_now_iso())
+        try:
+            with self._local_client() as client:
+                active_id = db.create_run(wf.id, wf.name, "manual", 0, {}, queued=True)
+                with patch.object(runs_api.runner, "start_workflow_async", return_value="run_rerun") as start:
+                    resp = client.post(f"/api/runs/{run_id}/rerun")
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertEqual(resp.json(), {"ok": True, "run_id": "run_rerun"})
+                    kwargs = start.call_args.kwargs
+                    self.assertEqual(kwargs["override_vars"], {"order": "A-1"})
+                    self.assertEqual(kwargs["trigger_type"], "rerun")
+                    self.assertEqual(kwargs["version_id"], "")
+                    self.assertIsNone(kwargs["frozen_workflows"])
+                active = client.post(f"/api/runs/{active_id}/rerun")
+                self.assertEqual(active.status_code, 409)
+                missing = client.post(f"/api/runs/{missing_version_id}/rerun")
+                self.assertEqual(missing.status_code, 409)
+                self.assertEqual(client.post("/api/runs/run_not_exist/rerun").status_code, 404)
+                deleted_wf = db.create_workflow(WorkflowCreate(name="待删除", steps=[]))
+                orphan_id = db.create_run(deleted_wf.id, deleted_wf.name, "manual", 0, {}, queued=False)
+                db.update_run(orphan_id, status="completed", finished_at=utc_now_iso())
+                db.delete_workflow(deleted_wf.id)
+                orphan = client.post(f"/api/runs/{orphan_id}/rerun")
+                self.assertEqual(orphan.status_code, 404)
+                db.delete_run(orphan_id)
+        finally:
+            for rid in (run_id, active_id, missing_version_id):
+                db.update_run(rid, status="stopped")
+                db.delete_run(rid)
+            db.delete_workflow(wf.id)
+
+    def test_schedule_catch_up_missed_on_startup_and_late_dispatch(self):
+        from datetime import datetime, timedelta, timezone
+        from app.core import scheduler as scheduler_module
+        from app.models import ScheduleCreate, ScheduleUpdate
+        from app.storage.schedule_schema import schedule_revision, scheduled_instant, workflow_revision
+
+        wf = db.create_workflow(WorkflowCreate(name="重启补跑流程", steps=[]))
+        sch = db.create_schedule(ScheduleCreate(
+            workflow_id=wf.id, name="每分钟补跑计划", trigger_type="cron",
+            cron_expr="* * * * *", enabled=True, catch_up_missed=True,
+        ))
+        self.assertTrue(sch.catch_up_missed)
+        updated = db.update_schedule(sch.id, ScheduleUpdate(prevent_overlap=False))
+        self.assertTrue(updated.catch_up_missed)
+
+        now = datetime.now(timezone.utc)
+        old_iso = (now - timedelta(minutes=10)).isoformat()
+        with db._tx() as conn:
+            conn.execute(
+                "UPDATE schedules SET updated_at = ?, last_run_at = NULL WHERE id = ?",
+                (old_iso, sch.id),
+            )
+        sch = db.get_schedule(sch.id)
+        missed = scheduler_module.latest_missed_fire_time(sch, now)
+        self.assertIsNotNone(missed)
+        self.assertGreater(missed, now - timedelta(seconds=90))
+        self.assertLessEqual(missed, now)
+        self.assertIsNone(
+            scheduler_module.latest_missed_fire_time(sch.model_copy(update={"catch_up_missed": False}), now)
+        )
+        interval_sch = sch.model_copy(update={
+            "trigger_type": "interval", "cron_expr": None, "interval_seconds": 60,
+        })
+        self.assertIsNotNone(scheduler_module.latest_missed_fire_time(interval_sch, now))
+
+        manager = scheduler_module.ScheduleManager()
+        calls = []
+
+        def fake_start(workflow, **kwargs):
+            calls.append((workflow, kwargs))
+            return f"catchup-{len(calls)}"
+
+        created_run_ids = []
+        try:
+            with patch.object(scheduler_module.runner, "start_workflow_async", side_effect=fake_start):
+                manager._add_job(sch, catch_up=True)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1]["schedule_allow_late"])
+            self.assertEqual(calls[0][1]["schedule_occurrence"][0], sch.id)
+            self.assertEqual(calls[0][1]["schedule_occurrence"][1], scheduled_instant(missed))
+
+            # Late ticks are rejected normally and accepted only with explicit catch-up permission.
+            late_denied = scheduled_instant(now - timedelta(minutes=5))
+            denied = db.create_scheduled_run(
+                sch.id, late_denied, schedule_revision(sch), workflow_revision(wf),
+                wf.id, wf.name, "schedule:补跑", 0, {},
+            )
+            self.assertEqual(denied, "")
+            occurrences = db.list_schedule_occurrences(sch.id, 10)
+            self.assertTrue(any(row["scheduled_for"] == late_denied and row["status"] == "missed" for row in occurrences))
+
+            late_allowed = scheduled_instant(now - timedelta(minutes=6))
+            allowed = db.create_scheduled_run(
+                sch.id, late_allowed, schedule_revision(sch), workflow_revision(wf),
+                wf.id, wf.name, "schedule:补跑", 0, {}, allow_late=True,
+            )
+            self.assertTrue(allowed)
+            created_run_ids.append(allowed)
+            occurrences = db.list_schedule_occurrences(sch.id, 10)
+            row = next(item for item in occurrences if item["scheduled_for"] == late_allowed)
+            self.assertEqual(row["run_id"], allowed)
+            self.assertIn("补跑", row["reason"])
+
+            # An already executed once schedule must not be replayed.
+            past_once = db.create_schedule(ScheduleCreate(
+                workflow_id=wf.id, name="单次补跑计划", trigger_type="once",
+                run_at=(now + timedelta(minutes=5)).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                enabled=True, catch_up_missed=True,
+            ))
+            past_local = (now - timedelta(minutes=5)).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            with db._tx() as conn:
+                conn.execute("UPDATE schedules SET run_at = ? WHERE id = ?", (past_local, past_once.id))
+            once_sch = db.get_schedule(past_once.id)
+            calls.clear()
+            with patch.object(scheduler_module.runner, "start_workflow_async", side_effect=fake_start):
+                manager._add_job(once_sch, catch_up=True)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1]["schedule_allow_late"])
+            done = db.get_schedule(past_once.id)
+            with db._tx() as conn:
+                conn.execute("UPDATE schedules SET last_run_at = ? WHERE id = ?", (now.isoformat(), past_once.id))
+            done = db.get_schedule(past_once.id)
+            calls.clear()
+            with patch.object(scheduler_module.runner, "start_workflow_async", side_effect=fake_start):
+                manager._add_job(done, catch_up=True)
+            self.assertEqual(calls, [])
+            db.delete_schedule(past_once.id)
+        finally:
+            manager._scheduler.remove_all_jobs()
+            for run_id in created_run_ids:
+                db.update_run(run_id, status="stopped")
+                db.delete_run(run_id)
+            with db._tx() as conn:
+                conn.execute("DELETE FROM schedule_occurrences WHERE schedule_id = ?", (sch.id,))
+            db.delete_schedule(sch.id)
+            db.delete_workflow(wf.id)
+
     def test_schedule_timezone_persistence_and_retry_notification(self):
         from datetime import datetime, timezone
         import os

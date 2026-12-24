@@ -1442,6 +1442,8 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                           ...(sch.variables ? { variables: sch.variables } : {}),
                           ...(sch.prevent_overlap !== undefined ? { prevent_overlap: sch.prevent_overlap } : {}),
                           ...(sch.max_retries !== undefined ? { max_retries: sch.max_retries } : {}),
+                          ...(sch.timezone ? { timezone: sch.timezone } : {}),
+                          ...(sch.catch_up_missed !== undefined ? { catch_up_missed: sch.catch_up_missed } : {}),
                         })
                       }
                     }
@@ -1477,6 +1479,8 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                         ...(sch.variables ? { variables: sch.variables } : {}),
                         ...(sch.prevent_overlap !== undefined ? { prevent_overlap: sch.prevent_overlap } : {}),
                         ...(sch.max_retries !== undefined ? { max_retries: sch.max_retries } : {}),
+                        ...(sch.timezone ? { timezone: sch.timezone } : {}),
+                        ...(sch.catch_up_missed !== undefined ? { catch_up_missed: sch.catch_up_missed } : {}),
                       })
                     }
                     await onRefresh()
@@ -1507,6 +1511,8 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                           ...(sch.variables ? { variables: sch.variables } : {}),
                           ...(sch.prevent_overlap !== undefined ? { prevent_overlap: sch.prevent_overlap } : {}),
                           ...(sch.max_retries !== undefined ? { max_retries: sch.max_retries } : {}),
+                          ...(sch.timezone ? { timezone: sch.timezone } : {}),
+                          ...(sch.catch_up_missed !== undefined ? { catch_up_missed: sch.catch_up_missed } : {}),
                         })
                       }
                     }

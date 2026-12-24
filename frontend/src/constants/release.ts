@@ -1,5 +1,5 @@
-export const APP_VERSION = '2.25.2'
-export const MOBILE_APP_VERSION = '2.25.2'
+export const APP_VERSION = '2.26.0'
+export const MOBILE_APP_VERSION = '2.26.0'
 export const RELEASE_REPO = 'Wiatt1706/runfold'
 export const EDGE_UPDATE_API = 'https://runfold.top/api/latest'
 export const LATEST_MANIFEST_URL = `https://github.com/${RELEASE_REPO}/releases/latest/download/latest.json`

@@ -289,7 +289,7 @@
 .mc-recent .mc-copy strong {font-size:14px}
 .mc-main[data-tab=ai] .mc-card:has(textarea) button {min-height:44px;min-width:44px;border-radius:50%}
 .mc-main[data-tab=ai] .mc-card:has(textarea) button svg {width:18px;height:18px}
-.mc-logs > div[data-level] {font:12px/1.55 ui-monospace,Consolas,monospace;padding:5px 0;white-space:pre-wrap}
+.mc-logs > div[data-level] {font:12px/1.55 ui-monospace,Consolas,monospace;padding:5px 0;white-space:pre-wrap;content-visibility:auto;contain-intrinsic-block-size:auto 30px}
 .mc-logs > div + div {border-top:1px solid var(--mc-border)}
 .mc-logs time {margin-right:10px;color:#637694}
 .mc-logs [data-level=success] {color:#087855}

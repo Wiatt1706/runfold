@@ -78,18 +78,39 @@
 
 ---
 
-## 四、GitHub Actions 密钥与持久签名配置
+## 四、GitHub Actions 密钥与强签名配置
 
-在仓库 **Settings → Secrets and variables → Actions** 中按需配置：
+在仓库 **Settings → Secrets and variables → Actions** 中配置：
 
-1. **Android 持久覆盖签名**（推荐配置，确保老用户每次弹窗升级可以直接覆盖安装而不提示签名冲突）：
-   ```powershell
-   keytool -genkey -v -keystore autoforge-release.keystore -alias autoforge -keyalg RSA -keysize 2048 -validity 10000
-   [Convert]::ToBase64String([IO.File]::ReadAllBytes("autoforge-release.keystore")) | Set-Clipboard
-   ```
-   对应 Secrets：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`（`autoforge`）、`ANDROID_KEY_PASSWORD`。
-2. **可选：Windows 代码签名证书**：`WINDOWS_CERT_PFX_BASE64`、`WINDOWS_CERT_PASSWORD`。
-3. **可选：官方云中继默认配置**：`OFFICIAL_RELAY_URL`、`OFFICIAL_RELAY_SECRET`（源码留空，仅 CI 编译时注入）。
+### 1. Android 发布签名（生产发布必须开启）
+
+```powershell
+keytool -genkey -v -keystore autoforge-release.keystore -alias autoforge -keyalg RSA -keysize 2048 -validity 10000
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("autoforge-release.keystore")) | Set-Clipboard
+```
+
+- **Secrets**：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
+- **可选固定证书校验**：`ANDROID_SIGNING_SHA256`（填签名证书 SHA-256 指纹，冒号可省略），防止误用错误 Keystore。
+- **企业发布门禁（Variables）**：`ANDROID_SIGNING_REQUIRED=true`。
+  - 开启后缺少 Keystore 或仍使用 Android Debug 证书时，构建直接失败，不会再静默回退到 debug 签名。
+  - Keystore 凭据只要配置了 Base64 但缺少密码、别名或密钥密码，构建也会立即失败。
+- 校验步骤会强制使用 `apksigner verify` 校验签名，并将签名者 DN、SHA-256/SHA-1、校验方案、APK 哈希写入发布产物 `android.signing.json`。
+
+### 2. Windows Authenticode 代码签名（生产发布必须开启）
+
+- **Secrets**：`WINDOWS_CERT_PFX_BASE64`、`WINDOWS_CERT_PASSWORD`。
+- **可选固定证书校验**：`WINDOWS_CERT_SHA1`（签名证书 SHA-1 指纹，空格/冒号可忽略），防止误用错误证书。
+- **企业发布门禁（Variables）**：`WINDOWS_SIGNING_REQUIRED=true`。
+  - 开启后如果缺少证书或找不到 `signtool.exe`，构建直接失败。
+  - 只要配置了证书，签名或校验任意一步失败都会阻断发布。
+- 签名覆盖 `AutoForgeStudio.exe`、`runfold-runo.exe` 和最终 `Runfold-Setup-*.exe`；使用 RFC3161 时间戳，并用 `Get-AuthenticodeSignature` 验证证书链、时间戳及可选的证书指纹，结果写入 `windows.signing.json`。
+- 本地或 CI 复用脚本：[scripts/sign-windows.ps1](../scripts/sign-windows.ps1)。
+
+### 3. 可选：官方云中继默认配置
+
+- **Secrets**：`OFFICIAL_RELAY_URL`、`OFFICIAL_RELAY_SECRET`（源码留空，仅 CI 编译时注入）。
+
+> 非生产分支/Fork 未配置签名时仍可回退到 debug 签名或未签名安装包以便测试；正式对外发布请在仓库 Variables 中开启 `ANDROID_SIGNING_REQUIRED` 与 `WINDOWS_SIGNING_REQUIRED`。
 
 ---
 
