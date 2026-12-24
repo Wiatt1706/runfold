@@ -11,6 +11,7 @@ import android.view.WindowManager;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import org.webrtc.*;
+import org.webrtc.VideoFrame.I420Buffer;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
@@ -275,7 +276,10 @@ public final class ScreenShareService extends Service {
         float scale = Math.min(1f, (float) edge / Math.max(sw, sh));
         int w = Math.max(2, Math.round(sw * scale)) & ~1;
         int h = Math.max(2, Math.round(sh * scale)) & ~1;
-        I420Buffer scaled = frame.cropAndScale(0, 0, sw, sh, w, h);
+        VideoFrame.Buffer cropped = frame.cropAndScale(0, 0, sw, sh, w, h);
+        I420Buffer scaled = cropped instanceof I420Buffer
+                ? (I420Buffer) cropped
+                : cropped.toI420();
         try {
             byte[] nv21 = toNv21(scaled, w, h);
             ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
@@ -289,6 +293,7 @@ public final class ScreenShareService extends Service {
             return result;
         } finally {
             scaled.release();
+            if ((Object) scaled != (Object) cropped) cropped.release();
         }
     }
 
