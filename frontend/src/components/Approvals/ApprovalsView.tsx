@@ -112,7 +112,7 @@ export function ApprovalsView({
             className={`rounded-lg px-3 py-1.5 text-xs font-medium ${showHistory ? 'bg-[#ebf1ff] text-[#2542be]' : 'text-slate-600 hover:bg-slate-100'}`}
             onClick={() => setShowHistory(true)}
           >
-            {t(`历史记录 (${history.length})`, `History (${history.length})`)}
+            {t(`历史记录 · ${history.length}`, `Recent history · ${history.length}`)}
           </button>
         </div>
 
@@ -142,7 +142,7 @@ export function ApprovalsView({
               <ApprovalCard
                 key={item.id}
                 item={item}
-                expanded={expandedId === item.id}
+                expanded={showHistory ? expandedId === item.id : (expandedId === item.id || (!expandedId && pending.length === 1))}
                 onToggle={() => setExpandedId(expandedId === item.id ? '' : item.id)}
                 draft={drafts[item.id] || {}}
                 onDraftChange={next => setDrafts(prev => ({ ...prev, [item.id]: next }))}

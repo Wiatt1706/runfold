@@ -305,7 +305,7 @@ def check_workspace(db):
         assert len(resolutions) == 3 and resolutions[-1][0]["decision"] == "release" and resolutions[-1][1] == 200
         assert db.get_pool(pool_id, status="available")["items"][0]["seq"] == 2
         check_grid(page, db, click, preview)
-        click("Control Canvas · 1")
+        click("Approvals · 1")
         click("Yes")
         preview("approval")
         click("Approve")

@@ -884,7 +884,9 @@ def check():
         page.get_by_role("textbox", name="Describe a task").fill("Hello")
         click("Send")
         page.get_by_text("Welcome to Runfold").wait_for()
-        click("More tools")
+        more_tools = page.get_by_role("button", name="More tools", exact=True)
+        if more_tools.count() and more_tools.first.get_attribute("aria-expanded") == "false":
+            more_tools.first.click()
         click("Schedules")
         click("Home")
         page.get_by_text("Welcome to Runfold").wait_for()

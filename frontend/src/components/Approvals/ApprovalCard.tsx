@@ -133,6 +133,21 @@ export function ApprovalCard({
         </div>
       </button>
 
+      {!isOpen && (a.response_text || a.response_data?.choice || a.response_data?.point) && (
+        <details className="mt-2 pt-2 border-t border-slate-100 text-[12px] text-slate-600">
+          <summary className="cursor-pointer select-none text-[11.5px] font-medium text-slate-500 hover:text-slate-800">
+            {t('查看回复', 'View response')}
+          </summary>
+          <div className="mt-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-slate-800 break-all">
+            {a.response_data?.choice || a.response_text || (
+              a.response_data?.point
+                ? `(${Math.round(Number(a.response_data.point.x || 0))}, ${Math.round(Number(a.response_data.point.y || 0))})`
+                : ''
+            )}
+          </div>
+        </details>
+      )}
+
       {(expanded || (!compact && isOpen && a.approval_type === 'text_input')) && (
         <div className="pt-2.5 mt-2.5 border-t border-slate-100 space-y-2.5">
           {a.prompt && <p className="text-[12px] text-[#475569] whitespace-pre-wrap leading-relaxed">{a.prompt}</p>}
