@@ -74,15 +74,11 @@
 }
 
 /* Shared editor, settings and companion controls */
-.af-ambient-bg, .af-flow-canvas-bg { background: var(--rf-canvas); }
-.af-glass-chrome { background: white; border-color: var(--rf-edge); }
+.af-flow-canvas-bg { background: var(--rf-canvas); }
 .af-card {
   @apply bg-white rounded-2xl border transition-colors duration-150;
   border-color: var(--rf-edge);
   box-shadow: var(--rf-shadow);
-}
-.af-card-interactive {
-  @apply af-card hover:border-[#afc5ff] hover:shadow-[0_5px_18px_#164ff50e];
 }
 .af-subcard { @apply bg-[#f7f9fc] border border-[#e6ebf3] rounded-xl; }
 .af-modal { @apply bg-white rounded-[20px] border border-[#e0e6f0] shadow-[0_24px_64px_-16px_#0b142944]; }
@@ -546,10 +542,6 @@
 
 .af-kbd {
   @apply inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#f1f3f4] border border-slate-300/80 font-mono text-[10px] text-[#5f6368] leading-none;
-}
-
-.af-badge {
-  @apply inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium border;
 }
 
 /* =========================================================================

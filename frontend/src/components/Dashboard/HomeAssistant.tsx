@@ -10,7 +10,8 @@ import {
 } from 'lucide-react'
 import { FoldGlyph } from '../ui/FoldGlyph'
 import { api, type ArchitectResult } from '../../api/client'
-import type { Workflow, WorkflowStep } from '../../types'
+import { StepPreviewList } from '../ui/StepPreviewList'
+import type { Workflow } from '../../types'
 import { t } from '../../locale'
 import { VoiceMicButton, type VoiceState } from '../ui/VoiceMicButton'
 
@@ -33,27 +34,6 @@ type Props = {
   onQuickRecord?: () => Promise<void>
   recording?: boolean
 }
-const labels: Record<string,string> = {
-  web_connect:'Connect browser', web_goto:'Open page', web_click:'Click element', web_input:'Fill field', web_wait:'Wait for element',
-  web_extract:'Read text', window_activate:'Focus window', uia_click:'Click control', uia_set_text:'Set text',
-  uia_get_text:'Read control', text_input:'Type', log_message:'Log', set_var:'Set variable',
-  wait:'Wait', loop:'Loop', loop_list:'Loop list', condition_if:'If', ai_ask:'AI ask', ai_vision:'AI vision', ai_agent:'AI agent',
-  pool_pop:'Pool pop', pool_push:'Pool push', pool_update:'Pool update', pool_find:'Pool find', human_approval:'Human assist',
-}
-
-function Preview({ steps }: { steps: WorkflowStep[] }) {
-  return <ol>
-    {steps.map(step => <li key={step.id}>
-      <strong>{t(step.name, labels[step.type] || step.name)}</strong>
-      <span>{step.type === 'wait' ? step.params.ms + ' ms' :
-        Object.entries(step.params).filter(([key]) => !['window_state','on_item_error','loop_mode','cond_type'].includes(key))
-          .map(([,value]) => String(value)).join(' · ')}</span>
-      {!!step.children.length && <Preview steps={step.children} />}
-      {!!step.else_children.length && <>{t('否则','Otherwise')}<Preview steps={step.else_children} /></>}
-    </li>)}
-  </ol>
-}
-
 export function HomeAssistant({ children, workflows, refresh, open, run, configure, onQuickRecord, recording }: Props) {
   const history = useChatHistory('home')
   const { id, turns, title } = history.current
@@ -491,7 +471,7 @@ export function HomeAssistant({ children, workflows, refresh, open, run, configu
                     value={architectRes.workflow.name}
                     onChange={e => setArchitectRes({ ...architectRes, workflow: { ...architectRes.workflow!, name: e.target.value } })}
                   />
-                  <Preview steps={architectRes.workflow.steps} />
+                  <StepPreviewList steps={architectRes.workflow.steps} variant="compact" />
                   {architectRes.artifacts.planned_schedules.length === 0 && (
                     <div className="persist-presets" role="group" aria-label={t('定时运行方式', 'Schedule preset')}>
                       {SCHEDULE_PRESETS.map(p => (

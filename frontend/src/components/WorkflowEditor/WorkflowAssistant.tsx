@@ -9,6 +9,7 @@ import { RunfoldIcon } from '../ui/BrandIcons'
 import { Clock3, Database, GitBranch, Loader2, Sparkles, X } from 'lucide-react'
 import { api, type ArchitectResult, type WorkflowPlan } from '../../api/client'
 import { editorContext, prepareEdit, resolveStepNames, type EditorChange } from './editorCommands'
+import { StepPreviewList } from '../ui/StepPreviewList'
 import type { WorkflowStep } from '../../types'
 import { Button } from '../ui/button'
 import { VoiceMicButton, type VoiceState } from '../ui/VoiceMicButton'
@@ -37,43 +38,6 @@ interface Props {
   onCreateNew?: (result: ArchitectResult) => void | Promise<void>
   onOpenWorkflow?: (id: string) => void
   onRefreshWorkflows?: () => Promise<void>
-}
-
-const operators: Record<string, string> = { equals: '等于', contains: '包含', gt: '大于', lt: '小于' }
-
-function describeStep({ type, params: p }: WorkflowStep) {
-  switch (type) {
-    case 'condition_if': return `${p.var_name} ${operators[p.op] || p.op} ${p.target}`
-    case 'loop': return p.loop_mode === 'data_pool' ? `遍历表 ${p.pool_name}` : `${p.times} 次`
-    case 'loop_list': return `遍历列表 ${p.selector || p.source_mode}`
-    case 'wait': return `${p.ms} 毫秒`
-    case 'set_var': return `${p.key} = ${p.value}`
-    case 'web_extract': return `${p.selector} → ${p.save_to}`
-    case 'web_input': return `${p.selector} ← ${p.text}`
-    case 'ai_agent': return String(p.goal || '').slice(0, 60)
-    case 'call_workflow': return `调用子流程 ${p.workflow_id}`
-    case 'uia_click': return `${p.window_title} / ${p.control_name}`
-    case 'uia_set_text': return `${p.window_title} / ${p.control_name} ← ${p.text}`
-    case 'uia_get_text': return `${p.window_title} / ${p.control_name} → ${p.save_to}`
-    default: return Object.values(p).filter(v => typeof v !== 'object').slice(0, 3).join(' · ')
-  }
-}
-
-function Preview({ steps }: { steps: WorkflowStep[] }) {
-  return (
-    <ol className="space-y-2 border-l border-slate-200 pl-3">
-      {steps.map(step => (
-        <li key={step.id} className="space-y-1">
-          <strong className="font-medium text-slate-800">{step.name}</strong>
-          <div className="break-all whitespace-pre-wrap text-slate-600">
-            {describeStep(step)}
-          </div>
-          {!!step.children.length && <Preview steps={step.children} />}
-          {!!step.else_children.length && <><div>否则</div><Preview steps={step.else_children} /></>}
-        </li>
-      ))}
-    </ol>
-  )
 }
 
 export function WorkflowAssistant({
@@ -364,7 +328,7 @@ export function WorkflowAssistant({
                 <div className="text-slate-500 font-medium">
                   {applyMode === 'create_new' ? '新流程预览' : applyMode === 'append_current' ? '待追加步骤预览' : '流程更新预览'} · {wfDraft.name}
                 </div>
-                <Preview steps={wfDraft.steps} />
+                <StepPreviewList steps={wfDraft.steps} variant="detailed" />
               </div>
             )}
           </div>
