@@ -5,6 +5,16 @@ import json
 import re
 from typing import Any, Optional
 
+from app.core.code_codec import (
+    _arg_val,
+    _attr_chain,
+    _extract_call_args,
+    _lit,
+    _parse_condition_test,
+    _render_condition_expr,
+    parse_codec_call,
+    render_codec_step,
+)
 from app.database import new_id
 from app.models import WorkflowStep
 
@@ -37,6 +47,10 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
     p = s.params or {}
     t = s.type
 
+    rendered = render_codec_step(t, p)
+    if rendered is not None:
+        return rendered
+
     if t == "mouse_click":
         btn = p.get("button", "left")
         clicks = int(p.get("clicks", 1) or 1)
@@ -57,30 +71,6 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
             f"ctx.mouse.click({int(p.get('x', 0))}, {int(p.get('y', 0))}, button={btn!r}, clicks={clicks}{extra})"
         ]
 
-    if t == "mouse_move":
-        return [f"ctx.mouse.move({int(p.get('x', 0))}, {int(p.get('y', 0))})"]
-
-    if t == "mouse_drag":
-        return [
-            f"ctx.mouse.drag({int(p.get('x1', 0))}, {int(p.get('y1', 0))}, "
-            f"{int(p.get('x2', 0))}, {int(p.get('y2', 0))}, "
-            f"button={p.get('button', 'left')!r}, duration={float(p.get('duration_sec', 0.45))})"
-        ]
-
-    if t == "mouse_scroll":
-        x_val = int(p["x"]) if p.get("x") not in (None, "") else None
-        y_val = int(p["y"]) if p.get("y") not in (None, "") else None
-        horiz = bool(p.get("horizontal", False))
-        return [f"ctx.mouse.scroll({int(p.get('clicks', -3))}, x={x_val!r}, y={y_val!r}, horizontal={horiz})"]
-
-    if t == "key_press":
-        hold = int(p.get("hold_ms", 0) or 0)
-        extra = f", hold_ms={hold}" if hold > 0 else ""
-        return [f"ctx.keyboard.press({p.get('key', 'enter')!r}, count={int(p.get('count', 1) or 1)}{extra})"]
-
-    if t == "hotkey":
-        return [f"ctx.keyboard.hotkey({p.get('keys', 'ctrl+c')!r})"]
-
     if t == "text_input":
         args = [
             f"{p.get('text', '')!r}",
@@ -93,70 +83,6 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
             args.append(f"x={int(p.get('x', 0))}")
             args.append(f"y={int(p.get('y', 0))}")
         return [f"ctx.input.type({', '.join(args)})"]
-
-    if t == "clipboard_set":
-        return [f"ctx.input.set_clipboard({p.get('text', '')!r})"]
-
-    if t == "clipboard_get":
-        var_name = p.get("save_to") or "clip_text"
-        return [f"ctx.vars[{var_name!r}] = ctx.input.get_clipboard()"]
-
-    if t == "file_search":
-        out = p.get("save_to") or "file_path"
-        return [f"ctx.vars[{out!r}] = ctx.find_file({p.get('directory', '')!r}, {p.get('pattern', '')!r}, "
-                f"recursive={bool(p.get('recursive', True))}, mode={p.get('mode', 'unique')!r}, "
-                f"open_result={bool(p.get('open_result'))}, timeout_sec={p.get('timeout_sec', 30)!r})"]
-
-    if t == "app_launch":
-        return [f"ctx.window.launch({p.get('target', '')!r}, {p.get('args', '')!r})"]
-
-    if t == "window_activate":
-        return [
-            f"ctx.window.activate(title={p.get('title_pattern', '')!r}, "
-            f"process={p.get('process_pattern', '')!r}, "
-            f"timeout={p.get('timeout_sec', 5)}, maximize={bool(p.get('maximize', False))})"
-        ]
-
-    if t == "window_wait":
-        return [
-            f"ctx.window.wait(title={p.get('title_pattern', '')!r}, "
-            f"process={p.get('process_pattern', '')!r}, "
-            f"state={p.get('state', 'appear')!r}, timeout={p.get('timeout_sec', 15)})"
-        ]
-
-    if t == "uia_click":
-        return [
-            f"ctx.uia.click_control(window_title={p.get('window_title', '')!r}, "
-            f"control_name={p.get('control_name', '')!r}, "
-            f"automation_id={p.get('automation_id', '')!r}, "
-            f"control_type={p.get('control_type', '')!r})"
-        ]
-
-    if t == "uia_set_text":
-        return [
-            f"ctx.uia.set_text({p.get('text', '')!r}, window_title={p.get('window_title', '')!r}, "
-            f"control_name={p.get('control_name', '')!r}, automation_id={p.get('automation_id', '')!r})"
-        ]
-
-    if t == "uia_get_text":
-        var_name = p.get("save_to") or "ctrl_text"
-        return [
-            f"ctx.vars[{var_name!r}] = ctx.uia.get_text(window_title={p.get('window_title', '')!r}, "
-            f"control_name={p.get('control_name', '')!r}, automation_id={p.get('automation_id', '')!r})"
-        ]
-
-    if t == "image_click":
-        return [
-            f"ctx.vision.click_image({p.get('template', '')!r}, "
-            f"timeout_sec={p.get('timeout_sec', 8)}, confidence={p.get('confidence', 0.82)})"
-        ]
-
-    if t == "image_wait":
-        return [
-            f"ctx.vision.wait_image({p.get('template', '')!r}, "
-            f"state={p.get('state', 'appear')!r}, "
-            f"timeout_sec={p.get('timeout_sec', 10)}, confidence={p.get('confidence', 0.82)})"
-        ]
 
     if t == "ocr_click":
         scope = "".join(f", {key}={p[key]!r}" for key in ("window_title", "region") if p.get(key))
@@ -227,12 +153,6 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
             f"press_enter={bool(p.get('press_enter', False))}{extra})"
         ]
 
-    if t == "web_wait":
-        return [
-            f"ctx.web.wait_for({p.get('selector', '')!r}, "
-            f"state={p.get('state', 'visible')!r}, timeout_ms={int(p.get('timeout_ms', 15000) or 15000)})"
-        ]
-
     if t == "web_extract":
         var_name = p.get("save_to") or "web_data"
         et = p.get("extract_type", "inner_text")
@@ -242,37 +162,9 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
             f"extract_type={et!r}{extra})"
         ]
 
-    if t == "web_select":
-        return [
-            f"ctx.web.select_option({p.get('selector', '')!r}, "
-            f"value={p.get('value', '')!r}, label={p.get('label', '')!r})"
-        ]
-
-    if t == "web_eval_js":
-        var_name = p.get("save_to") or "js_result"
-        return [f"ctx.vars[{var_name!r}] = ctx.web.eval_js({p.get('script', '')!r})"]
-
     if t == "web_switch_tab":
         extra_close = ", close_current=True" if p.get("close_current") else ""
         return [f"ctx.web.switch_tab(match={p.get('match', '')!r}, new_url={p.get('new_url', '')!r}{extra_close})"]
-
-    if t == "web_scroll":
-        return [f"ctx.web.scroll(delta_y={int(p.get('delta_y', 600) or 600)}, selector={p.get('selector', '')!r})"]
-
-    if t == "web_upload_file":
-        return [
-            f"ctx.web.upload_file({p.get('selector', '')!r}, {p.get('file_path', '')!r}, "
-            f"timeout_ms={int(p.get('timeout_ms', 10000) or 10000)})"
-        ]
-
-    if t == "web_download":
-        var_name = p.get("save_to") or "download_path"
-        return [
-            f"ctx.vars[{var_name!r}] = ctx.web.download(selector={p.get('selector', '')!r}, "
-            f"url={p.get('url', '')!r}, filename={p.get('filename', '')!r}, "
-            f"save_dir={p.get('save_dir', '')!r}, "
-            f"timeout_ms={int(p.get('timeout_ms', 30000) or 30000)}).get('path', '')"
-        ]
 
     if t == "human_approval":
         var_name = p.get("save_to") or "client_feedback"
@@ -314,11 +206,6 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
             extras.append(f"status={p['status']!r}")
         extra_str = (", " + ", ".join(extras)) if extras else ""
         return [f"ctx.pool.update({p.get('pool_name', '')!r}, {p.get('cells', {})!r}{extra_str})"]
-
-    if t == "pool_find":
-        var_name = p.get("save_to") or "found_row"
-        op_val = p.get("op") or "eq"
-        return [f"ctx.vars[{var_name!r}] = ctx.pool.find({p.get('pool_name', '')!r}, {p.get('field_key', '')!r}, {p.get('value', '')!r}, op={op_val!r})"]
 
     if t == "wait":
         if p.get("smart_wait"):
@@ -374,14 +261,6 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         raw_code = str(p.get("code", "")).rstrip()
         return raw_code.splitlines() if raw_code else ["pass"]
 
-    if t == "ai_ask":
-        var_name = p.get("save_to") or "ai_reply"
-        return [f"ctx.vars[{var_name!r}] = ctx.ai.ask({p.get('prompt', '')!r}, expect_json={bool(p.get('expect_json', False))})"]
-
-    if t == "ai_vision":
-        var_name = p.get("save_to") or "ai_pos"
-        return [f"ctx.vars[{var_name!r}] = ctx.ai.see({p.get('prompt', '')!r}, window_title={p.get('window_title', '')!r})"]
-
     if t == "ai_agent":
         var_name = p.get("save_to") or "agent_result"
         extras = []
@@ -406,133 +285,6 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         return [f"ctx.vars[{var_name!r}] = ctx.ai.agent({p.get('goal', '')!r}, {', '.join(extras)})"]
 
     return [f"ctx.log('执行步骤 {s.name}: ' + {json.dumps(p, ensure_ascii=False)!r})"]
-
-
-def _render_condition_expr(p: dict[str, Any]) -> str:
-    """Render structured visual `condition_if` / `loop(while)` params into clean executable Python."""
-    ctype = str(p.get("cond_type") or "expr").strip().lower()
-    neg = bool(p.get("negate", False))
-    if ctype == "var_check":
-        vname = str(p.get("var_name") or "card_text").strip()
-        op = str(p.get("op") or "contains").strip()
-        tgt = str(p.get("target") or "")
-        expr = f"ctx.check_var({vname!r}, {op!r}, {tgt!r})"
-    elif ctype == "screen_text":
-        q = str(p.get("query") or "")
-        mm = str(p.get("match_mode") or "exists")
-        kw = [f"{q!r}"]
-        if mm != "exists":
-            kw.append(f"match_mode={mm!r}")
-        if p.get("use_current_card_region"):
-            kw.append("current_card=True")
-        elif p.get("region"):
-            kw.append(f"region={p['region']!r}")
-        expr = f"ctx.check_screen_text({', '.join(kw)})"
-    elif ctype == "screen_image":
-        tpl = str(p.get("template") or "")
-        conf = float(p.get("confidence", 0.82) or 0.82)
-        mm = str(p.get("match_mode") or "exists")
-        kw = [f"{tpl!r}", f"confidence={conf}"]
-        if mm != "exists":
-            kw.append(f"match_mode={mm!r}")
-        if p.get("use_current_card_region"):
-            kw.append("current_card=True")
-        elif p.get("region"):
-            kw.append(f"region={p['region']!r}")
-        expr = f"ctx.check_image({', '.join(kw)})"
-    elif ctype == "web_element":
-        sel = str(p.get("selector") or "")
-        mm = str(p.get("match_mode") or "exists")
-        tgt = str(p.get("target") or "")
-        wms = int(p.get("wait_ms") or 0)
-        kw = [f"{sel!r}"]
-        if mm != "exists":
-            kw.append(f"match_mode={mm!r}")
-        if tgt:
-            kw.append(f"target={tgt!r}")
-        if p.get("within_current_card"):
-            kw.append("within_current_card=True")
-        if wms > 0:
-            kw.append(f"wait_ms={wms}")
-        expr = f"ctx.check_web({', '.join(kw)})"
-    else:
-        expr = str(p.get("expression") or "True").strip() or "True"
-    return f"not ({expr})" if neg else expr
-
-
-def _parse_condition_test(test_node: ast.AST, expr_src: str) -> tuple[dict[str, Any], str]:
-    """Reverse-parse `if [not] ctx.check_*` back into structured visual condition params (or `expr`)."""
-    negate = False
-    node = test_node
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        negate = True
-        node = node.operand
-
-    if isinstance(node, ast.Call):
-        ch = _attr_chain(node.func)
-        pos, kw = _extract_call_args(node)
-        if not any(not ok for ok, _ in pos) and not any(not ok for ok, _ in kw.values()):
-            if ch == ["ctx", "check_var"]:
-                vname = str(_arg_val(pos, kw, 0, "var_name", "card_text") or "card_text")
-                op = str(_arg_val(pos, kw, 1, "op", "contains") or "contains")
-                tgt = str(_arg_val(pos, kw, 2, "target", "") or "")
-                return (
-                    {"cond_type": "var_check", "var_name": vname, "op": op, "target": tgt, "negate": negate},
-                    f"判断 {vname} ({op} {tgt[:12]})",
-                )
-            if ch == ["ctx", "check_screen_text"]:
-                q = str(_arg_val(pos, kw, 0, "query", "") or "")
-                mm = str(_arg_val(pos, kw, 1, "match_mode", "exists") or "exists")
-                cur_c = bool(_arg_val(pos, kw, 3, "current_card", False))
-                reg = _arg_val(pos, kw, 2, "region", None)
-                return (
-                    {
-                        "cond_type": "screen_text",
-                        "query": q,
-                        "match_mode": mm,
-                        "use_current_card_region": cur_c,
-                        "region": reg if isinstance(reg, dict) else None,
-                        "negate": negate,
-                    },
-                    f"判断{'卡片内' if cur_c else '屏幕'}文字「{q[:14]}」",
-                )
-            if ch == ["ctx", "check_image"]:
-                tpl = str(_arg_val(pos, kw, 0, "template", "") or "")
-                conf = float(_arg_val(pos, kw, 1, "confidence", 0.82) or 0.82)
-                mm = str(_arg_val(pos, kw, 2, "match_mode", "exists") or "exists")
-                cur_c = bool(_arg_val(pos, kw, 4, "current_card", False))
-                reg = _arg_val(pos, kw, 3, "region", None)
-                return (
-                    {
-                        "cond_type": "screen_image",
-                        "template": tpl,
-                        "confidence": conf,
-                        "match_mode": mm,
-                        "use_current_card_region": cur_c,
-                        "region": reg if isinstance(reg, dict) else None,
-                        "negate": negate,
-                    },
-                    f"判断出现图片「{tpl[:14]}」",
-                )
-            if ch == ["ctx", "check_web"]:
-                sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
-                mm = str(_arg_val(pos, kw, 1, "match_mode", "exists") or "exists")
-                tgt = str(_arg_val(pos, kw, 2, "target", "") or "")
-                wc = bool(_arg_val(pos, kw, 3, "within_current_card", False))
-                wms = int(_arg_val(pos, kw, 4, "wait_ms", 0) or 0)
-                c_out: dict[str, Any] = {
-                    "cond_type": "web_element",
-                    "selector": sel,
-                    "match_mode": mm,
-                    "target": tgt,
-                    "within_current_card": wc,
-                    "negate": negate,
-                }
-                if wms > 0:
-                    c_out["wait_ms"] = wms
-                return c_out, f"判断网页元素 {sel[:16]}"
-
-    return {"cond_type": "expr", "expression": expr_src}, f"条件分支 ({expr_src[:20]})"
 
 
 def steps_to_python(steps: list[WorkflowStep], indent: int = 0, *, _numbers: dict[str, int] | None = None) -> str:
@@ -720,47 +472,6 @@ def steps_to_python(steps: list[WorkflowStep], indent: int = 0, *, _numbers: dic
 # =========================================================================
 
 
-def _lit(node: ast.AST, default: Any = None) -> tuple[bool, Any]:
-    """Safely evaluate literal AST nodes (str, int, float, bool, None, list, dict, unary +/-)."""
-    try:
-        return True, ast.literal_eval(node)
-    except Exception:
-        return False, default
-
-
-def _attr_chain(node: ast.AST) -> Optional[list[str]]:
-    parts: list[str] = []
-    cur = node
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if isinstance(cur, ast.Name):
-        parts.append(cur.id)
-        parts.reverse()
-        return parts
-    return None
-
-
-def _extract_call_args(call: ast.Call) -> tuple[list[tuple[bool, Any]], dict[str, tuple[bool, Any]]]:
-    pos = [_lit(a) for a in call.args]
-    kw = {k.arg: _lit(k.value) for k in call.keywords if k.arg is not None}
-    return pos, kw
-
-
-def _arg_val(
-    pos: list[tuple[bool, Any]],
-    kw: dict[str, tuple[bool, Any]],
-    idx: int,
-    name: str,
-    default: Any = None,
-) -> Any:
-    if name in kw and kw[name][0]:
-        return kw[name][1]
-    if idx < len(pos) and pos[idx][0]:
-        return pos[idx][1]
-    return default
-
-
 def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[tuple[str, str, dict[str, Any]]]:
     """
     Recognize an AutoForge `ctx.*` AST Call node and map it to `(step_type, default_name, params)`.
@@ -783,6 +494,10 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         return None
     if any(k.arg is None for k in call.keywords):
         return None
+
+    codec_hit = parse_codec_call(chain, pos, kw, save_to)
+    if codec_hit is not None:
+        return codec_hit
 
     # ---- ctx.mouse.* ----
     if chain == ["ctx", "mouse", "click"]:
@@ -832,45 +547,6 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         y = int(_arg_val(pos, kw, 1, "y", 0) or 0)
         return "mouse_click", f"右键点击 ({x}, {y})", {"x": x, "y": y, "button": "right", "clicks": 1}
 
-    if chain == ["ctx", "mouse", "move"]:
-        x = int(_arg_val(pos, kw, 0, "x", 0) or 0)
-        y = int(_arg_val(pos, kw, 1, "y", 0) or 0)
-        return "mouse_move", f"移动鼠标 ({x}, {y})", {"x": x, "y": y}
-
-    if chain == ["ctx", "mouse", "drag"]:
-        x1 = int(_arg_val(pos, kw, 0, "x1", 0) or 0)
-        y1 = int(_arg_val(pos, kw, 1, "y1", 0) or 0)
-        x2 = int(_arg_val(pos, kw, 2, "x2", 0) or 0)
-        y2 = int(_arg_val(pos, kw, 3, "y2", 0) or 0)
-        btn = str(_arg_val(pos, kw, 4, "button", "left") or "left")
-        dur = float(_arg_val(pos, kw, 5, "duration", 0.45) or 0.45)
-        return "mouse_drag", f"拖拽 ({x1},{y1}) → ({x2},{y2})", {
-            "x1": x1, "y1": y1, "x2": x2, "y2": y2, "button": btn, "duration_sec": dur
-        }
-
-    if chain == ["ctx", "mouse", "scroll"]:
-        clicks = int(_arg_val(pos, kw, 0, "clicks", -3) or -3)
-        x = _arg_val(pos, kw, 1, "x", None)
-        y = _arg_val(pos, kw, 2, "y", None)
-        horiz = bool(_arg_val(pos, kw, 3, "horizontal", False))
-        return "mouse_scroll", f"滚轮滚动 ({clicks})", {
-            "clicks": clicks, "x": "" if x is None else x, "y": "" if y is None else y, "horizontal": horiz
-        }
-
-    # ---- ctx.keyboard.* ----
-    if chain == ["ctx", "keyboard", "press"]:
-        key = str(_arg_val(pos, kw, 0, "key", "enter") or "enter")
-        cnt = int(_arg_val(pos, kw, 1, "count", 1) or 1)
-        hold = int(_arg_val(pos, kw, 2, "hold_ms", 0) or 0)
-        return "key_press", f"按键 {key.upper()}", {"key": key, "count": cnt, "hold_ms": hold}
-
-    if chain == ["ctx", "keyboard", "hotkey"]:
-        keys = _arg_val(pos, kw, 0, "keys", "ctrl+c")
-        if isinstance(keys, list):
-            keys = "+".join(str(k) for k in keys)
-        keys_s = str(keys or "ctrl+c")
-        return "hotkey", f"组合键 {keys_s.upper()}", {"keys": keys_s}
-
     # ---- ctx.input.* ----
     if chain == ["ctx", "input", "type"]:
         text = str(_arg_val(pos, kw, 0, "text", "") or "")
@@ -902,89 +578,7 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
             "text": text, "mode": "clipboard", "clear_before": False, "press_enter": False, "restore_clipboard": restore
         }
 
-    if chain == ["ctx", "input", "set_clipboard"]:
-        text = str(_arg_val(pos, kw, 0, "text", "") or "")
-        return "clipboard_set", "写入剪贴板", {"text": text}
-
-    if chain == ["ctx", "input", "get_clipboard"]:
-        var = save_to or "clip_text"
-        return "clipboard_get", f"读取剪贴板 → {var}", {"save_to": var}
-
-    # ---- ctx.window.* ----
-    if chain == ["ctx", "window", "activate"]:
-        title = str(_arg_val(pos, kw, 0, "title", "") or "")
-        proc = str(_arg_val(pos, kw, 1, "process", "") or "")
-        timeout = float(_arg_val(pos, kw, 2, "timeout", 5.0) or 5.0)
-        maximize = bool(_arg_val(pos, kw, 3, "maximize", False))
-        lbl = title or proc or "窗口"
-        return "window_activate", f"切换窗口「{lbl[:18]}」", {
-            "title_pattern": title, "process_pattern": proc, "timeout_sec": timeout, "maximize": maximize
-        }
-
-    if chain == ["ctx", "window", "wait"]:
-        title = str(_arg_val(pos, kw, 0, "title", "") or "")
-        proc = str(_arg_val(pos, kw, 1, "process", "") or "")
-        state = str(_arg_val(pos, kw, 2, "state", "appear") or "appear")
-        timeout = float(_arg_val(pos, kw, 3, "timeout", 15.0) or 15.0)
-        return "window_wait", f"等待窗口「{(title or proc)[:18]}」", {
-            "title_pattern": title, "process_pattern": proc, "state": state, "timeout_sec": timeout
-        }
-
-    if chain == ["ctx", "find_file"] and save_to:
-        fields = (("directory", ""), ("pattern", ""), ("recursive", True), ("mode", "unique"),
-                  ("open_result", False), ("timeout_sec", 30))
-        params = {k: _arg_val(pos, kw, i, k, default) for i, (k, default) in enumerate(fields)}
-        return "file_search", "检索文件", {**params, "save_to": save_to}
-
-    if chain == ["ctx", "window", "launch"]:
-        target = str(_arg_val(pos, kw, 0, "target", "") or "")
-        args = str(_arg_val(pos, kw, 1, "args", "") or "")
-        return "app_launch", f"启动「{target[:20]}」", {"target": target, "args": args, "wait_ms": 800}
-
-    # ---- ctx.uia.* ----
-    if chain == ["ctx", "uia", "click_control"]:
-        win = str(_arg_val(pos, kw, 0, "window_title", "") or "")
-        cname = str(_arg_val(pos, kw, 1, "control_name", "") or "")
-        aid = str(_arg_val(pos, kw, 2, "automation_id", "") or "")
-        ctype = str(_arg_val(pos, kw, 3, "control_type", "") or "")
-        return "uia_click", f"点击控件「{cname or aid or ctype}」", {
-            "window_title": win, "control_name": cname, "automation_id": aid, "control_type": ctype
-        }
-
-    if chain == ["ctx", "uia", "set_text"]:
-        text = str(_arg_val(pos, kw, 0, "text", "") or "")
-        win = str(_arg_val(pos, kw, 1, "window_title", "") or "")
-        cname = str(_arg_val(pos, kw, 2, "control_name", "") or "")
-        aid = str(_arg_val(pos, kw, 3, "automation_id", "") or "")
-        return "uia_set_text", f"控件写入「{text[:14]}」", {
-            "text": text, "window_title": win, "control_name": cname, "automation_id": aid
-        }
-
-    if chain == ["ctx", "uia", "get_text"]:
-        win = str(_arg_val(pos, kw, 0, "window_title", "") or "")
-        cname = str(_arg_val(pos, kw, 1, "control_name", "") or "")
-        aid = str(_arg_val(pos, kw, 2, "automation_id", "") or "")
-        var = save_to or "ctrl_text"
-        return "uia_get_text", f"读取控件文本 → {var}", {
-            "window_title": win, "control_name": cname, "automation_id": aid, "save_to": var
-        }
-
-    # ---- ctx.vision.* / ctx.ocr.* ----
-    if chain == ["ctx", "vision", "click_image"]:
-        tpl = str(_arg_val(pos, kw, 0, "template", "") or "")
-        timeout = float(_arg_val(pos, kw, 1, "timeout_sec", 8.0) or 8.0)
-        conf = float(_arg_val(pos, kw, 2, "confidence", 0.82) or 0.82)
-        return "image_click", f"找图点击「{tpl}」", {"template": tpl, "timeout_sec": timeout, "confidence": conf}
-
-    if chain == ["ctx", "vision", "wait_image"]:
-        tpl = str(_arg_val(pos, kw, 0, "template", "") or "")
-        state = str(_arg_val(pos, kw, 1, "state", "appear") or "appear")
-        timeout = float(_arg_val(pos, kw, 2, "timeout_sec", 10.0) or 10.0)
-        conf = float(_arg_val(pos, kw, 3, "confidence", 0.82) or 0.82)
-        return "image_wait", f"等待图像「{tpl}」", {
-            "template": tpl, "state": state, "timeout_sec": timeout, "confidence": conf
-        }
-
+    # ---- ctx.ocr.* / ctx.screenshot ----
     if chain == ["ctx", "ocr", "click_text"]:
         query = str(_arg_val(pos, kw, 0, "text", "") or "")
         timeout = float(_arg_val(pos, kw, 1, "timeout", 8.0) or 8.0)
@@ -1052,12 +646,6 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
             params_in["precondition"] = dict(kw["precondition"][1])
         return "web_input", f"网页填写「{text[:14]}」", params_in
 
-    if chain == ["ctx", "web", "wait_for"]:
-        sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
-        st = str(_arg_val(pos, kw, 1, "state", "visible") or "visible")
-        tms = int(_arg_val(pos, kw, 2, "timeout_ms", 15000) or 15000)
-        return "web_wait", f"等待网页元素 {sel[:22]}", {"selector": sel, "state": st, "timeout_ms": tms}
-
     if chain == ["ctx", "web", "extract"]:
         sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
         et = str(_arg_val(pos, kw, 1, "extract_type", "inner_text") or "inner_text")
@@ -1065,17 +653,6 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         var = save_to or "web_data"
         extra = {"attr_name": aname} if aname else {}
         return "web_extract", f"提取网页内容 → {var}", {"selector": sel, "extract_type": et, "save_to": var, **extra}
-
-    if chain == ["ctx", "web", "select_option"]:
-        sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
-        val = str(_arg_val(pos, kw, 1, "value", "") or "")
-        lbl = str(_arg_val(pos, kw, 2, "label", "") or "")
-        return "web_select", f"网页下拉选择 {sel[:20]}", {"selector": sel, "value": val, "label": lbl}
-
-    if chain == ["ctx", "web", "eval_js"]:
-        sc = str(_arg_val(pos, kw, 0, "script", "") or "")
-        var = save_to or "js_result"
-        return "web_eval_js", f"执行网页 JS → {var}", {"script": sc, "save_to": var}
 
     if chain == ["ctx", "web", "switch_tab"]:
         match = str(_arg_val(pos, kw, 0, "match", "") or "")
@@ -1085,29 +662,6 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         if close_cur:
             p_tab["close_current"] = True
         return "web_switch_tab", "关闭当前标签页" if (close_cur and not match and not new_url) else "切换 / 新建标签页", p_tab
-
-    if chain == ["ctx", "web", "scroll"]:
-        dy = int(_arg_val(pos, kw, 0, "delta_y", 600) or 600)
-        sel = str(_arg_val(pos, kw, 1, "selector", "") or "")
-        return "web_scroll", f"网页滚动 ({dy}px)", {"delta_y": dy, "selector": sel}
-
-    if chain == ["ctx", "web", "upload_file"]:
-        sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
-        fp = str(_arg_val(pos, kw, 1, "file_path", "") or "")
-        tms = int(_arg_val(pos, kw, 2, "timeout_ms", 10000) or 10000)
-        return "web_upload_file", f"上传文件 {sel[:22]}", {"selector": sel, "file_path": fp, "timeout_ms": tms}
-
-    if chain == ["ctx", "web", "download"]:
-        sel = str(_arg_val(pos, kw, 0, "selector", "") or "")
-        url = str(_arg_val(pos, kw, 1, "url", "") or "")
-        filename = str(_arg_val(pos, kw, 2, "filename", "") or "")
-        save_dir = str(_arg_val(pos, kw, 3, "save_dir", "") or "")
-        tms = int(_arg_val(pos, kw, 4, "timeout_ms", 30000) or 30000)
-        var = save_to or "download_path"
-        return "web_download", f"等待网页下载 → {var}", {
-            "selector": sel, "url": url, "filename": filename, "save_dir": save_dir,
-            "save_to": var, "timeout_ms": tms,
-        }
 
     # ---- ctx.approval / ctx.pool / ctx.http / ctx.ai / ctx.sleep / ctx.log / ctx.call_workflow ----
     if chain == ["ctx", "approval", "request"]:
@@ -1155,16 +709,6 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
             "status": st,
         }
 
-    if chain == ["ctx", "pool", "find"]:
-        pname = str(_arg_val(pos, kw, 0, "pool_name", "") or "")
-        fkey = str(_arg_val(pos, kw, 1, "field_key", "") or "")
-        val = _arg_val(pos, kw, 2, "value", "")
-        op_val = str(_arg_val(pos, kw, 3, "op", "eq") or "eq")
-        var = save_to or "found_row"
-        return "pool_find", f"查询数据表「{pname}」→ {var}", {
-            "pool_name": pname, "field_key": fkey, "value": val, "op": op_val, "save_to": var,
-        }
-
     if chain == ["ctx", "http", "request"]:
         method = str(_arg_val(pos, kw, 0, "method", "GET") or "GET").upper()
         url = str(_arg_val(pos, kw, 1, "url", "") or "")
@@ -1182,18 +726,6 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         return "http_request", f"HTTP {method} {url[:22]}", {
             "method": method, "url": url, "body": body if body is not None else "", "save_to": var
         }
-
-    if chain == ["ctx", "ai", "ask"]:
-        prompt = str(_arg_val(pos, kw, 0, "prompt", "") or "")
-        ej = bool(_arg_val(pos, kw, 1, "expect_json", False))
-        var = save_to or "ai_reply"
-        return "ai_ask", f"AI 决策 → {var}", {"prompt": prompt, "expect_json": ej, "save_to": var}
-
-    if chain == ["ctx", "ai", "see"]:
-        prompt = str(_arg_val(pos, kw, 0, "prompt", "") or "")
-        win = str(_arg_val(pos, kw, 1, "window_title", "") or "")
-        var = save_to or "ai_pos"
-        return "ai_vision", f"AI 视觉定位 → {var}", {"prompt": prompt, "window_title": win, "save_to": var}
 
     if chain == ["ctx", "ai", "agent"]:
         # Preserve dynamic **options in Python instead of dropping permissions.
