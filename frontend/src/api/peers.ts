@@ -157,7 +157,8 @@ const deriveAes = deriveAesGcmKey
 export interface PeerStreamTelemetry {
   status: 'connecting' | 'live' | 'paused' | 'offline' | 'error'
   error?: string
-  transport: 'ws' | 'http' | 'idle'
+  transport: 'webrtc' | 'ws' | 'http' | 'idle'
+  rttMs?: number
   profile: StreamLodTier
   width: number
   height: number
@@ -176,6 +177,7 @@ export interface PeerStreamTelemetry {
 
 export interface PeerStreamHandle {
   setLod: (tier: StreamLodTier) => void
+  setFocused: (focused: boolean) => void
   sendInput: (op: string, payload?: Record<string, unknown>) => boolean
   sendCursor: (x: number, y: number, clicking?: boolean) => boolean
   switchMonitor: (index: number) => Promise<{ ok: boolean; monitor: number; monitors: number }>
@@ -183,7 +185,62 @@ export interface PeerStreamHandle {
   focusWindow: (hwnd: number, showDesktop?: boolean) => Promise<{ ok: boolean }>
   pushClipboard: (text: string, paste?: boolean) => Promise<{ ok: boolean }>
   attachCanvas: (canvas: HTMLCanvasElement | null) => void
+  attachVideo: (video: HTMLVideoElement | null) => void
   close: () => void
+}
+
+function isLanPeerUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl, location.href)
+    if (u.pathname.includes('/d/')) return false
+    return /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/.test(u.hostname)
+  } catch {
+    return false
+  }
+}
+
+function gatherPeerIceFast(pc: RTCPeerConnection, local: boolean, hasTurn: boolean, maxMs = 1400): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve()
+  return new Promise(resolve => {
+    let done = false
+    let settleTimer = 0
+    let hasHost = false
+    let hasSrflx = false
+    let hasRelay = false
+    const finish = () => {
+      if (done) return
+      done = true
+      window.clearTimeout(hardTimer)
+      window.clearTimeout(settleTimer)
+      pc.removeEventListener('icegatheringstatechange', onState)
+      pc.removeEventListener('icecandidate', onCand)
+      resolve()
+    }
+    const scheduleSettle = (ms: number) => {
+      window.clearTimeout(settleTimer)
+      settleTimer = window.setTimeout(finish, ms)
+    }
+    const onCand = (ev: RTCPeerConnectionIceEvent) => {
+      const c = ev.candidate?.candidate || ''
+      if (!c) { finish(); return }
+      if (/\btyp host\b/.test(c)) hasHost = true
+      if (/\btyp (srflx|prflx)\b/.test(c)) hasSrflx = true
+      if (/\btyp relay\b/.test(c)) hasRelay = true
+      if (local && hasHost) {
+        scheduleSettle(70)
+      } else if (hasSrflx && (!hasTurn || hasRelay)) {
+        scheduleSettle(100)
+      } else if (hasSrflx && hasTurn) {
+        scheduleSettle(240)
+      } else if (hasRelay) {
+        scheduleSettle(180)
+      }
+    }
+    const onState = () => { if (pc.iceGatheringState === 'complete') finish() }
+    const hardTimer = window.setTimeout(finish, maxMs)
+    pc.addEventListener('icegatheringstatechange', onState)
+    pc.addEventListener('icecandidate', onCand)
+  })
 }
 
 /**
@@ -200,8 +257,11 @@ export function openPeerStream(options: {
 }): PeerStreamHandle {
   const { creds, identity, onTelemetry, onFrameRendered } = options
   let lod: StreamLodTier = options.initialLod
+  let focused = false
   let closed = false
   let targetCanvas: HTMLCanvasElement | null = null
+  let targetCtx: CanvasRenderingContext2D | null = null
+  let targetVideo: HTMLVideoElement | null = null
   let backingCanvas: HTMLCanvasElement | null = null
   let backingCtx: CanvasRenderingContext2D | null = null
 
@@ -257,6 +317,7 @@ export function openPeerStream(options: {
 
   let rtc: RTCPeerConnection | null = null
   let rtcChannel: RTCDataChannel | null = null
+  let rtcMotionChannel: RTCDataChannel | null = null
   let rtcVideo: HTMLVideoElement | null = null
   let rtcStream: MediaStream | null = null
   let rtcRaf = 0
@@ -266,12 +327,17 @@ export function openPeerStream(options: {
   let rtcReported = false
   let rtcBytesPrev = 0
   let rtcDecodedPrev = 0
+  let rtcFailedOnce = false
+  let rtcCanUpgrade = false
+  let rttMs: number | undefined
+  let lastWsAckAt = 0
 
   function emitTelemetry(override?: Partial<PeerStreamTelemetry>) {
     onTelemetry({
       status: lastStatus,
       error: lastError || undefined,
-      transport: polling ? 'http' : ws?.readyState === WebSocket.OPEN ? 'ws' : 'idle',
+      transport: rtcLive ? 'webrtc' : polling ? 'http' : ws?.readyState === WebSocket.OPEN ? 'ws' : 'idle',
+      rttMs,
       profile: lod,
       width,
       height,
@@ -373,9 +439,26 @@ export function openPeerStream(options: {
     if (targetCanvas.width !== width || targetCanvas.height !== height) {
       targetCanvas.width = width
       targetCanvas.height = height
+      targetCtx = targetCanvas.getContext('2d', { alpha: false })
     }
-    const ctx = targetCanvas.getContext('2d', { alpha: false })
-    if (ctx) ctx.drawImage(backingCanvas, 0, 0)
+    if (!targetCtx) targetCtx = targetCanvas.getContext('2d', { alpha: false })
+    if (targetCtx) targetCtx.drawImage(backingCanvas, 0, 0)
+  }
+
+  function applySampleMeta(meta: Record<string, any>) {
+    tick = meta.tick || tick
+    controlAllowed = meta.control !== false
+    keyboardAllowed = Boolean(meta.keyboard)
+    shortcutsAllowed = Boolean(meta.shortcuts)
+    clipboardAllowed = Boolean(meta.file_transfer)
+    if (typeof meta.monitors === 'number') monitors = meta.monitors
+    if (typeof meta.monitor === 'number') monitor = meta.monitor
+    localBusy = Boolean(meta.local_busy)
+    if (Array.isArray(meta.remote_cursors)) remoteCursors = meta.remote_cursors
+    if (meta.unavailable) {
+      lastStatus = 'paused'
+      lastError = '目标桌面已锁定或暂不可用'
+    }
   }
 
   async function handlePacket(raw: ArrayBuffer, fromSocket: boolean) {
@@ -387,15 +470,7 @@ export function openPeerStream(options: {
     if (!decoded) return
     const { frameNo, meta, jpegBytes: jpg } = decoded
 
-    tick = meta.tick || tick
-    controlAllowed = meta.control !== false
-    keyboardAllowed = Boolean(meta.keyboard)
-    shortcutsAllowed = Boolean(meta.shortcuts)
-    clipboardAllowed = Boolean(meta.file_transfer)
-    if (typeof meta.monitors === 'number') monitors = meta.monitors
-    if (typeof meta.monitor === 'number') monitor = meta.monitor
-    localBusy = Boolean(meta.local_busy)
-    if (Array.isArray(meta.remote_cursors)) remoteCursors = meta.remote_cursors
+    applySampleMeta(meta)
     inlineAck = Boolean(meta.inline_ack)
     partial = Boolean(meta.partial)
     atlas = partial && Boolean(meta.atlas)
@@ -403,8 +478,6 @@ export function openPeerStream(options: {
     if (meta.unavailable) {
       recvFrame = frameNo
       lastImage = 0
-      lastStatus = 'paused'
-      lastError = '目标桌面已锁定或暂不可用'
       emitTelemetry()
       return
     }
@@ -419,16 +492,32 @@ export function openPeerStream(options: {
       if (bitmap) {
         if (meta.tiles && backingCtx && width && height) {
           drawTiles(backingCtx, bitmap, meta.tiles)
+          if (targetCanvas) {
+            if (targetCanvas.width !== width || targetCanvas.height !== height) {
+              paintToTarget()
+            } else {
+              if (!targetCtx) targetCtx = targetCanvas.getContext('2d', { alpha: false })
+              if (targetCtx) drawTiles(targetCtx, bitmap, meta.tiles)
+            }
+          }
         } else if (meta.patch && backingCtx && width && height) {
           backingCtx.drawImage(bitmap, meta.patch[0], meta.patch[1])
+          if (targetCanvas) {
+            if (targetCanvas.width !== width || targetCanvas.height !== height) {
+              paintToTarget()
+            } else {
+              if (!targetCtx) targetCtx = targetCanvas.getContext('2d', { alpha: false })
+              if (targetCtx) targetCtx.drawImage(bitmap, meta.patch[0], meta.patch[1])
+            }
+          }
         } else {
           width = bitmap.width
           height = bitmap.height
           ensureBacking(width, height)
           backingCtx?.drawImage(bitmap, 0, 0)
+          paintToTarget()
         }
         lastImage = meta.image || frameNo
-        paintToTarget()
         onFrameRendered?.(width, height)
       }
       recvFrame = frameNo
@@ -445,7 +534,8 @@ export function openPeerStream(options: {
       lastError = ''
       lastStatus = lod === 'paused' ? 'paused' : 'live'
       emitTelemetry()
-      if (!polling && lod !== 'paused') {
+      if (!polling && lod !== 'paused' && (bitmap || now - lastWsAckAt >= 50)) {
+        lastWsAckAt = now
         sendAlive(false)
       }
     } finally {
@@ -485,15 +575,28 @@ export function openPeerStream(options: {
   }
 
   function enqueue(msg: Record<string, unknown>): boolean {
-    if (closed || !inputKey || queue.length >= 96) return false
+    if (closed || queue.length >= 96) return false
     const op = String(msg.op || '')
+    const isMotionOp = op === 'hover' || op === 'move' || op === 'cursor'
+    if (isMotionOp && rtcMotionChannel && rtcMotionChannel.readyState === 'open') {
+      if (rtcMotionChannel.bufferedAmount > 8192) return false
+      try {
+        rtcMotionChannel.send(JSON.stringify(msg))
+        return true
+      } catch { /* Fall back to control channel or encrypted queue. */ }
+    }
     if (rtcChannel && rtcChannel.readyState === 'open') {
       try {
         rtcChannel.send(JSON.stringify(msg))
         return true
       } catch { /* Fall back to the encrypted queue. */ }
     }
+    if (!inputKey) return false
     if (['hover', 'move', 'alive', 'cursor'].includes(op) && queue[queue.length - 1]?.op === op) {
+      queue.pop()
+    }
+    // Discrete clicks/keys never wait behind a trailing hover packet.
+    if ((op === 'down' || op === 'up' || op === 'middle' || op === 'key' || op === 'chord') && queue[queue.length - 1]?.op === 'hover') {
       queue.pop()
     }
     queue.push(msg)
@@ -502,7 +605,7 @@ export function openPeerStream(options: {
         inputFlushTimer = window.setTimeout(() => {
           inputFlushTimer = 0
           void flushQueue()
-        }, 55)
+        }, 40)
       }
       return true
     }
@@ -613,8 +716,14 @@ export function openPeerStream(options: {
     }
     safeCloseDataChannel(rtcChannel)
     rtcChannel = null
+    safeCloseDataChannel(rtcMotionChannel)
+    rtcMotionChannel = null
     safeClosePeerConnection(rtc)
     rtc = null
+    if (targetVideo && targetVideo.srcObject === rtcStream) {
+      try { targetVideo.pause() } catch { /* ignore */ }
+      targetVideo.srcObject = null
+    }
     if (rtcStream) {
       rtcStream.getTracks().forEach(track => { try { track.stop() } catch { /* ignore */ } })
       rtcStream = null
@@ -629,18 +738,52 @@ export function openPeerStream(options: {
     rtcReported = false
     rtcBytesPrev = 0
     rtcDecodedPrev = 0
+    rttMs = undefined
   }
 
-  const waitIce = waitForIceGathering
+  function bindRtcStreamToVideo(el: HTMLVideoElement | null) {
+    if (!el || !rtcStream) return
+    if (el.srcObject !== rtcStream) {
+      el.muted = true
+      el.autoplay = true
+      el.playsInline = true
+      el.srcObject = rtcStream
+      void el.play().catch(() => {})
+    }
+  }
 
   function rtcStartRender() {
     if (rtcRaf) return
     const step = () => {
-      if (closed) {
+      if (closed || !rtcStream) {
         rtcRaf = 0
         return
       }
       rtcRaf = requestAnimationFrame(step)
+      // When a dedicated hardware <video> element is attached (FocusedRemoteStage),
+      // skip 2D canvas drawImage completely for zero-copy 30-60fps GPU rendering!
+      if (targetVideo && targetVideo.srcObject === rtcStream) {
+        const vw = targetVideo.videoWidth || 0
+        const vh = targetVideo.videoHeight || 0
+        if (vw > 0 && vh > 0) {
+          if (width !== vw || height !== vh) {
+            width = vw
+            height = vh
+          }
+          if (!rtcLive) {
+            rtcLive = true
+            window.clearTimeout(rtcWatchTimer)
+            lastStatus = lod === 'paused' ? 'paused' : 'live'
+            lastError = ''
+            if (!rtcReported) {
+              rtcReported = true
+              onFrameRendered?.(width, height)
+            }
+            emitTelemetry()
+          }
+        }
+        return
+      }
       const video = rtcVideo
       const vw = video?.videoWidth || 0
       const vh = video?.videoHeight || 0
@@ -654,22 +797,202 @@ export function openPeerStream(options: {
         if (canvas.width !== vw || canvas.height !== vh) {
           canvas.width = vw
           canvas.height = vh
+          targetCtx = canvas.getContext('2d', { alpha: false })
         }
-        const ctx = canvas.getContext('2d', { alpha: false })
-        if (ctx) ctx.drawImage(video, 0, 0, vw, vh)
+        if (!targetCtx) targetCtx = canvas.getContext('2d', { alpha: false })
+        if (targetCtx) targetCtx.drawImage(video, 0, 0, vw, vh)
       }
-      tick = Math.round(performance.now())
       rtcLive = true
     }
     rtcRaf = requestAnimationFrame(step)
   }
 
-  function rtcFailed() {
+  function attachRtcStatsLoop(pc: RTCPeerConnection) {
+    let lastRtcStatsAt = performance.now()
+    rtcStatsTimer = window.setInterval(async () => {
+      if (rtc !== pc || closed) return
+      try {
+        const stats = await pc.getStats()
+        let decoded = 0
+        let bytes = 0
+        let fpsNow = -1
+        let frameW = 0
+        let frameH = 0
+        let pairRtt: number | undefined
+        stats.forEach((report: any) => {
+          if (report?.type === 'candidate-pair' && report.state === 'succeeded' && typeof report.currentRoundTripTime === 'number') {
+            pairRtt = Math.round(report.currentRoundTripTime * 1000)
+          }
+          if (report?.type !== 'inbound-rtp') return
+          if (report.kind !== 'video' && report.mediaType !== 'video') return
+          decoded = Math.max(decoded, Number(report.framesDecoded) || 0)
+          bytes += Number(report.bytesReceived) || 0
+          if (typeof report.framesPerSecond === 'number') fpsNow = report.framesPerSecond
+          if (report.frameWidth) frameW = report.frameWidth
+          if (report.frameHeight) frameH = report.frameHeight
+        })
+        const now = performance.now()
+        const dt = Math.max(1, now - lastRtcStatsAt)
+        lastRtcStatsAt = now
+        if (pairRtt !== undefined) rttMs = pairRtt
+        if (decoded > 0) {
+          rtcLive = true
+          window.clearTimeout(rtcWatchTimer)
+          if (frameW && frameH) {
+            width = frameW
+            height = frameH
+          }
+          const deltaBytes = Math.max(0, bytes - rtcBytesPrev)
+          totalBytes += deltaBytes
+          bytesPerSec = Math.round((deltaBytes * 1000) / dt)
+          fps = fpsNow >= 0
+            ? Math.round(fpsNow)
+            : Math.round((Math.max(0, decoded - rtcDecodedPrev) * 1000) / dt)
+          rtcBytesPrev = bytes
+          rtcDecodedPrev = decoded
+          lastStatus = lod === 'paused' ? 'paused' : 'live'
+          lastError = ''
+          if (!rtcReported) {
+            rtcReported = true
+            onFrameRendered?.(width, height)
+          }
+          emitTelemetry()
+        } else if (lod === 'paused' || lastStatus === 'paused') {
+          fps = 0
+          bytesPerSec = 0
+          emitTelemetry()
+        }
+      } catch { /* ignore */ }
+    }, 1000)
+  }
+
+  function rtcFailed(isDesktopHost = false) {
     if (closed || polling) return
+    rtcFailedOnce = true
     teardownRtc()
     lastStatus = 'connecting'
     lastError = ''
-    fallbackToHttp()
+    if (isDesktopHost) {
+      // Desktop host falls back to full-duplex encrypted binary WebSocket (not HTTP!)
+      void startSession()
+    } else {
+      fallbackToHttp()
+    }
+  }
+
+  async function tryDesktopWebrtc(
+    gen: number,
+    sessionNonce: string,
+    key: CryptoKey,
+    iceServers: RTCIceServer[],
+    isLocal: boolean,
+  ): Promise<boolean> {
+    if (typeof RTCPeerConnection === 'undefined') return false
+    let pc: RTCPeerConnection
+    try {
+      pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' })
+    } catch {
+      return false
+    }
+    rtc = pc
+    try {
+      const control = pc.createDataChannel('control')
+      const motion = pc.createDataChannel('motion', { ordered: false, maxRetransmits: 0 })
+      pc.addTransceiver('video', { direction: 'recvonly' })
+
+      control.onopen = () => {
+        if (rtc !== pc) return
+        rtcChannel = control
+        if (tick) sendAlive(true)
+      }
+      control.onclose = () => { if (rtcChannel === control) rtcChannel = null }
+      control.onmessage = ev => {
+        if (closed || gen !== sessionGen || rtc !== pc || typeof ev.data !== 'string') return
+        try {
+          const sample = JSON.parse(ev.data)
+          const firstTick = !tick
+          applySampleMeta(sample)
+          if (firstTick && tick) {
+            sendAlive(true)
+          }
+        } catch { /* ignore */ }
+      }
+      motion.onopen = () => { if (rtc === pc) rtcMotionChannel = motion }
+      motion.onclose = () => { if (rtcMotionChannel === motion) rtcMotionChannel = null }
+
+      pc.ontrack = ev => {
+        if (rtc !== pc) return
+        const stream = ev.streams[0] || new MediaStream([ev.track])
+        rtcStream = stream
+        if (targetVideo) {
+          bindRtcStreamToVideo(targetVideo)
+        } else {
+          const video = document.createElement('video')
+          video.muted = true
+          video.autoplay = true
+          video.playsInline = true
+          video.srcObject = stream
+          rtcVideo = video
+          void video.play().catch(() => {})
+        }
+        rtcStartRender()
+      }
+
+      let disconnectTimer = 0
+      pc.onconnectionstatechange = () => {
+        if (closed || gen !== sessionGen || rtc !== pc) return
+        window.clearTimeout(disconnectTimer)
+        if (pc.connectionState === 'failed') {
+          rtcFailed(true)
+        } else if (pc.connectionState === 'disconnected') {
+          disconnectTimer = window.setTimeout(() => {
+            if (!closed && gen === sessionGen && rtc === pc && pc.connectionState === 'disconnected') rtcFailed(true)
+          }, 2200)
+        } else if (pc.connectionState === 'connected') {
+          lastError = ''
+        }
+      }
+
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      const hasTurn = iceServers.some(s => Boolean(s.credential))
+      await gatherPeerIceFast(pc, isLocal, hasTurn, 1400)
+      if (closed || gen !== sessionGen) {
+        if (rtc === pc) teardownRtc()
+        return false
+      }
+      const sdp = pc.localDescription?.sdp || offer.sdp || ''
+      if (!sdp || !sdp.includes('a=candidate:')) {
+        if (rtc === pc) teardownRtc()
+        return false
+      }
+      const offerProof = await hmacSign(key, sessionNonce, 'offer', '', '', sdp)
+      const res = await remoteFetch(
+        '/api/remote/offer',
+        JSON.stringify({ nonce: sessionNonce, run_id: '', ticket: '', sdp, resume: '', proof: offerProof }),
+        'application/json',
+        8000,
+      )
+      const answer = await res.json()
+      if (!answer?.sdp || answer.proof !== await hmacSign(key, sessionNonce, 'answer', answer.sdp)) {
+        throw new Error('WebRTC 应答校验失败')
+      }
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
+      if (closed || gen !== sessionGen) {
+        if (rtc === pc) teardownRtc()
+        return false
+      }
+      lastStatus = 'connecting'
+      emitTelemetry()
+      rtcWatchTimer = window.setTimeout(() => {
+        if (!closed && gen === sessionGen && rtc === pc && !rtcLive) rtcFailed(true)
+      }, 3600)
+      attachRtcStatsLoop(pc)
+      return true
+    } catch {
+      if (rtc === pc) teardownRtc()
+      return false
+    }
   }
 
   async function tryWebrtc(gen: number, sessionNonce: string): Promise<boolean> {
@@ -693,13 +1016,17 @@ export function openPeerStream(options: {
         if (rtc !== pc) return
         const stream = ev.streams[0] || new MediaStream([ev.track])
         rtcStream = stream
-        const video = document.createElement('video')
-        video.muted = true
-        video.autoplay = true
-        video.playsInline = true
-        video.srcObject = stream
-        rtcVideo = video
-        void video.play().catch(() => {})
+        if (targetVideo) {
+          bindRtcStreamToVideo(targetVideo)
+        } else {
+          const video = document.createElement('video')
+          video.muted = true
+          video.autoplay = true
+          video.playsInline = true
+          video.srcObject = stream
+          rtcVideo = video
+          void video.play().catch(() => {})
+        }
         rtcStartRender()
       }
       let disconnectTimer = 0
@@ -707,10 +1034,10 @@ export function openPeerStream(options: {
         if (closed || gen !== sessionGen || rtc !== pc) return
         window.clearTimeout(disconnectTimer)
         if (pc.connectionState === 'failed') {
-          rtcFailed()
+          rtcFailed(false)
         } else if (pc.connectionState === 'disconnected') {
           disconnectTimer = window.setTimeout(() => {
-            if (!closed && gen === sessionGen && rtc === pc && pc.connectionState === 'disconnected') rtcFailed()
+            if (!closed && gen === sessionGen && rtc === pc && pc.connectionState === 'disconnected') rtcFailed(false)
           }, 2500)
         } else if (pc.connectionState === 'connected') {
           lastError = ''
@@ -718,7 +1045,7 @@ export function openPeerStream(options: {
       }
       const offer = await pc.createOffer()
       await pc.setLocalDescription(offer)
-      await waitIce(pc, 1800)
+      await waitForIceGathering(pc, 1800)
       if (closed || gen !== sessionGen) {
         if (rtc === pc) teardownRtc()
         return false
@@ -745,59 +1072,9 @@ export function openPeerStream(options: {
       lastStatus = 'connecting'
       emitTelemetry()
       rtcWatchTimer = window.setTimeout(() => {
-        if (!closed && gen === sessionGen && rtc === pc && !rtcLive) rtcFailed()
+        if (!closed && gen === sessionGen && rtc === pc && !rtcLive) rtcFailed(false)
       }, 4500)
-      let lastStatsAt = performance.now()
-      rtcStatsTimer = window.setInterval(async () => {
-        if (rtc !== pc || closed) return
-        try {
-          const stats = await pc.getStats()
-          let decoded = 0
-          let bytes = 0
-          let fpsNow = -1
-          let frameW = 0
-          let frameH = 0
-          stats.forEach((report: any) => {
-            if (report?.type !== 'inbound-rtp') return
-            if (report.kind !== 'video' && report.mediaType !== 'video') return
-            decoded = Math.max(decoded, Number(report.framesDecoded) || 0)
-            bytes += Number(report.bytesReceived) || 0
-            if (typeof report.framesPerSecond === 'number') fpsNow = report.framesPerSecond
-            if (report.frameWidth) frameW = report.frameWidth
-            if (report.frameHeight) frameH = report.frameHeight
-          })
-          const now = performance.now()
-          const dt = Math.max(1, now - lastStatsAt)
-          lastStatsAt = now
-          if (decoded > 0) {
-            rtcLive = true
-            window.clearTimeout(rtcWatchTimer)
-            if (frameW && frameH) {
-              width = frameW
-              height = frameH
-            }
-            const deltaBytes = Math.max(0, bytes - rtcBytesPrev)
-            totalBytes += deltaBytes
-            bytesPerSec = Math.round((deltaBytes * 1000) / dt)
-            fps = fpsNow >= 0
-              ? Math.round(fpsNow)
-              : Math.round((Math.max(0, decoded - rtcDecodedPrev) * 1000) / dt)
-            rtcBytesPrev = bytes
-            rtcDecodedPrev = decoded
-            lastStatus = lod === 'paused' ? 'paused' : 'live'
-            lastError = ''
-            if (!rtcReported) {
-              rtcReported = true
-              onFrameRendered?.(width, height)
-            }
-            emitTelemetry()
-          } else if (lod === 'paused' || lastStatus === 'paused') {
-            fps = 0
-            bytesPerSec = 0
-            emitTelemetry()
-          }
-        } catch { /* ignore */ }
-      }, 1000)
+      attachRtcStatsLoop(pc)
       return true
     } catch {
       if (rtc === pc) teardownRtc()
@@ -906,6 +1183,33 @@ export function openPeerStream(options: {
       const ch = await chResp.json()
       nonce = ch.nonce
       if (!nonce) throw new Error('目标设备未返回会话挑战')
+
+      // Desktop PC hosts support native WebRTC H.264/VP8 + UDP motion/control DataChannels!
+      // Use it automatically when operating a PC in focused/HD mode on LAN or with ICE servers.
+      const isDesktopHost = creds.device_kind === 'desktop' && (ch as { webrtc?: boolean }).webrtc !== true
+      const isLocal = isLanPeerUrl(creds.base_url)
+      let desktopIceServers: RTCIceServer[] = []
+      if (ch.servers && ch.servers_proof && ch.servers_proof === await hmacSign(hmacKey, nonce, 'servers', ch.servers)) {
+        try { desktopIceServers = JSON.parse(ch.servers) } catch { desktopIceServers = [] }
+      }
+      rtcCanUpgrade = isDesktopHost && (isLocal || desktopIceServers.length > 0) && typeof RTCPeerConnection !== 'undefined'
+
+      if (rtcCanUpgrade && !rtcFailedOnce && (focused || lod === 'clear' || lod === 'balanced')) {
+        aliveTimer = window.setInterval(() => {
+          if (!closed && gen === sessionGen && (tick || rtcLive)) sendAlive(true)
+        }, 350)
+        const rtcOk = await tryDesktopWebrtc(gen, nonce, hmacKey, desktopIceServers, isLocal)
+        if (closed || gen !== sessionGen) return
+        if (rtcOk) return
+        window.clearInterval(aliveTimer)
+        // Fresh nonce is required because /api/remote/offer may have consumed the challenge nonce
+        const retryChResp = await remoteFetch('/api/remote/challenge', JSON.stringify({ binding: creds.binding }))
+        if (closed || gen !== sessionGen) return
+        const retryCh = await retryChResp.json()
+        nonce = retryCh.nonce
+        if (!nonce) throw new Error('目标设备未返回会话挑战')
+      }
+
       const [vKey, iKey] = await Promise.all([
         deriveAes(hmacKey, nonce, 'frames', 'decrypt'),
         deriveAes(hmacKey, nonce, 'inputs', 'encrypt'),
@@ -924,7 +1228,7 @@ export function openPeerStream(options: {
 
       aliveTimer = window.setInterval(() => {
         if (!closed && gen === sessionGen && (tick || rtcLive)) sendAlive(true)
-      }, 1500)
+      }, 1200)
 
       // Phone hosts advertise a peer-to-peer media channel; fall back to encrypted HTTP pulls.
       if ((ch as { webrtc?: boolean }).webrtc === true && typeof RTCPeerConnection !== 'undefined') {
@@ -1021,6 +1325,16 @@ export function openPeerStream(options: {
       emitTelemetry()
     },
 
+    setFocused(nextFocused) {
+      if (focused === nextFocused || closed) return
+      focused = nextFocused
+      // Automatically upgrade an active WS overview stream to native WebRTC H.264/VP8
+      // when entering full-screen focused PC control!
+      if (focused && rtcCanUpgrade && !rtcFailedOnce && !rtc && nonce && lod !== 'paused') {
+        void startSession()
+      }
+    },
+
     sendInput(op, payload = {}) {
       if (closed || !tick || !controlAllowed) return false
       if (op === 'down' || op === 'middle') gesture++
@@ -1064,7 +1378,27 @@ export function openPeerStream(options: {
 
     attachCanvas(canvas) {
       targetCanvas = canvas
+      targetCtx = canvas ? canvas.getContext('2d', { alpha: false }) : null
       paintToTarget()
+    },
+
+    attachVideo(video) {
+      if (targetVideo && targetVideo !== video && targetVideo.srcObject === rtcStream) {
+        try { targetVideo.pause() } catch { /* ignore */ }
+        targetVideo.srcObject = null
+      }
+      targetVideo = video
+      if (video && rtcStream) {
+        bindRtcStreamToVideo(video)
+      } else if (!video && rtcStream && !rtcVideo) {
+        const offscreen = document.createElement('video')
+        offscreen.muted = true
+        offscreen.autoplay = true
+        offscreen.playsInline = true
+        offscreen.srcObject = rtcStream
+        rtcVideo = offscreen
+        void offscreen.play().catch(() => {})
+      }
     },
 
     close() {
@@ -1073,6 +1407,8 @@ export function openPeerStream(options: {
       abortCtrl.abort()
       cleanupTransport()
       targetCanvas = null
+      targetCtx = null
+      targetVideo = null
       backingCanvas = null
       backingCtx = null
     },

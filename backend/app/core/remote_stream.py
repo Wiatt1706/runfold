@@ -17,9 +17,9 @@ from app.core.remote import DesktopUnavailable, access, signature
 _TILE = 128  # aligned to JPEG MCU boundaries, including 4:2:0 encoders
 _PROFILES = {
     # longest edge, JPEG quality, maximum fps, soft bytes/sec
-    "clear": (1920, 80, 24, 1_200_000),
-    "balanced": (1360, 72, 20, 750_000),
-    "economy": (960, 62, 14, 280_000),
+    "clear": (1920, 82, 30, 3_600_000),
+    "balanced": (1440, 74, 24, 1_800_000),
+    "economy": (960, 62, 14, 320_000),
     # Canvas LOD tiers: ultra-low bandwidth for 100-device overview while staying live & snappy.
     "preview": (760, 64, 10, 180_000),
     "thumb": (420, 52, 5, 55_000),
@@ -30,16 +30,14 @@ _PROFILES = {
 
 
 def _tiles(pixels):
-    """Keep only fast 64-bit digests between captures, never a raw copy of the desktop."""
+    """Keep only fast 32-bit tile digests between captures, never a raw copy of the desktop."""
     h, w = pixels.shape[:2]
     out = []
     crc32 = zlib.crc32
-    adler32 = zlib.adler32
     ascontig = np.ascontiguousarray
     for y in range(0, h, _TILE):
         for x in range(0, w, _TILE):
-            buf = ascontig(pixels[y:y+_TILE, x:x+_TILE])
-            out.append((crc32(buf), adler32(buf)))
+            out.append(crc32(ascontig(pixels[y:y+_TILE, x:x+_TILE])))
     return tuple(out)
 
 
@@ -314,7 +312,7 @@ class DesktopStream:
             packet = iv + self.video.encrypt(iv, meta + b"\n" + jpg, None)
             self._sent_at[self.sent] = time.monotonic()
             self._sent_at.pop(self.sent-3, None)
-            max_pace = .35 if floor_active else .055
+            max_pace = .35 if floor_active else .024
             self._pacing = .6 if fingerprint is None else min(max_pace, len(packet) / budget)
             return packet
 
@@ -339,7 +337,7 @@ class DesktopStream:
                 packet = await self.frame(ordered=True)
                 if self.poll:
                     return
-                large_limit = 110 * 1024 if (self._pipeline and self.ack >= 1) else 32 * 1024
+                large_limit = 360 * 1024 if (self._pipeline and self.ack >= 1) else 32 * 1024
                 if len(packet) > large_limit:
                     large = self.sent
                 await asyncio.wait_for(ws.send_bytes(packet), timeout=3)

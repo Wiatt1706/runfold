@@ -78,6 +78,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
 }) => {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
   const stageBoxRef = useRef<HTMLDivElement | null>(null)
   const [quality, setQuality] = useState<'clear' | 'balanced' | 'economy'>('clear')
   const [fullscreen, setFullscreen] = useState(false)
@@ -96,11 +97,14 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   }, [quality, onQualityOverride])
 
   useEffect(() => {
-    if (streamHandle && canvasRef.current) {
-      streamHandle.attachCanvas(canvasRef.current)
-    }
+    if (!streamHandle) return
+    streamHandle.setFocused(true)
+    if (canvasRef.current) streamHandle.attachCanvas(canvasRef.current)
+    if (videoRef.current) streamHandle.attachVideo(videoRef.current)
     return () => {
-      streamHandle?.attachCanvas(null)
+      streamHandle.setFocused(false)
+      streamHandle.attachCanvas(null)
+      streamHandle.attachVideo(null)
     }
   }, [streamHandle])
 
@@ -133,6 +137,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
       ? 'idle'
       : (telemetry?.status || 'connecting')
   const isLive = status === 'live'
+  const isWebRtc = telemetry?.transport === 'webrtc'
   const controlAllowed = telemetry?.controlAllowed !== false
   const isMobile = peer.device_kind === 'mobile'
   const remoteCursors = telemetry?.remoteCursors || []
@@ -176,13 +181,36 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   }, [kbCaptured, isLive, streamHandle, controlAllowed, onExit])
 
   const normCoords = (e: React.PointerEvent | React.WheelEvent) => {
-    const el = canvasRef.current
+    const el = isWebRtc ? videoRef.current : canvasRef.current
     if (!el) return null
     const rect = el.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return null
+    const mediaW = isWebRtc
+      ? (videoRef.current?.videoWidth || telemetry?.width || 0)
+      : (canvasRef.current?.width || telemetry?.width || 0)
+    const mediaH = isWebRtc
+      ? (videoRef.current?.videoHeight || telemetry?.height || 0)
+      : (canvasRef.current?.height || telemetry?.height || 0)
+    // Compute exact rendered content box under `object-fit: contain` so clicks
+    // never drift when the viewport aspect ratio differs from the remote screen.
+    let left = rect.left
+    let top = rect.top
+    let width = rect.width
+    let height = rect.height
+    if (mediaW > 0 && mediaH > 0) {
+      const elemRatio = rect.width / rect.height
+      const mediaRatio = mediaW / mediaH
+      if (mediaRatio > elemRatio) {
+        height = rect.width / mediaRatio
+        top = rect.top + (rect.height - height) / 2
+      } else {
+        width = rect.height * mediaRatio
+        left = rect.left + (rect.width - width) / 2
+      }
+    }
     return {
-      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+      x: Math.max(0, Math.min(1, (e.clientX - left) / width)),
+      y: Math.max(0, Math.min(1, (e.clientY - top) / height)),
     }
   }
 
@@ -206,7 +234,8 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   const onPointerMove = (e: React.PointerEvent) => {
     if (!isLive || !streamHandle) return
     const now = performance.now()
-    if (now - lastMoveAt.current < 16) return
+    const minInterval = isWebRtc ? 14 : (dragging.current ? 20 : 28)
+    if (now - lastMoveAt.current < minInterval) return
     lastMoveAt.current = now
     const pt = normCoords(e)
     if (!pt) return
@@ -248,9 +277,17 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   }
 
   const saveScreenshot = () => {
-    const cv = canvasRef.current
-    if (!cv || !cv.width || !cv.height) return
-    cv.toBlob((blob) => {
+    let sourceCanvas: HTMLCanvasElement | null = canvasRef.current
+    if (isWebRtc && videoRef.current && videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
+      const tmp = document.createElement('canvas')
+      tmp.width = videoRef.current.videoWidth
+      tmp.height = videoRef.current.videoHeight
+      const ctx = tmp.getContext('2d')
+      if (ctx) ctx.drawImage(videoRef.current, 0, 0)
+      sourceCanvas = tmp
+    }
+    if (!sourceCanvas || !sourceCanvas.width || !sourceCanvas.height) return
+    sourceCanvas.toBlob((blob) => {
       if (!blob) return
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -354,7 +391,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
             </div>
             <div className="cc-focus-sub text-[10.5px] font-mono truncate">
               {isLive
-                ? `${telemetry?.width || 0}×${telemetry?.height || 0} · ${telemetry?.fps || 0} fps · ${fmtBitrate(telemetry?.bytesPerSec || 0)}`
+                ? `${telemetry?.transport === 'webrtc' ? 'WebRTC' : telemetry?.transport === 'http' ? 'HTTP' : 'WS'} · ${telemetry?.width || 0}×${telemetry?.height || 0} · ${telemetry?.fps || 0} fps${typeof telemetry?.rttMs === 'number' ? ` · ${telemetry.rttMs}ms` : ''} · ${fmtBitrate(telemetry?.bytesPerSec || 0)}`
                 : status === 'idle'
                   ? t('已就绪 · 点击启动连接', 'Ready · click Start to connect')
                   : status === 'unpaired'
@@ -487,9 +524,24 @@ export const FocusedRemoteStage: React.FC<Props> = ({
       {/* Main Light Studio Viewport Canvas */}
       <div ref={stageBoxRef} className="cc-focus-viewport">
         <div className="cc-focus-canvas-wrap" data-mobile={isMobile} data-live={isLive}>
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            className="cc-focus-canvas"
+            style={{ display: isWebRtc ? 'block' : 'none' }}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+            onWheel={onWheel}
+            onContextMenu={(e) => e.preventDefault()}
+          />
           <canvas
             ref={canvasRef}
             className="cc-focus-canvas"
+            style={{ display: isWebRtc ? 'none' : 'block' }}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}

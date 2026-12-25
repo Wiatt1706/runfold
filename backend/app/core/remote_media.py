@@ -24,10 +24,10 @@ from av import VideoFrame
 
 # Raise aiortc's low default bitrates (500 kbps VP8 / 1 Mbps H.264) so desktop
 # text stays razor-sharp on 1080p/2K screens while remaining bandwidth-friendly.
-_aiortc_vpx.DEFAULT_BITRATE = max(_aiortc_vpx.DEFAULT_BITRATE, 3_500_000)
-_aiortc_vpx.MAX_BITRATE = max(_aiortc_vpx.MAX_BITRATE, 6_000_000)
-_aiortc_h264.DEFAULT_BITRATE = max(_aiortc_h264.DEFAULT_BITRATE, 4_000_000)
-_aiortc_h264.MAX_BITRATE = max(_aiortc_h264.MAX_BITRATE, 8_000_000)
+_aiortc_vpx.DEFAULT_BITRATE = max(_aiortc_vpx.DEFAULT_BITRATE, 4_500_000)
+_aiortc_vpx.MAX_BITRATE = max(_aiortc_vpx.MAX_BITRATE, 8_000_000)
+_aiortc_h264.DEFAULT_BITRATE = max(_aiortc_h264.DEFAULT_BITRATE, 5_500_000)
+_aiortc_h264.MAX_BITRATE = max(_aiortc_h264.MAX_BITRATE, 10_000_000)
 
 from app.core.input_engine import (
     HumanInterventionGuard,
@@ -244,7 +244,7 @@ class Screen:
         now = time.monotonic()
         with Screen._shared_lock:
             cached = Screen._shared_cache.get(key)
-            if cached and now - cached[0] < 0.032:
+            if cached and now - cached[0] < 0.012:
                 _, c_seq, c_frame = cached
                 if last_seq is not None and c_seq is not None and c_seq == last_seq:
                     return False, c_seq, None
@@ -288,8 +288,7 @@ class Screen:
             scale = min(1, limit / max(w, h))
             dims = (int(w * scale) & ~1, int(h * scale) & ~1)
             if dims != (w, h):
-                interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-                return True, seq, cv2.resize(bgr, dims, interpolation=interp)
+                return True, seq, cv2.resize(bgr, dims, interpolation=cv2.INTER_LINEAR)
             return True, seq, np.ascontiguousarray(bgr)
         except (DesktopUnavailable, mss.ScreenShotError, OSError) as exc:
             self.close()
@@ -302,8 +301,7 @@ class Screen:
         scale = min(1, limit / max(w, h))
         dims = (int(w * scale) & ~1, int(h * scale) & ~1)
         if dims != (w, h):
-            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-            frame = cv2.resize(frame, dims, interpolation=interp)
+            frame = cv2.resize(frame, dims, interpolation=cv2.INTER_LINEAR)
         return VideoFrame.from_ndarray(frame, format="bgra")
 
     def close(self) -> None:

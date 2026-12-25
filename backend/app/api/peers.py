@@ -498,6 +498,18 @@ _SKIP_PROXY_HEADERS = {
     "host", "connection", "content-length", "transfer-encoding",
     "x-runfold-local", "origin", "referer", "accept-encoding",
 }
+_PROXY_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_proxy_http_client() -> httpx.AsyncClient:
+    global _PROXY_HTTP_CLIENT
+    if _PROXY_HTTP_CLIENT is None or _PROXY_HTTP_CLIENT.is_closed:
+        _PROXY_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(18.0, connect=5.0),
+            trust_env=False,
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=30.0),
+        )
+    return _PROXY_HTTP_CLIENT
 
 
 @router.api_route("/{peer_id}/proxy/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE"], dependencies=[Depends(local_only)])
@@ -518,11 +530,11 @@ async def proxy_peer_http(peer_id: str, subpath: str, request: Request):
     if peer.get("binding"):
         headers["X-Runfold-Binding"] = peer["binding"]
     body = await request.body()
-    async with httpx.AsyncClient(timeout=18.0, trust_env=False) as client:
-        try:
-            resp = await client.request(request.method, target, headers=headers, content=body if body else None)
-        except Exception as exc:
-            raise HTTPException(502, f"无法连接目标设备：{exc}") from exc
+    client = _get_proxy_http_client()
+    try:
+        resp = await client.request(request.method, target, headers=headers, content=body if body else None)
+    except Exception as exc:
+        raise HTTPException(502, f"无法连接目标设备：{exc}") from exc
     out_headers = {
         k: v for k, v in resp.headers.items()
         if k.lower() not in ("content-encoding", "content-length", "transfer-encoding", "connection")
