@@ -96,6 +96,8 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   const dragging = useRef(false)
   const dragHoldTimer = useRef(0)
   const lastMoveAt = useRef(0)
+  const pendingMoveRef = useRef<{ x: number; y: number; drag: boolean; ctrl: boolean } | null>(null)
+  const moveRafRef = useRef(0)
 
   const stopDragHold = () => {
     if (dragHoldTimer.current) {
@@ -104,7 +106,18 @@ export const FocusedRemoteStage: React.FC<Props> = ({
     }
   }
 
-  useEffect(() => () => stopDragHold(), [])
+  const cancelPendingMove = () => {
+    if (moveRafRef.current) {
+      window.cancelAnimationFrame(moveRafRef.current)
+      moveRafRef.current = 0
+    }
+    pendingMoveRef.current = null
+  }
+
+  useEffect(() => () => {
+    stopDragHold()
+    cancelPendingMove()
+  }, [])
 
   useEffect(() => {
     onQualityOverride(quality)
@@ -253,25 +266,47 @@ export const FocusedRemoteStage: React.FC<Props> = ({
     }
   }
 
-  const onPointerMove = (e: React.PointerEvent) => {
-    if (!isLive || !streamHandle) return
-    const now = performance.now()
-    const minInterval = isWebRtc ? 14 : (dragging.current ? 20 : 28)
-    if (now - lastMoveAt.current < minInterval) return
-    lastMoveAt.current = now
-    const pt = normCoords(e)
-    if (!pt) return
-    if (dragging.current && controlAllowed) {
+  const dispatchPointerPos = (pt: { x: number; y: number }, drag: boolean, ctrl: boolean) => {
+    if (!streamHandle) return
+    if (drag && ctrl) {
       streamHandle.sendInput('move', { x: pt.x, y: pt.y })
-    } else if (controlAllowed) {
+    } else if (ctrl) {
       streamHandle.sendInput('hover', { x: pt.x, y: pt.y })
     } else {
       streamHandle.sendCursor(pt.x, pt.y, false)
     }
   }
 
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!isLive || !streamHandle) return
+    const pt = normCoords(e)
+    if (!pt) return
+    const now = performance.now()
+    const minInterval = isWebRtc ? 12 : (dragging.current ? 16 : 24)
+    // Leading-edge immediate send when idle; trailing rAF coalescer during rapid motion
+    // so the final resting mouse position is NEVER dropped!
+    if (now - lastMoveAt.current >= minInterval && !moveRafRef.current) {
+      lastMoveAt.current = now
+      pendingMoveRef.current = null
+      dispatchPointerPos(pt, dragging.current, controlAllowed)
+      return
+    }
+    pendingMoveRef.current = { x: pt.x, y: pt.y, drag: dragging.current, ctrl: controlAllowed }
+    if (!moveRafRef.current) {
+      moveRafRef.current = window.requestAnimationFrame(() => {
+        moveRafRef.current = 0
+        const latest = pendingMoveRef.current
+        pendingMoveRef.current = null
+        if (!latest || !isLive) return
+        lastMoveAt.current = performance.now()
+        dispatchPointerPos({ x: latest.x, y: latest.y }, latest.drag, latest.ctrl)
+      })
+    }
+  }
+
   const onPointerUp = (e: React.PointerEvent) => {
     stopDragHold()
+    cancelPendingMove()
     if (!dragging.current) return
     dragging.current = false
     try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* ignore */ }

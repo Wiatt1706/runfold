@@ -552,16 +552,23 @@ export function openPeerStream(options: {
       frameCounter++
       const now = performance.now()
       const dt = now - lastStatAt
+      let statsUpdated = false
       if (dt >= 1000) {
         fps = Math.round((frameCounter * 1000) / dt)
         bytesPerSec = Math.round((windowBytes * 1000) / dt)
         frameCounter = 0
         windowBytes = 0
         lastStatAt = now
+        statsUpdated = true
       }
+      const nextStatus = lod === 'paused' ? 'paused' : 'live'
+      const statusChanged = lastStatus !== nextStatus || Boolean(lastError)
       lastError = ''
-      lastStatus = lod === 'paused' ? 'paused' : 'live'
-      emitTelemetry()
+      lastStatus = nextStatus
+      // Only emit telemetry when stats/status actually change (avoid 30Hz React re-renders).
+      if (statusChanged || statsUpdated || (Array.isArray(meta.remote_cursors) && meta.remote_cursors.length > 0)) {
+        emitTelemetry()
+      }
       // Always ACK WS frames immediately so the server's 2-frame pipeline never stalls.
       if (!polling && lod !== 'paused') {
         sendAlive(false)
@@ -950,6 +957,13 @@ export function openPeerStream(options: {
 
       pc.ontrack = ev => {
         if (rtc !== pc) return
+        // Minimize Chrome/Edge WebRTC video jitter buffer (default 100-250ms -> ~15ms)
+        // for ultra-snappy interactive remote desktop feedback.
+        const rx = ev.receiver as (RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number }) | undefined
+        if (rx) {
+          try { if ('playoutDelayHint' in rx) rx.playoutDelayHint = 0.015 } catch { /* ignore */ }
+          try { if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = 15 } catch { /* ignore */ }
+        }
         const stream = ev.streams[0] || new MediaStream([ev.track])
         rtcStream = stream
         if (targetVideo) {
@@ -1042,6 +1056,13 @@ export function openPeerStream(options: {
       }
       pc.ontrack = ev => {
         if (rtc !== pc) return
+        // Minimize Chrome/Edge WebRTC video jitter buffer (default 100-250ms -> ~15ms)
+        // for ultra-snappy interactive remote desktop feedback.
+        const rx = ev.receiver as (RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number }) | undefined
+        if (rx) {
+          try { if ('playoutDelayHint' in rx) rx.playoutDelayHint = 0.015 } catch { /* ignore */ }
+          try { if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = 15 } catch { /* ignore */ }
+        }
         const stream = ev.streams[0] || new MediaStream([ev.track])
         rtcStream = stream
         if (targetVideo) {

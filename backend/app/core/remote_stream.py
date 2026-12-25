@@ -110,10 +110,11 @@ class DesktopStream:
     _shared_encode_lock = threading.Lock()
     _shared_full_cache: dict[tuple[tuple[int, int], tuple[int, int], int, int], tuple[float, Any, bytes]] = {}
 
-    def wake_now(self) -> None:
-        """Immediately wake a paused or low-FPS canvas stream on zoom-in / focus upgrade."""
+    def wake_now(self, *, force_refresh: bool = False) -> None:
+        """Immediately wake a paused or paced stream without forcing full keyframes on normal input."""
         self._pacing = 0.0
-        self._refresh = 0.0
+        if force_refresh:
+            self._refresh = 0.0
         try:
             self._wake.set()
         except Exception:
@@ -151,11 +152,11 @@ class DesktopStream:
                 prev_profile = self.session.track.profile
                 self.session.track.adapt(data)
                 if self.session.track.profile != prev_profile:
-                    self.wake_now()
+                    self.wake_now(force_refresh=True)
         was_paused = getattr(self.session, "paused", False) is True
         self.session.receive(data, False)
         if was_paused and getattr(self.session, "paused", False) is not True:
-            self.wake_now()
+            self.wake_now(force_refresh=True)
 
     def receive(self, packet: bytes):
         if not self.active() or not 28 <= len(packet) <= 32768:

@@ -172,6 +172,8 @@ class Screen:
     origin = (0, 0)
     _shared_lock = threading.Lock()
     _shared_cache: dict[tuple[int, int, int, int], tuple[float, int | None, np.ndarray]] = {}
+    _shared_yuv_cache: dict[tuple[int, int, int, int, int], tuple[float, np.ndarray]] = {}
+    _desktop_ok_until: float = 0.0
 
     def _grab_dxgi_if_changed(
         self,
@@ -223,16 +225,21 @@ class Screen:
     def _prepare_capture_size(self, size: tuple[int, int]) -> tuple[int, int, int, int]:
         w, h = size
         ox, oy = self.origin
-        if not interactive_desktop():
-            raise DesktopUnavailable
+        now_m = time.monotonic()
+        if now_m >= Screen._desktop_ok_until:
+            if not interactive_desktop():
+                Screen._desktop_ok_until = 0.0
+                raise DesktopUnavailable
+            Screen._desktop_ok_until = now_m + 0.25
         # Windows can briefly have no foreground window during a focus
         # change. Never capture during that gap.
         for attempt in range(6):
             if ctypes.windll.user32.GetForegroundWindow():
                 break
             if attempt == 5:
+                Screen._desktop_ok_until = 0.0
                 raise DesktopUnavailable
-            time.sleep(.02)
+            time.sleep(.01)
         if ox == 0 and oy == 0:
             cur_w, cur_h = desktop_size()
             if cur_w > 0 and cur_h > 0 and (cur_w, cur_h) != (w, h):
@@ -296,6 +303,12 @@ class Screen:
 
     def _read(self, size: tuple[int, int], limit: int) -> VideoFrame:
         ox, oy, w, h = self._prepare_capture_size(size)
+        yuv_key = (ox, oy, w, h, limit)
+        now_m = time.monotonic()
+        with Screen._shared_lock:
+            cached_yuv = Screen._shared_yuv_cache.get(yuv_key)
+            if cached_yuv and now_m - cached_yuv[0] < 0.016:
+                return VideoFrame.from_ndarray(cached_yuv[1], format="yuv420p")
         _, _, frame = self._capture_bgra_or_mss(ox, oy, w, h, None)
         assert frame is not None
         scale = min(1, limit / max(w, h))
@@ -303,9 +316,11 @@ class Screen:
         bgr = frame[:, :, :3]
         if dims != (w, h):
             bgr = cv2.resize(bgr, dims, interpolation=cv2.INTER_LINEAR)
-        # Convert to YUV420p on the worker thread so aiortc never blocks the asyncio
-        # event loop doing BGRA->I420 swscale conversion on every frame!
+        # Convert to YUV420p on the worker thread and cache for 16ms so N WebRTC
+        # viewers share a single resize + color conversion with zero asyncio stalls!
         yuv = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
+        with Screen._shared_lock:
+            Screen._shared_yuv_cache[yuv_key] = (time.monotonic(), yuv)
         return VideoFrame.from_ndarray(yuv, format="yuv420p")
 
     def close(self) -> None:
@@ -354,7 +369,12 @@ class DesktopVideo(VideoStreamTrack):
     async def recv(self) -> VideoFrame:
         owner = self.session
         fps = min(5, self.fps) if owner.idle else self.fps
-        await asyncio.sleep(max(0, self.last + 1 / fps - time.monotonic()))
+        interval = 1.0 / fps
+        now = time.monotonic()
+        if self.last:
+            target = self.last + interval
+            if target > now:
+                await asyncio.sleep(target - now)
         while True:
             if owner.closed.is_set() or owner.rtc_lost or owner.stream:
                 raise MediaStreamError
