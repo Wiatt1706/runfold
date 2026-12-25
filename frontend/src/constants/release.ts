@@ -1,4 +1,4 @@
-export const APP_VERSION = '2.26.0'
+export const APP_VERSION = '2.26.1'
 export const MOBILE_APP_VERSION = '2.26.0'
 export const RELEASE_REPO = 'Wiatt1706/runfold'
 export const EDGE_UPDATE_API = 'https://runfold.top/api/latest'
