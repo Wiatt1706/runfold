@@ -1,4 +1,9 @@
 """
+LEGACY REFERENCE / TEST FIXTURE — DO NOT DEPLOY FOR PRODUCTION.
+Use `cloud-relay/go-relay/` as the sole production Cloud Relay implementation
+(see `cloud-relay/docker-compose.yml` and `cloud-relay/deploy/docker-compose.*.yml`).
+This Python module is retained solely for local unit tests that run without a Go toolchain.
+
 AutoForge / Runfold Cloud Relay Hub — Multi-User Remote Bridge & Binary Stream Proxy
 ====================================================================================
 Allows distributed Runfold Desktop users (behind home/office NAT) and Mobile Apps

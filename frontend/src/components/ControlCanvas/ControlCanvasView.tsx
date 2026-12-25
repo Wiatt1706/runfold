@@ -44,7 +44,6 @@ import { SimpleSelect } from '../ui/select'
 import { AddDeviceModal } from './AddDeviceModal'
 import { ApprovalsDrawer } from './ApprovalsDrawer'
 import { CanvasScrollbars } from './CanvasScrollbars'
-import { buildDemoFleet, createDemoStreamHandle, type DemoSceneKind } from './demoFleet'
 import {
   autoTidyLayout,
   clampZoom,
@@ -149,11 +148,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; mode: 'canvas' | 'peer' | 'selection'; peer?: RemotePeer } | null>(null)
   const [deleteConfirmPeers, setDeleteConfirmPeers] = useState<RemotePeer[] | null>(null)
-  const [demoMode, setDemoMode] = useState(false)
-  const demoModeRef = useRef(false)
-  demoModeRef.current = demoMode
-  const demoScenesRef = useRef<Record<string, DemoSceneKind>>({})
-  const realSnapshotRef = useRef<{ peers: RemotePeer[]; groups: CanvasGroup[]; viewport: ViewportTransform } | null>(null)
 
   // Manual start + persistent per-device Auto-Start preferences
   const [autoStartIds, setAutoStartIds] = useState<Set<string>>(() => {
@@ -201,7 +195,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
 
   const pendingApprovalsCount = useMemo(() => {
     const base = approvals.filter(a => a.status === 'pending').length + activeRuns.filter(r => r.assistance).length
-    if (demoMode) return base + 3
     let deviceAlerts = 0
     for (const p of peers) {
       if (!p.has_key) deviceAlerts++
@@ -211,7 +204,7 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
       }
     }
     return base + deviceAlerts
-  }, [approvals, activeRuns, demoMode, peers, telemetryMap])
+  }, [approvals, activeRuns, peers, telemetryMap])
 
   const loadCanvas = useCallback(async () => {
     try {
@@ -314,7 +307,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
     groupList?: CanvasGroup[],
     nextPrefs?: Partial<CanvasPrefs>,
   ) => {
-    if (demoModeRef.current) return
     const prev = pendingPersistRef.current || {}
     pendingPersistRef.current = {
       peers: peerList ?? prev.peers,
@@ -466,13 +458,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
       return
     }
     if (tier === 'paused' || openingRef.current.has(peer.id) || failedOpeningRef.current.has(peer.id) || !peer.has_key) return
-    const demoScene = demoScenesRef.current[peer.id]
-    if (demoModeRef.current && demoScene) {
-      const handle = createDemoStreamHandle(peer, demoScene, (tel) => recordTelemetry(peer.id, tel))
-      handle.setLod(tier)
-      streamsRef.current.set(peer.id, handle)
-      return
-    }
     if (openingRef.current.size >= 6) return
     openingRef.current.add(peer.id)
     try {
@@ -554,7 +539,7 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
       })
       for (const p of ordered) {
         const tier = lodByPeer[p.id] || 'paused'
-        const isStarted = demoMode || startedIds.has(p.id)
+        const isStarted = startedIds.has(p.id)
         const handle = streamsRef.current.get(p.id)
         if (!isStarted) {
           if (handle) {
@@ -571,7 +556,7 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
       }
     }, 80)
     return () => window.clearTimeout(timer)
-  }, [peers, lodByPeer, focusedPeerId, hoveredPeerId, ensurePeerStream, streamQueueTick, startedIds, demoMode])
+  }, [peers, lodByPeer, focusedPeerId, hoveredPeerId, ensurePeerStream, streamQueueTick, startedIds])
 
   useEffect(() => {
     return () => {
@@ -862,60 +847,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
     }
   }
 
-  const handleToggleDemoMode = useCallback(() => {
-    setFocusedPeerId('')
-    setSelectedIds(new Set())
-    setQuery('')
-    setFilterKind('all')
-    setFilterGroup('')
-    if (!demoModeRef.current) {
-      realSnapshotRef.current = {
-        peers: peersRef.current,
-        groups: groupsRef.current,
-        viewport: { ...viewportRef.current },
-      }
-      for (const h of streamsRef.current.values()) h.close()
-      streamsRef.current.clear()
-      openingRef.current.clear()
-      failedOpeningRef.current.clear()
-      setTelemetryMap({})
-
-      const bundle = buildDemoFleet()
-      demoScenesRef.current = bundle.sceneByPeer
-      demoModeRef.current = true
-      setDemoMode(true)
-      setGroups(bundle.groups)
-      setPeers(bundle.peers)
-      if (stageSize.w > 0 && stageSize.h > 0) {
-        const rects: WorldRect[] = [
-          ...bundle.peers.map(p => ({ id: p.id, x: p.canvas_x, y: p.canvas_y, w: p.canvas_w, h: p.canvas_h })),
-          ...bundle.groups.map(g => ({ id: g.id, x: g.x, y: g.y, w: g.width, h: g.height })),
-        ]
-        setViewport(fitBoundsToViewport(rects, stageSize.w, stageSize.h, 88))
-      }
-      onNotify(t('已进入多机协同演示模式（可自由点击、拖拽、分组与放大体验）', 'Entered interactive multi-device Demo Mode'), 'info')
-    } else {
-      for (const h of streamsRef.current.values()) h.close()
-      streamsRef.current.clear()
-      openingRef.current.clear()
-      failedOpeningRef.current.clear()
-      demoScenesRef.current = {}
-      setTelemetryMap({})
-      demoModeRef.current = false
-      setDemoMode(false)
-      const snap = realSnapshotRef.current
-      realSnapshotRef.current = null
-      if (snap) {
-        setGroups(snap.groups)
-        setPeers(snap.peers)
-        setViewport(snap.viewport)
-      } else {
-        void loadCanvas()
-      }
-      onNotify(t('已退出演示模式', 'Exited Demo Mode'), 'info')
-    }
-  }, [stageSize.w, stageSize.h, loadCanvas, onNotify])
-
   const handleStagePointerMove = (e: React.PointerEvent) => {
     const drag = panDragRef.current
     if (drag) {
@@ -1022,10 +953,8 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
     })
     if (focusedPeerId && idSet.has(focusedPeerId)) setFocusedPeerId('')
     setDeleteConfirmPeers(null)
-    if (!demoModeRef.current) {
-      for (const p of targets) {
-        try { await peersApi.deletePeer(p.id) } catch { /* ignore */ }
-      }
+    for (const p of targets) {
+      try { await peersApi.deletePeer(p.id) } catch { /* ignore */ }
     }
     onNotify(
       targets.length === 1
@@ -1244,18 +1173,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
     }
     const color = DEVICE_COLOR_PRESETS[groups.length % DEVICE_COLOR_PRESETS.length].hex
     const name = t(`设备分组 ${groups.length + 1}`, `Group ${groups.length + 1}`)
-    if (demoModeRef.current) {
-      const created: CanvasGroup = {
-        id: `demo-grp-${Date.now()}`,
-        name, color, x: gx, y: gy, width: gw, height: gh, collapsed: false, z_index: 1,
-      }
-      setGroups(prev => [...prev, created])
-      if (selPeers.length) {
-        setPeers(prev => prev.map(p => selectedIds.has(p.id) ? { ...p, group_id: created.id } : p))
-      }
-      onNotify(t(`已在演示中创建分组「${created.name}」`, `Created demo group ${created.name}`), 'success')
-      return
-    }
     try {
       const created = await peersApi.createGroup({
         name, color, x: gx, y: gy, width: gw, height: gh,
@@ -1273,7 +1190,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
 
   const handleUpdateGroup = useCallback(async (groupId: string, patch: Partial<CanvasGroup>) => {
     setGroups(prev => prev.map(g => g.id === groupId ? { ...g, ...patch } : g))
-    if (demoModeRef.current) return
     try { await peersApi.patchGroup(groupId, patch) } catch { /* ignore */ }
   }, [])
 
@@ -1281,7 +1197,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
     setGroups(prev => prev.filter(g => g.id !== groupId))
     setPeers(prev => prev.map(p => p.group_id === groupId ? { ...p, group_id: '' } : p))
     if (filterGroup === groupId) setFilterGroup('')
-    if (demoModeRef.current) return
     try {
       await peersApi.deleteGroup(groupId)
       onNotify(t('已解散分组（组内设备已保留）', 'Group removed (devices kept)'), 'info')
@@ -1446,7 +1361,7 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
         peer={focusedPeer}
         streamHandle={streamsRef.current.get(focusedPeer.id)}
         telemetry={telemetryMap[focusedPeer.id]}
-        started={demoMode || startedIds.has(focusedPeer.id)}
+        started={startedIds.has(focusedPeer.id)}
         onStartStream={(p) => handleStartPeers([p.id])}
         onStopStream={(p) => handleStopPeers([p.id])}
         onPair={(p) => {
@@ -1679,21 +1594,8 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
               )}
             </div>
 
-            {/* Right: Quiet Demo Toggle · Host ID (Reminders Inbox moved cleanly to Bottom Dock!) */}
+            {/* Right: Host ID (Reminders Inbox moved cleanly to Bottom Dock!) */}
             <div className="cc-top-section cc-top-right">
-              <button
-                type="button"
-                className="cc-bar-btn cc-bar-btn-quiet"
-                aria-pressed={demoMode}
-                onClick={handleToggleDemoMode}
-                title={demoMode ? t('退出多机协同演示模式', 'Exit Demo Mode') : t('开启多机协同演示模式', 'Try interactive Demo Mode')}
-              >
-                <Sparkles size={13} />
-                <span className="hidden xl:inline">{demoMode ? t('退出演示', 'Exit') : t('演示', 'Demo')}</span>
-              </button>
-
-              <span className="cc-bar-sep" />
-
               <button
                 type="button"
                 className="cc-bar-btn"
@@ -1770,7 +1672,7 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
                     telemetry={telemetryMap[peer.id]}
                     streamHandle={streamsRef.current.get(peer.id)}
                     selected={selectedIds.has(peer.id)}
-                    started={demoMode || startedIds.has(peer.id)}
+                    started={startedIds.has(peer.id)}
                     autoStart={autoStartIds.has(peer.id)}
                     searchMatched={searchMatchIdSet.has(peer.id)}
                     searchActive={activeSearchPeer?.id === peer.id}
@@ -1904,10 +1806,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
                   </button>
                 </div>
                 <div className="cc-empty-links">
-                  <button type="button" className="cc-empty-link" onClick={handleToggleDemoMode}>
-                    <Sparkles size={13} />{t('体验演示模式', 'Try Demo Mode')}
-                  </button>
-                  <span className="cc-empty-dot" aria-hidden="true">·</span>
                   <button
                     type="button"
                     className="cc-empty-link"
@@ -2185,7 +2083,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
                     role="menuitem"
                     onClick={() => {
                       setContextMenu(null)
-                      if (demoMode) handleToggleDemoMode()
                       setPairingPeer(undefined)
                       setAddModalOpen(true)
                     }}
@@ -2240,18 +2137,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
                     <Redo2 size={14} />
                     <span>{t('重做 (Ctrl+Shift+Z)', 'Redo (Ctrl+Shift+Z)')}</span>
                   </button>
-                  <div className="cc-ctx-sep" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleToggleDemoMode()
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Sparkles size={14} />
-                    <span>{demoMode ? t('退出演示模式', 'Exit Demo Mode') : t('开启演示模式', 'Enter Demo Mode')}</span>
-                  </button>
                 </>
               )}
             </div>
@@ -2295,7 +2180,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
                   aria-label={t('添加设备', 'Add device')}
                   title={t('连接并添加新设备', 'Connect & add new device')}
                   onClick={() => {
-                    if (demoMode) handleToggleDemoMode()
                     setPairingPeer(undefined)
                     setAddModalOpen(true)
                   }}
@@ -2342,7 +2226,6 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
           activeRuns={activeRuns}
           peers={peers}
           telemetryMap={telemetryMap}
-          demoMode={demoMode}
           onLocatePeer={(peerId) => {
             setApprovalsOpen(false)
             handleLocatePeer(peerId)

@@ -36,7 +36,7 @@ export interface DeviceReminderItem {
   title: string
   detail: string
   timeLabel: string
-  actionKind: 'pair' | 'reconnect' | 'approve-demo' | 'locate'
+  actionKind: 'pair' | 'reconnect' | 'locate'
 }
 
 const kinds: Record<string, string> = {
@@ -61,7 +61,6 @@ interface Props {
   activeRuns: ActiveRunInfo[]
   peers: RemotePeer[]
   telemetryMap: Record<string, PeerStreamTelemetry>
-  demoMode?: boolean
   onLocatePeer?: (peerId: string) => void
   onPairPeer?: (peer: RemotePeer) => void
   onReconnectPeer?: (peer: RemotePeer) => void
@@ -76,7 +75,6 @@ export const ApprovalsDrawer: React.FC<Props> = ({
   activeRuns,
   peers,
   telemetryMap,
-  demoMode = false,
   onLocatePeer,
   onPairPeer,
   onReconnectPeer,
@@ -96,74 +94,33 @@ export const ApprovalsDrawer: React.FC<Props> = ({
   const historyApprovals = approvals.filter(a => a.status !== 'pending')
 
   const deviceReminders: DeviceReminderItem[] = []
-  if (demoMode) {
-    const demoSeeds: DeviceReminderItem[] = [
-      {
-        id: 'demo-rem-1',
-        peerId: 'demo-m3',
-        peerName: 'iPhone 16 Pro · AI 助手',
-        deviceKind: 'mobile',
+  for (const p of peers) {
+    if (!p.has_key && !dismissedIds.has(`unpaired:${p.id}`)) {
+      deviceReminders.push({
+        id: `unpaired:${p.id}`,
+        peerId: p.id,
+        peerName: p.name,
+        deviceKind: p.device_kind,
         severity: 'action',
-        title: t('请求同步剪贴板与跨端粘贴', 'Clipboard sync request'),
-        detail: t('来自移动端协作会话，确认后将同步至桌面工作站', 'Approve to sync clipboard across connected workstations'),
-        timeLabel: t('刚刚', 'Just now'),
-        actionKind: 'approve-demo',
-      },
-      {
-        id: 'demo-rem-2',
-        peerId: 'demo-d2',
-        peerName: 'Windows 主机 · 自动化编排',
-        deviceKind: 'desktop',
-        severity: 'warn',
-        title: t('流程步骤 #4 等待人工复核', 'Step #4 awaiting confirmation'),
-        detail: t('已同步 6 台手机截图，等待确认继续执行批量发布', '6 mobile snapshots verified — awaiting confirmation'),
-        timeLabel: t('2 分钟前', '2m ago'),
-        actionKind: 'approve-demo',
-      },
-      {
-        id: 'demo-rem-3',
-        peerId: 'demo-d1',
-        peerName: 'Mac Studio · 协同设计台',
-        deviceKind: 'desktop',
-        severity: 'info',
-        title: t('设计师 Lin 正在协作预览画面', 'Designer Lin is collaborating'),
-        detail: t('当前帧率 30fps · 延迟 11ms · 带宽节省 98%', 'Live 30fps · 11ms latency · 98% bandwidth saved'),
-        timeLabel: t('5 分钟前', '5m ago'),
-        actionKind: 'locate',
-      },
-    ]
-    for (const item of demoSeeds) {
-      if (!dismissedIds.has(item.id)) deviceReminders.push(item)
-    }
-  } else {
-    for (const p of peers) {
-      if (!p.has_key && !dismissedIds.has(`unpaired:${p.id}`)) {
+        title: t('设备尚未完成配对授权', 'Device awaiting pairing'),
+        detail: p.connect_code ? `${t('识别码', 'ID')}: ${p.connect_code}` : p.base_url,
+        timeLabel: t('待配对', 'Unpaired'),
+        actionKind: 'pair',
+      })
+    } else {
+      const tel = telemetryMap[p.id]
+      if ((tel?.status === 'offline' || tel?.status === 'error') && !dismissedIds.has(`offline:${p.id}`)) {
         deviceReminders.push({
-          id: `unpaired:${p.id}`,
+          id: `offline:${p.id}`,
           peerId: p.id,
           peerName: p.name,
           deviceKind: p.device_kind,
-          severity: 'action',
-          title: t('设备尚未完成配对授权', 'Device awaiting pairing'),
-          detail: p.connect_code ? `${t('识别码', 'ID')}: ${p.connect_code}` : p.base_url,
-          timeLabel: t('待配对', 'Unpaired'),
-          actionKind: 'pair',
+          severity: 'warn',
+          title: t('设备连接已断开', 'Device disconnected'),
+          detail: tel.error || t('请检查目标设备网络或点击重连', 'Check device network or click Reconnect'),
+          timeLabel: t('离线', 'Offline'),
+          actionKind: 'reconnect',
         })
-      } else {
-        const tel = telemetryMap[p.id]
-        if ((tel?.status === 'offline' || tel?.status === 'error') && !dismissedIds.has(`offline:${p.id}`)) {
-          deviceReminders.push({
-            id: `offline:${p.id}`,
-            peerId: p.id,
-            peerName: p.name,
-            deviceKind: p.device_kind,
-            severity: 'warn',
-            title: t('设备连接已断开', 'Device disconnected'),
-            detail: tel.error || t('请检查目标设备网络或点击重连', 'Check device network or click Reconnect'),
-            timeLabel: t('离线', 'Offline'),
-            actionKind: 'reconnect',
-          })
-        }
       }
     }
   }
@@ -346,15 +303,6 @@ export const ApprovalsDrawer: React.FC<Props> = ({
                       {rem.actionKind === 'reconnect' && targetPeer && onReconnectPeer && (
                         <button type="button" onClick={() => onReconnectPeer(targetPeer)} className="cc-inbox-primary-btn">
                           <RefreshCw size={11} />{t('重连', 'Reconnect')}
-                        </button>
-                      )}
-                      {rem.actionKind === 'approve-demo' && (
-                        <button
-                          type="button"
-                          onClick={() => dismissReminder(rem.id, t(`已处理「${rem.peerName}」的待办提醒`, `Resolved alert for ${rem.peerName}`))}
-                          className="cc-inbox-primary-btn"
-                        >
-                          <Check size={11} />{t('确认处理', 'Approve')}
                         </button>
                       )}
                       {onLocatePeer && (

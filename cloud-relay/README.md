@@ -1,6 +1,8 @@
-# AutoForge Cloud Relay Hub（多用户云端中继服务）
+# Runfold Cloud Relay Hub（多用户云端中继服务）
 
 用于向多名分发用户提供 **零配置 4G/5G 手机直连 PC 服务**（类似向日葵 / RustDesk 的出站长连接中继原理），无需用户折腾路由器端口映射或临时隧道。
+
+> **生产实现说明**：`go-relay/` 是唯一推荐且与 `deploy/docker-compose.*.yml` 一致的生产中继实现。根目录 `server.py` 仅保留作历史 Python 参考实现与本地单元测试夹具（测试环境无 Go 工具链时使用），请勿用于新部署。
 
 ## 一键 Docker 部署（云服务器 / VPS）
 

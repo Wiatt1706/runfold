@@ -87,6 +87,11 @@ hiddenimports += collect_submodules("app")
 if FRONTEND_DIST.is_dir():
     datas.append((str(FRONTEND_DIST), "frontend_dist"))
 
+# Bundle externalized blueprint templates & data assets -> _internal/app/data
+BACKEND_DATA = BACKEND / "app" / "data"
+if BACKEND_DATA.is_dir():
+    datas.append((str(BACKEND_DATA), "app/data"))
+
 # Bundle brand tray icon
 if ICON_PATH.is_file():
     datas.append((str(ICON_PATH), "."))

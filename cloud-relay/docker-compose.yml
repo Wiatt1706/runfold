@@ -1,7 +1,7 @@
 services:
   autoforge-relay:
-    build: .
-    container_name: autoforge-cloud-relay
+    build: ./go-relay
+    container_name: runfold-cloud-relay
     restart: unless-stopped
     ports:
       - "18800:18800"
