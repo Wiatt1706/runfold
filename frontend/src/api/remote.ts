@@ -1,6 +1,6 @@
 import { getStoredPin, isRelayEndpoint, req, resolveApiBase } from './client'
 import { desktopStream } from './desktopStream'
-import { bytesToHex, importHmacKey, signHmacParts } from './remoteTransport'
+import { bytesToHex, createSignedRemoteActions, importHmacKey, sha256Hex, signHmacParts } from './remoteTransport'
 import { clientRoute } from '../runtime'
 import type { ActiveRunInfo, ApprovalItem } from '../types'
 
@@ -99,12 +99,6 @@ export function checkRun(run: ActiveRunInfo, signal?:AbortSignal) {
 }
 
 const hex = bytesToHex
-const sha256Hex = async (data: Uint8Array | string) => {
-  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
-  const copy = new Uint8Array(bytes.byteLength)
-  copy.set(bytes)
-  return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', copy.buffer)))
-}
 const importSecret = importHmacKey
 const sign = signHmacParts
 
@@ -448,14 +442,10 @@ export async function connectDesktop(code: string, run: ActiveRunInfo | undefine
   const proof=(...parts:string[])=>sign(key,nonce,...parts)
   let pushSeq = 0
   const CHUNK_BYTES = 3 * 1024 * 1024
+  const rpc = createSignedRemoteActions(nonce, proof, (subpath, body) => post(subpath, body, signal))
   const transfer: DesktopTransfer = {
     async pushClipboard(text, paste = false) {
-      const seq = ++pushSeq
-      const digest = await sha256Hex(text)
-      return post('clipboard/push', {
-        nonce, text, seq, paste,
-        proof: await proof('clipboard-push', String(seq), paste ? '1' : '0', digest),
-      }, signal)
+      return rpc.pushClipboard(text, ++pushSeq, paste) as any
     },
     async fetchClipboardText(version) {
       return post('clipboard/text', {
@@ -556,17 +546,14 @@ export async function connectDesktop(code: string, run: ActiveRunInfo | undefine
       onProgress?.(100, files[files.length - 1]?.name || '')
       return res
     },
-    async switchMonitor(index) {
-      return post('monitor', { nonce, index, proof: await proof('monitor', String(index)) }, signal)
+    switchMonitor(index) {
+      return rpc.switchMonitor(index) as any
     },
-    async listWindows() {
-      return post('windows', { nonce, proof: await proof('windows') }, signal)
+    listWindows() {
+      return rpc.listWindows() as any
     },
-    async focusWindow(hwnd, showDesktop = false) {
-      return post('windows/focus', {
-        nonce, hwnd, show_desktop: showDesktop,
-        proof: await proof('window-focus', String(hwnd), showDesktop ? '1' : '0'),
-      }, signal)
+    focusWindow(hwnd, showDesktop = false) {
+      return rpc.focusWindow(hwnd, showDesktop) as any
     },
   }
   let servers:RTCIceServer[]=[]

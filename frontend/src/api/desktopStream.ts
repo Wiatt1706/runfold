@@ -1,5 +1,15 @@
 import { getStoredPin, resolveApiBase } from './connection'
+import {
+  buildPollAckFields,
+  decodeEncryptedFramePacket,
+  deriveAesGcmKeyFromSign,
+  drawTiles,
+  encryptInputBatch,
+  validTiles,
+} from './remoteTransport'
 import type { RemoteCursorInfo } from '../types'
+
+export { drawTiles }
 
 export type ClipboardFileItem = { id:string; name:string; size:number }
 export type ClipboardImageItem = { id:string; width:number; height:number }
@@ -25,33 +35,13 @@ type Message=Partial<Ack>&{op:string;reuse?:boolean;auto?:boolean;pipeline?:bool
 type Receive=(bitmap:ImageBitmap|null,data:DesktopSample,network:string,bytes:number)=>void
 type Fail=(message:string,recover?:boolean)=>void
 type Sign=(...parts:string[])=>Promise<string>
-const encoder=new TextEncoder()
-const decoder=new TextDecoder()
-const tile=128
-function validTiles(image:ImageBitmap,indices:number[],width:number,height:number){
-  const count=Math.ceil(width/tile)*Math.ceil(height/tile)
-  return Array.isArray(indices)&&indices.length>0&&indices.length<=count
-    &&image.width===Math.min(8,indices.length)*tile&&image.height===Math.ceil(indices.length/8)*tile
-    &&indices.every((i,n)=>Number.isInteger(i)&&i>=0&&i<count&&(!n||i>indices[n-1]))
-}
-
-export function drawTiles(ctx:CanvasRenderingContext2D,image:ImageBitmap,indices:number[]){
-  const columns=Math.ceil(ctx.canvas.width/tile)
-  indices.forEach((index,n)=>{
-    // drawImage clips padding from the last desktop row and column.
-    ctx.drawImage(image,n%8*tile,Math.floor(n/8)*tile,tile,tile,
-      index%columns*tile,Math.floor(index/columns)*tile,tile,tile)
-  })
-}
-const derive=async(sign:Sign,label:string,usage:KeyUsage)=>{
-  const bytes=Uint8Array.from((await sign(label)).match(/../g)!,s=>parseInt(s,16))
-  return crypto.subtle.importKey('raw',bytes,'AES-GCM',false,[usage])
-}
-
 // Authenticated binary frames use a distinct key for each direction. Counters
 // never reset when a proxy drops the WebSocket and the session resumes on HTTP.
 export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
-  const [video,input]=await Promise.all([derive(sign,'frames','decrypt'),derive(sign,'inputs','encrypt')])
+  const [video,input]=await Promise.all([
+    deriveAesGcmKeyFromSign(sign,'frames','decrypt'),
+    deriveAesGcmKeyFromSign(sign,'inputs','encrypt'),
+  ])
   signal.throwIfAborted()
   const base=new URL(resolveApiBase()+'/api/remote/',location.href)
   const pin=getStoredPin()
@@ -102,13 +92,9 @@ export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
   async function display(raw:ArrayBuffer,socket=false){
     if(closed||(socket&&polling))return
     bytes+=raw.byteLength
-    const iv=new Uint8Array(raw,0,12)
-    const frame=new DataView(raw).getUint32(8)
-    if(frame<=received)return
-    const data=await crypto.subtle.decrypt({name:'AES-GCM',iv},video,new Uint8Array(raw,12))
-    const split=new Uint8Array(data).indexOf(10)
-    const meta:DesktopSample=JSON.parse(decoder.decode(new Uint8Array(data,0,split)))
-    const jpg=new Uint8Array(data,split+1)
+    const decoded=await decodeEncryptedFramePacket(raw,video,received)
+    if(!decoded)return
+    const {frameNo:frame,meta,jpegBytes:jpg}=decoded
     if(meta.unavailable){
       if(closed||(socket&&polling)||frame<=received)return
       received=frame
@@ -186,10 +172,7 @@ export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
       // Gestures, keys and pointer coordinates stay on the encrypted path.
       const ack=heartbeat
       heartbeat=undefined
-      const fields=ack?[String(ack.frame),String(ack.tick),ack.profile,ack.idle?'1':'0']:[]
-      if(ack?.partial)fields.push('partial')
-      if(ack?.local_pointer)fields.push('local_pointer')
-      if(ack?.atlas)fields.push('atlas')
+      const fields=buildPollAckFields(ack)
       const proof=await sign('poll',String(current),...fields)
       if(closed)return
       const raw=await post('frame',JSON.stringify({nonce,index:current,proof,...ack}),'application/json')
@@ -223,12 +206,9 @@ export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
     if(polling&&latestAck&&batch[0].tick===latestAck.tick&&batch[0].op!=='alive'){
       batch.unshift({op:'alive',reuse:true,...latestAck})
     }
-    const iv=new Uint8Array(12)
-    new DataView(iv.buffer).setUint32(8,++sent)
     try{
-      const body=await crypto.subtle.encrypt({name:'AES-GCM',iv},input,encoder.encode(JSON.stringify(batch)))
+      const packet=await encryptInputBatch(input,++sent,batch)
       if(closed)return
-      const packet=new Blob([iv,body])
       if(!polling && ws?.readyState===WebSocket.OPEN)ws.send(packet)
       else await post('input',new Blob([nonce,packet]),'application/octet-stream')
     }catch(e:any){

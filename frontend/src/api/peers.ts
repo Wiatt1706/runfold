@@ -1,10 +1,13 @@
 import { req } from './client'
-import { drawTiles, type DesktopSample } from './desktopStream'
 import type { ShareStatus } from './remote'
 import {
   DEFAULT_STUN_SERVERS,
-  bytesToHex,
+  buildPollAckFields,
+  createSignedRemoteActions,
+  decodeEncryptedFramePacket,
   deriveAesGcmKey,
+  drawTiles,
+  encryptInputBatch,
   importHmacKey,
   safeCloseDataChannel,
   safeClosePeerConnection,
@@ -143,9 +146,6 @@ export const peersApi = {
     }),
 }
 
-const encoder = new TextEncoder()
-const decoder = new TextDecoder()
-const toHex = bytesToHex
 const LOD_ORDER: Array<'micro' | 'thumb' | 'preview' | 'economy' | 'balanced' | 'clear'> = [
   'micro', 'thumb', 'preview', 'economy', 'balanced', 'clear',
 ]
@@ -383,15 +383,9 @@ export function openPeerStream(options: {
     if (!(raw instanceof ArrayBuffer) || raw.byteLength < 29) return
     totalBytes += raw.byteLength
     windowBytes += raw.byteLength
-    const iv = new Uint8Array(raw, 0, 12)
-    const frameNo = new DataView(raw).getUint32(8)
-    if (frameNo <= recvFrame) return
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, videoKey, new Uint8Array(raw, 12))
-    const bytesView = new Uint8Array(plain)
-    const split = bytesView.indexOf(10)
-    if (split <= 0) return
-    const meta: DesktopSample = JSON.parse(decoder.decode(bytesView.subarray(0, split)))
-    const jpg = bytesView.subarray(split + 1)
+    const decoded = await decodeEncryptedFramePacket(raw, videoKey, recvFrame)
+    if (!decoded) return
+    const { frameNo, meta, jpegBytes: jpg } = decoded
 
     tick = meta.tick || tick
     controlAllowed = meta.control !== false
@@ -467,12 +461,9 @@ export function openPeerStream(options: {
     if (polling && latestAck && batch[0].op !== 'alive') {
       batch.unshift({ op: 'alive', reuse: true, ...latestAck })
     }
-    const iv = new Uint8Array(12)
-    new DataView(iv.buffer).setUint32(8, ++sentSeq)
     try {
-      const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, inputKey, encoder.encode(JSON.stringify(batch)))
+      const packet = await encryptInputBatch(inputKey, ++sentSeq, batch)
       if (closed) return
-      const packet = new Blob([iv, cipher])
       if (!polling && ws?.readyState === WebSocket.OPEN) {
         ws.send(packet)
       } else {
@@ -580,10 +571,7 @@ export function openPeerStream(options: {
     try {
       const ack = heartbeatAck as any
       heartbeatAck = undefined
-      const fields = ack ? [String(ack.frame), String(ack.tick), String(ack.profile), ack.idle ? '1' : '0'] : []
-      if (ack?.partial) fields.push('partial')
-      if (ack?.local_pointer) fields.push('local_pointer')
-      if (ack?.atlas) fields.push('atlas')
+      const fields = buildPollAckFields(ack)
       const proof = await hmacSign(hmacKey, nonce, 'poll', String(idx), ...fields)
       if (closed) return
       const res = await remoteFetch(
@@ -996,6 +984,17 @@ export function openPeerStream(options: {
     emitTelemetry()
   }
 
+  function signedActions() {
+    if (!hmacKey || !nonce) throw new Error('尚未连接')
+    const key = hmacKey
+    const n = nonce
+    return createSignedRemoteActions(
+      n,
+      (...parts) => hmacSign(key, n, ...parts),
+      async (subpath, body) => (await remoteFetch(`/api/remote/${subpath}`, JSON.stringify(body))).json(),
+    )
+  }
+
   return {
     setLod(nextTier) {
       if (lod === nextTier || closed) return
@@ -1047,34 +1046,20 @@ export function openPeerStream(options: {
       })
     },
 
-    async switchMonitor(index) {
-      if (!hmacKey || !nonce) throw new Error('尚未连接')
-      const proof = await hmacSign(hmacKey, nonce, 'monitor', String(index))
-      const res = await remoteFetch('/api/remote/monitor', JSON.stringify({ nonce, index, proof }))
-      return res.json()
+    switchMonitor(index) {
+      return signedActions().switchMonitor(index)
     },
 
-    async listWindows() {
-      if (!hmacKey || !nonce) throw new Error('尚未连接')
-      const proof = await hmacSign(hmacKey, nonce, 'windows')
-      const res = await remoteFetch('/api/remote/windows', JSON.stringify({ nonce, proof }))
-      return res.json()
+    listWindows() {
+      return signedActions().listWindows()
     },
 
-    async focusWindow(hwnd, showDesktop = false) {
-      if (!hmacKey || !nonce) throw new Error('尚未连接')
-      const proof = await hmacSign(hmacKey, nonce, 'window-focus', String(hwnd), showDesktop ? '1' : '0')
-      const res = await remoteFetch('/api/remote/windows/focus', JSON.stringify({ nonce, hwnd, show_desktop: showDesktop, proof }))
-      return res.json()
+    focusWindow(hwnd, showDesktop = false) {
+      return signedActions().focusWindow(hwnd, showDesktop)
     },
 
-    async pushClipboard(text, paste = false) {
-      if (!hmacKey || !nonce) throw new Error('尚未连接')
-      const clipSeq = ++seq
-      const digest = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text))))
-      const proof = await hmacSign(hmacKey, nonce, 'clipboard-push', String(clipSeq), paste ? '1' : '0', digest)
-      const res = await remoteFetch('/api/remote/clipboard/push', JSON.stringify({ nonce, text, seq: clipSeq, paste, proof }))
-      return res.json()
+    pushClipboard(text, paste = false) {
+      return signedActions().pushClipboard(text, ++seq, paste)
     },
 
     attachCanvas(canvas) {
