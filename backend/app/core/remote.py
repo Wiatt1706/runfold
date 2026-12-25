@@ -825,7 +825,7 @@ class DesktopAccess:
             by_device: dict[str, dict[str, Any]] = {}
             for s in sessions:
                 closed_ev = getattr(s, "closed", None)
-                if closed_ev is not None and closed_ev.is_set():
+                if closed_ev is not None and closed_ev.is_set() is True:
                     continue
                 key = getattr(s, "key", "")
                 binding = getattr(s, "binding", "")

@@ -35,7 +35,7 @@ cloud-relay/deploy/.env
 docs/runo-companion/*.zip
 
 # PRIVATE USER DATA (NEVER commit local workflows, pools, or vault encryption keys!)
-data/
+/data/
 *.db
 *.db-journal
 *.db-wal

@@ -1030,8 +1030,11 @@ class RelayTests(unittest.TestCase):
         self.enterContext(patch.object(remote, "ice_servers", return_value=[]))
         self.enterContext(patch.object(remote.db, "get_global_config", return_value=GlobalConfig(mobile_pin="654321")))
         self.enterContext(patch.object(remote.broadcaster, "emit"))
-        phone = remote.PairRequest(client="a" * 64, label="Android 手机")
-        for action, expected in [("approve_pair", "approved"), ("reject_pair", "rejected")]:
+        for action, expected, client_char in [
+            ("approve_pair", "approved", "a"),
+            ("reject_pair", "rejected", "b"),
+        ]:
+            phone = remote.PairRequest(client=client_char * 64, label="Android 手机")
             with self.subTest(action=action):
                 request = remote.pair_request(phone)
                 self.assertEqual(remote.pair_request(phone), request)
