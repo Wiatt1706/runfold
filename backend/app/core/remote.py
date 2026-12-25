@@ -71,6 +71,11 @@ class DesktopAccess:
         self._legacy_session: Any = None
         self._pending_pairs: dict[str, dict[str, Any]] = {}
         self._cursors: dict[str, dict[str, Any]] = {}
+        self._control_owner: str = ""
+        self._control_owner_label: str = ""
+        self._control_owner_color: str = "#365ce5"
+        self._control_last_input: float = 0.0
+        self._control_locked: bool = False
         if path and path.exists():
             try:
                 saved = json.loads(self._cipher.decrypt(path.read_text("ascii")))
@@ -191,8 +196,16 @@ class DesktopAccess:
             sid = getattr(sess, "session_id", "") or getattr(sess, "nonce", "")
             if sid:
                 self._cursors.pop(sid, None)
+                if self._control_owner == sid:
+                    self._control_owner = ""
+                    self._control_owner_label = ""
+                    self._control_locked = False
             for rk in removed_keys:
                 self._cursors.pop(rk, None)
+                if self._control_owner == rk:
+                    self._control_owner = ""
+                    self._control_owner_label = ""
+                    self._control_locked = False
             # If this was a one-time session-scoped grant and no active sessions use it anymore, expire it.
             sess_key = getattr(sess, "key", "")
             if sess_key:
@@ -298,6 +311,101 @@ class DesktopAccess:
             return
         with self.lock:
             self._cursors.pop(session_id, None)
+            if self._control_owner == session_id:
+                self._control_owner = ""
+                self._control_owner_label = ""
+                self._control_locked = False
+
+    def _find_session_by_id_locked(self, session_id: str) -> Any:
+        if not session_id:
+            return None
+        for s in self._sessions.values():
+            if getattr(s, "session_id", "") == session_id:
+                return s
+        if self._legacy_session is not None and getattr(self._legacy_session, "session_id", "") == session_id:
+            return self._legacy_session
+        return None
+
+    def control_status(self, session_id: str = "") -> dict[str, Any]:
+        """Return unified mouse/keyboard floor ownership state for multi-user collaboration."""
+        with self.lock:
+            owner_sess = self._find_session_by_id_locked(self._control_owner)
+            if self._control_owner and (owner_sess is None or getattr(owner_sess, "closed", None) and owner_sess.closed.is_set()):
+                self._control_owner = ""
+                self._control_owner_label = ""
+                self._control_locked = False
+            return {
+                "owner_id": self._control_owner,
+                "owner_label": self._control_owner_label,
+                "owner_color": self._control_owner_color,
+                "is_owner": bool(session_id and self._control_owner == session_id),
+                "locked": bool(self._control_owner and self._control_locked),
+                "active_viewers": max(1, len(self._sessions) + (1 if self._legacy_session else 0)),
+            }
+
+    def claim_control(self, sess: Any, *, force: bool = False, lock: bool | None = None) -> bool:
+        """Acquire or transfer the single hardware mouse/keyboard control token cleanly."""
+        if not getattr(sess, "control", False):
+            return False
+        sid = getattr(sess, "session_id", "") or getattr(sess, "nonce", "")
+        if not sid:
+            return False
+        now = time.monotonic()
+        with self.lock:
+            if self._control_owner == sid:
+                self._control_last_input = now
+                if lock is not None:
+                    self._control_locked = bool(lock)
+                self._control_owner_label = getattr(sess, "peer_label", "") or self._control_owner_label
+                self._control_owner_color = getattr(sess, "peer_color", "#365ce5") or self._control_owner_color
+                return True
+            prev = self._find_session_by_id_locked(self._control_owner)
+            if prev is not None and not (getattr(prev, "closed", None) and prev.closed.is_set()):
+                if not force:
+                    prev_held = bool(getattr(getattr(prev, "pointer", None), "held", ""))
+                    prev_typing = bool(getattr(prev, "text_task", None))
+                    if self._control_locked or prev_held or prev_typing or (now - self._control_last_input < 3.5):
+                        return False
+                # Safely release any held button/modifier on previous owner before transferring control.
+                try:
+                    prev.pointer.interrupt()
+                    prev.text_stop.set()
+                except Exception:
+                    pass
+            self._control_owner = sid
+            self._control_owner_label = str(getattr(sess, "peer_label", "") or "远程设备")[:40]
+            self._control_owner_color = str(getattr(sess, "peer_color", "#365ce5") or "#365ce5")
+            self._control_last_input = now
+            self._control_locked = bool(lock) if lock is not None else False
+            return True
+
+    def release_control(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self.lock:
+            if self._control_owner == session_id:
+                self._control_owner = ""
+                self._control_owner_label = ""
+                self._control_locked = False
+
+    def can_drive_hardware(self, sess: Any, op: str) -> bool:
+        """Arbitrate hardware mouse/keyboard access so multiple operators never fight over the OS cursor."""
+        if not getattr(sess, "control", False):
+            return False
+        sid = getattr(sess, "session_id", "") or getattr(sess, "nonce", "")
+        if not sid:
+            return False
+        # Discrete intentional actions auto-claim the control floor if idle/unowned.
+        if op in ("down", "middle", "scroll", "key", "chord", "text", "mod_down"):
+            return self.claim_control(sess, force=False)
+        with self.lock:
+            if self._control_owner == sid:
+                self._control_last_input = time.monotonic()
+                return True
+            # When solo (no other active owner), allow hover/position seamlessly.
+            if not self._control_owner and op in ("hover", "position"):
+                return self.claim_control(sess, force=False)
+            return False
 
     def active_cursors(self, self_session_id: str = "") -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -1140,7 +1248,10 @@ class Pointer:
                 self.hover_seq = seq
                 return
             self.seq = seq
-            if op in ("down", "middle"):
+            if op == "move" and self.held and gesture == self.gesture:
+                # Keep drag lease alive during continuous movement so drags never drop at 0.8s.
+                self.last_hold = time.monotonic()
+            elif op in ("down", "middle"):
                 self.gesture = gesture
                 self.hold_seq = seq
                 self.last_hold = time.monotonic()

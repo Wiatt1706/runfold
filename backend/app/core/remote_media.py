@@ -22,12 +22,12 @@ from aiortc.codecs import h264 as _aiortc_h264, vpx as _aiortc_vpx
 from aiortc.mediastreams import MediaStreamError
 from av import VideoFrame
 
-# Raise aiortc's low default bitrates (500 kbps VP8 / 1 Mbps H.264) so desktop
-# text stays razor-sharp on 1080p/2K screens while remaining bandwidth-friendly.
-_aiortc_vpx.DEFAULT_BITRATE = max(_aiortc_vpx.DEFAULT_BITRATE, 4_500_000)
-_aiortc_vpx.MAX_BITRATE = max(_aiortc_vpx.MAX_BITRATE, 8_000_000)
-_aiortc_h264.DEFAULT_BITRATE = max(_aiortc_h264.DEFAULT_BITRATE, 5_500_000)
-_aiortc_h264.MAX_BITRATE = max(_aiortc_h264.MAX_BITRATE, 10_000_000)
+# Tune aiortc bitrates for crisp 1080p desktop text while staying safely under
+# coturn's 6 Mbps (max-bps=750000) allocation cap so TURN relays never drop RTP packets.
+_aiortc_vpx.DEFAULT_BITRATE = max(_aiortc_vpx.DEFAULT_BITRATE, 3_000_000)
+_aiortc_vpx.MAX_BITRATE = max(_aiortc_vpx.MAX_BITRATE, 4_800_000)
+_aiortc_h264.DEFAULT_BITRATE = max(_aiortc_h264.DEFAULT_BITRATE, 3_200_000)
+_aiortc_h264.MAX_BITRATE = max(_aiortc_h264.MAX_BITRATE, 5_000_000)
 
 from app.core.input_engine import (
     HumanInterventionGuard,
@@ -300,9 +300,13 @@ class Screen:
         assert frame is not None
         scale = min(1, limit / max(w, h))
         dims = (int(w * scale) & ~1, int(h * scale) & ~1)
+        bgr = frame[:, :, :3]
         if dims != (w, h):
-            frame = cv2.resize(frame, dims, interpolation=cv2.INTER_LINEAR)
-        return VideoFrame.from_ndarray(frame, format="bgra")
+            bgr = cv2.resize(bgr, dims, interpolation=cv2.INTER_LINEAR)
+        # Convert to YUV420p on the worker thread so aiortc never blocks the asyncio
+        # event loop doing BGRA->I420 swscale conversion on every frame!
+        yuv = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
+        return VideoFrame.from_ndarray(yuv, format="yuv420p")
 
     def close(self) -> None:
         if self.dxgi is not None:
@@ -317,11 +321,11 @@ class Screen:
 
 
 class DesktopVideo(VideoStreamTrack):
-    # Prefer reducing temporal detail to making the desktop unreadable.
+    # Prefer crisp 1080p 30fps that stays safely within WAN/TURN budgets without packet loss.
     PROFILES = {
-        "clear": (2560, 30),
-        "balanced": (1440, 20),
-        "economy": (960, 12),
+        "clear": (1920, 30),
+        "balanced": (1440, 22),
+        "economy": (960, 14),
         "preview": (760, 10),
         "thumb": (420, 5),
         "micro": (240, 2),
@@ -694,7 +698,7 @@ class Session:
         # never gives stale commands or a held button a longer lifetime.
         now = time.monotonic()
         tick = float(data.get("tick", 0)) / 1000
-        window = .75 if motion or op in ("hold", "up") else self.input_window
+        window = 1.2 if motion or op in ("hold", "up") else max(1.2, self.input_window)
         if not (0 <= now - tick <= window):
             if not motion:
                 # Keep the session alive across brief WAN jitter without
@@ -730,7 +734,18 @@ class Session:
                 self.text_stop.set()
             return
         usable = not self.unavailable and tick >= self.local_until and tick >= self.input_after
-        allowed = usable and now - self.heartbeat < .8 and self.heartbeat >= self.input_after
+        allowed = usable and now - self.heartbeat < 1.5 and self.heartbeat >= self.input_after
+        if op == "control_claim" and not motion:
+            if allowed and self.control:
+                access.claim_control(self, force=True, lock=data.get("lock"))
+            return
+        if op == "control_release" and not motion:
+            access.release_control(self.session_id)
+            return
+        if op == "control_lock" and not motion:
+            if allowed and self.control:
+                access.claim_control(self, force=False, lock=bool(data.get("locked")))
+            return
         if op == "alive" and not motion:
             # Both RTC and streaming reach this point after authentication and freshness checks.
             if usable and self.on_control_ready:
@@ -778,11 +793,13 @@ class Session:
             if allowed and not self.pointer.held and not self.text_task:
                 self._clipboard(data)
         elif op == "text" and not motion:
-            self._text(data, allowed and self.control)
+            self._text(data, allowed and self.control and access.can_drive_hardware(self, "text"))
         elif allowed and self.control and not self.text_task:
             self.idle = False
             u, v = data.get("x"), data.get("y")
-            if op in ("hover", "move", "position", "down", "up", "middle") and all(type(c) in (float, int) and 0 <= c <= 1 for c in (u, v)):
+            has_pos = op in ("hover", "move", "position", "down", "up", "middle") and all(type(c) in (float, int) and 0 <= c <= 1 for c in (u, v))
+            owns_hw = access.can_drive_hardware(self, op)
+            if has_pos:
                 access.update_cursor(
                     self.session_id,
                     binding=self.binding,
@@ -792,9 +809,12 @@ class Session:
                     device_kind=self.peer_kind,
                     x=u,
                     y=v,
-                    clicking=op in ("down", "middle") or bool(self.pointer.held),
+                    clicking=owns_hw and (op in ("down", "middle") or bool(self.pointer.held)),
                 )
-            self.pointer.apply(data, motion)
+            if owns_hw:
+                self.pointer.apply(data, motion)
+            elif not motion:
+                self.pointer.release_late(data)
         elif not motion:
             self.pointer.release_late(data)
 
@@ -806,6 +826,7 @@ class Session:
                     "smooth_scroll": True, "file_transfer": bool(self.clipboard),
                     "trust_mode": self.trust_mode, "paused": bool(self.paused),
                     "remote_cursors": access.active_cursors(self.session_id),
+                    "control_state": access.control_status(self.session_id),
                     "monitors": len(self.monitors), "monitor": self.monitor_index,
                     "desktop_width": self.size[0], "desktop_height": self.size[1],
                     "local_busy": tick < self.local_until * 1000, "text_ack": self.text_ack,
@@ -882,7 +903,7 @@ class Session:
                 if (not self.stream and not self.rtc_lost and self.command and self.command.readyState == "open"
                         and self.command.bufferedAmount < 4096):
                     self.command.send(json.dumps(self.sample(), ensure_ascii=False))
-                await asyncio.sleep(.5 if self.unavailable else .15)
+                await asyncio.sleep(.5 if self.unavailable else .10)
         except Exception:
             log.warning("远程控制连接已中断", exc_info=True)
         finally:

@@ -154,6 +154,15 @@ const importHmac = importHmacKey
 const hmacSign = signHmacParts
 const deriveAes = deriveAesGcmKey
 
+export interface ControlFloorState {
+  owner_id: string
+  owner_label: string
+  owner_color: string
+  is_owner: boolean
+  locked: boolean
+  active_viewers: number
+}
+
 export interface PeerStreamTelemetry {
   status: 'connecting' | 'live' | 'paused' | 'offline' | 'error'
   error?: string
@@ -173,6 +182,7 @@ export interface PeerStreamTelemetry {
   monitor: number
   localBusy: boolean
   remoteCursors: RemoteCursorInfo[]
+  controlState?: ControlFloorState
 }
 
 export interface PeerStreamHandle {
@@ -180,6 +190,9 @@ export interface PeerStreamHandle {
   setFocused: (focused: boolean) => void
   sendInput: (op: string, payload?: Record<string, unknown>) => boolean
   sendCursor: (x: number, y: number, clicking?: boolean) => boolean
+  claimControl: (lock?: boolean) => boolean
+  releaseControl: () => boolean
+  setControlLock: (locked: boolean) => boolean
   switchMonitor: (index: number) => Promise<{ ok: boolean; monitor: number; monitors: number }>
   listWindows: () => Promise<{ ok: boolean; windows: Array<{ hwnd: number; title: string; process: string; minimized: boolean; foreground: boolean }> }>
   focusWindow: (hwnd: number, showDesktop?: boolean) => Promise<{ ok: boolean }>
@@ -294,6 +307,7 @@ export function openPeerStream(options: {
   let monitor = 0
   let localBusy = false
   let remoteCursors: RemoteCursorInfo[] = []
+  let controlState: ControlFloorState | undefined
   let queue: Array<Record<string, unknown>> = []
   let latestAck: Record<string, unknown> | undefined
   let heartbeatAck: Record<string, unknown> | undefined
@@ -330,7 +344,6 @@ export function openPeerStream(options: {
   let rtcFailedOnce = false
   let rtcCanUpgrade = false
   let rttMs: number | undefined
-  let lastWsAckAt = 0
 
   function emitTelemetry(override?: Partial<PeerStreamTelemetry>) {
     onTelemetry({
@@ -352,6 +365,7 @@ export function openPeerStream(options: {
       monitor,
       localBusy,
       remoteCursors,
+      controlState,
       ...override,
     })
   }
@@ -455,6 +469,20 @@ export function openPeerStream(options: {
     if (typeof meta.monitor === 'number') monitor = meta.monitor
     localBusy = Boolean(meta.local_busy)
     if (Array.isArray(meta.remote_cursors)) remoteCursors = meta.remote_cursors
+    if (meta.control_state && typeof meta.control_state === 'object') {
+      const prev = controlState
+      const next = meta.control_state as ControlFloorState
+      controlState = next
+      if (
+        !prev ||
+        prev.owner_id !== next.owner_id ||
+        prev.is_owner !== next.is_owner ||
+        prev.locked !== next.locked ||
+        prev.active_viewers !== next.active_viewers
+      ) {
+        emitTelemetry()
+      }
+    }
     if (meta.unavailable) {
       lastStatus = 'paused'
       lastError = '目标桌面已锁定或暂不可用'
@@ -534,8 +562,8 @@ export function openPeerStream(options: {
       lastError = ''
       lastStatus = lod === 'paused' ? 'paused' : 'live'
       emitTelemetry()
-      if (!polling && lod !== 'paused' && (bitmap || now - lastWsAckAt >= 50)) {
-        lastWsAckAt = now
+      // Always ACK WS frames immediately so the server's 2-frame pipeline never stalls.
+      if (!polling && lod !== 'paused') {
         sendAlive(false)
       }
     } finally {
@@ -1357,6 +1385,38 @@ export function openPeerStream(options: {
         x: Math.max(0, Math.min(1, x)),
         y: Math.max(0, Math.min(1, y)),
         clicking,
+      })
+    },
+
+    claimControl(lock?: boolean) {
+      if (closed || !tick || !controlAllowed) return false
+      return enqueue({
+        op: 'control_claim',
+        seq: ++seq,
+        gesture,
+        tick,
+        ...(lock !== undefined ? { lock } : {}),
+      })
+    },
+
+    releaseControl() {
+      if (closed || !tick) return false
+      return enqueue({
+        op: 'control_release',
+        seq: ++seq,
+        gesture,
+        tick,
+      })
+    },
+
+    setControlLock(locked: boolean) {
+      if (closed || !tick || !controlAllowed) return false
+      return enqueue({
+        op: 'control_lock',
+        seq: ++seq,
+        gesture,
+        tick,
+        locked,
       })
     },
 

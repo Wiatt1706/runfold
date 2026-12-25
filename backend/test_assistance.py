@@ -551,14 +551,14 @@ class RemoteTests(unittest.TestCase):
         track = DesktopVideo(Mock(pointer=p))
         p.apply(dict(op="down", seq=1, gesture=2, x=.5, y=.5))
         track.adapt({"profile":"economy"})
-        self.assertEqual((track.limit, track.fps), (2560, 30))
+        self.assertEqual((track.limit, track.fps), (1920, 30))
         p.apply(dict(op="up", seq=2, gesture=2, x=.5, y=.5))
         track.adapt({"profile":"economy"})
-        self.assertEqual((track.limit, track.fps), (960, 12))
+        self.assertEqual((track.limit, track.fps), (960, 14))
         track.adapt({"low":True})
-        self.assertEqual((track.limit, track.fps), (1440, 20))
+        self.assertEqual((track.limit, track.fps), (1440, 22))
         track.adapt({"profile":[], "low":False})
-        self.assertEqual((track.limit, track.fps), (2560, 30))
+        self.assertEqual((track.limit, track.fps), (1920, 30))
 
     def test_expired_drag_and_default_keyboard_deny(self):
         engine=Mock()

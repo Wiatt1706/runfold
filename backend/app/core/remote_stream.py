@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
+from typing import Any
 import zlib
 
 import cv2
@@ -105,6 +107,9 @@ class DesktopStream:
         self.capturing = asyncio.Lock()
         self.socket = False
 
+    _shared_encode_lock = threading.Lock()
+    _shared_full_cache: dict[tuple[tuple[int, int], tuple[int, int], int, int], tuple[float, Any, bytes]] = {}
+
     def wake_now(self) -> None:
         """Immediately wake a paused or low-FPS canvas stream on zoom-in / focus upgrade."""
         self._pacing = 0.0
@@ -165,6 +170,7 @@ class DesktopStream:
         if not isinstance(batch, list) or not 0 < len(batch) <= 128:
             raise PermissionError
         self.received = seq
+        should_wake = False
         for data in batch:
             if not isinstance(data, dict):
                 raise PermissionError
@@ -174,15 +180,30 @@ class DesktopStream:
                     self.heartbeat(data)
                 else:
                     self.session.receive(data, op in ("move", "hover"))
+                    if op in ("down", "up", "middle", "scroll", "key", "chord", "text", "control_claim"):
+                        should_wake = True
             except Exception:
                 self.session.end()
                 raise
+        if should_wake:
+            self.wake_now()
 
     def _capture(self, limit: int, quality: int, confirmed, partial: bool, atlas: bool):
         from app.core.remote_media import Screen
 
         scr = self.session.screen
-        if isinstance(scr, Screen):
+        is_real_screen = isinstance(scr, Screen)
+        # Multi-viewer fan-out cache: if N collaborators request a full frame at the
+        # same resolution/quality within 16ms, reuse the encoded JPEG instead of encoding N times.
+        cache_key = (getattr(scr, "origin", (0, 0)), self.session.size, limit, quality)
+        if is_real_screen and confirmed is None and "read" not in getattr(scr, "__dict__", {}):
+            now_m = time.monotonic()
+            with DesktopStream._shared_encode_lock:
+                cached = DesktopStream._shared_full_cache.get(cache_key)
+                if cached and now_m - cached[0] < 0.016:
+                    return cached[1], cached[2], None
+
+        if is_real_screen:
             want_seq = self._frame_seq if (confirmed is not None and self._frame_limit == limit) else None
             changed, seq, pixels = scr.read_bgr_if_changed(self.session.size, limit, want_seq)
             if not changed and confirmed is not None:
@@ -208,7 +229,11 @@ class DesktopStream:
         ok, jpg = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             raise RuntimeError("桌面编码失败")
-        return fingerprint, jpg.tobytes(), rect
+        jpg_bytes = jpg.tobytes()
+        if is_real_screen and rect is None:
+            with DesktopStream._shared_encode_lock:
+                DesktopStream._shared_full_cache[cache_key] = (time.monotonic(), fingerprint, jpg_bytes)
+        return fingerprint, jpg_bytes, rect
 
     async def frame(self, *, ordered=False) -> bytes:
         async with self.capturing:

@@ -5,10 +5,12 @@ import {
   Camera,
   ClipboardPaste,
   Eye,
+  Hand,
   Home,
   Keyboard,
   Layers,
   Link2,
+  Lock,
   Maximize,
   Minimize,
   Monitor,
@@ -18,6 +20,8 @@ import {
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Unlock,
+  Users,
   WifiOff,
 } from 'lucide-react'
 import type { PeerStreamHandle, PeerStreamTelemetry } from '../../api/peers'
@@ -90,7 +94,17 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   const [windowsList, setWindowsList] = useState<Array<{ hwnd: number; title: string; process: string; foreground: boolean }>>([])
   const [kbCaptured, setKbCaptured] = useState(true)
   const dragging = useRef(false)
+  const dragHoldTimer = useRef(0)
   const lastMoveAt = useRef(0)
+
+  const stopDragHold = () => {
+    if (dragHoldTimer.current) {
+      window.clearInterval(dragHoldTimer.current)
+      dragHoldTimer.current = 0
+    }
+  }
+
+  useEffect(() => () => stopDragHold(), [])
 
   useEffect(() => {
     onQualityOverride(quality)
@@ -139,6 +153,8 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   const isLive = status === 'live'
   const isWebRtc = telemetry?.transport === 'webrtc'
   const controlAllowed = telemetry?.controlAllowed !== false
+  const controlState = telemetry?.controlState
+  const heldByOther = Boolean(controlAllowed && controlState?.owner_id && !controlState.is_owner)
   const isMobile = peer.device_kind === 'mobile'
   const remoteCursors = telemetry?.remoteCursors || []
 
@@ -225,6 +241,12 @@ export const FocusedRemoteStage: React.FC<Props> = ({
         streamHandle.sendInput('middle', { x: pt.x, y: pt.y })
       } else {
         streamHandle.sendInput('down', { x: pt.x, y: pt.y, right: e.button === 2 })
+        // Keep the server's drag lease alive even when holding the mouse still > 0.8s.
+        stopDragHold()
+        dragHoldTimer.current = window.setInterval(() => {
+          if (dragging.current) streamHandle.sendInput('hold', {})
+          else stopDragHold()
+        }, 250)
       }
     } else {
       streamHandle.sendCursor(pt.x, pt.y, true)
@@ -249,6 +271,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   }
 
   const onPointerUp = (e: React.PointerEvent) => {
+    stopDragHold()
     if (!dragging.current) return
     dragging.current = false
     try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* ignore */ }
@@ -387,6 +410,36 @@ export const FocusedRemoteStage: React.FC<Props> = ({
                 <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
                   <Eye size={10} />{t('仅观看', 'View only')}
                 </span>
+              )}
+              {isLive && telemetry?.localBusy && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
+                  <Hand size={10} />{t('本机优先', 'Local priority')}
+                </span>
+              )}
+              {isLive && !telemetry?.localBusy && heldByOther && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    streamHandle?.claimControl()
+                    onNotify(t('已接管远程鼠键控制权', 'Control floor claimed'), 'info')
+                  }}
+                  className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-amber-100 hover:bg-amber-200 text-amber-900 font-medium transition-colors"
+                  title={t('点击接管当前电脑的鼠标键盘控制权', 'Click to take over mouse/keyboard control')}
+                >
+                  <Users size={10} />
+                  <span>{t(`${controlState?.owner_label || '协作者'} 控制中 · 接管`, `${controlState?.owner_label || 'Peer'} in control · Take over`)}</span>
+                </button>
+              )}
+              {isLive && !telemetry?.localBusy && controlAllowed && !heldByOther && (controlState?.active_viewers || 1) > 1 && (
+                <button
+                  type="button"
+                  onClick={() => streamHandle?.setControlLock(!controlState?.locked)}
+                  className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-medium transition-colors"
+                  title={controlState?.locked ? t('已锁定控制权，点击解锁允许协作者接管', 'Control locked; click to unlock') : t('多人在线，点击锁定控制权防止误抢', 'Click to lock mouse control during sensitive actions')}
+                >
+                  {controlState?.locked ? <Lock size={10} /> : <Unlock size={10} />}
+                  <span>{t(`掌控中 · ${controlState?.active_viewers}人`, `Controlling · ${controlState?.active_viewers}`)}</span>
+                </button>
               )}
             </div>
             <div className="cc-focus-sub text-[10.5px] font-mono truncate">

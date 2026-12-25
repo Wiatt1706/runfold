@@ -175,6 +175,76 @@ class PeerTrustAndCursorTests(unittest.TestCase):
 
         asyncio.run(run_check())
 
+    def test_mouse_control_arbiter_prevents_fighting_and_supports_clean_takeover(self):
+        from app.core import remote_media as media
+
+        acc = DesktopAccess()
+        r1 = acc.request_pair("op-a", "操作员A", device_kind="desktop", logo="fold", color="#2563eb")
+        acc.approve_pair(r1["pending_id"], control=True, keyboard=True, shortcuts=True, clipboard=True, trust_mode="permanent")
+        k1 = acc.poll_pair(r1["pending_id"])["key"]
+
+        r2 = acc.request_pair("op-b", "操作员B", device_kind="desktop", logo="bolt", color="#16a34a")
+        acc.approve_pair(r2["pending_id"], control=True, keyboard=True, shortcuts=True, clipboard=True, trust_mode="permanent")
+        k2 = acc.poll_pair(r2["pending_id"])["key"]
+
+        fake_engine = Mock()
+
+        class FakeInput:
+            def __new__(cls, **kwargs):
+                return fake_engine
+
+        async def run_check():
+            with (
+                patch.object(media, "access", acc),
+                patch("app.core.remote.InputEngine", FakeInput),
+                patch.object(media, "desktop_size", return_value=(1000, 500)),
+                patch.object(media, "interactive_desktop", return_value=True),
+            ):
+                s1 = media.Session(k1, "", [])
+                s2 = media.Session(k2, "", [])
+                s1.session_id, s2.session_id = "op_a", "op_b"
+                s1.nonce, s2.nonce = "c" * 32, "d" * 32
+                acc.add_session(s1.nonce, s1)
+                acc.add_session(s2.nonce, s2)
+
+                now_ms = int(time.monotonic() * 1000)
+                s1.receive({"op": "alive", "tick": now_ms, "profile": "clear", "local_pointer": True}, False)
+                s2.receive({"op": "alive", "tick": now_ms, "profile": "clear", "local_pointer": True}, False)
+
+                # Operator A clicks and begins dragging -> acquires control floor automatically
+                s1.receive({"op": "down", "seq": 1, "gesture": 1, "tick": now_ms, "x": 0.2, "y": 0.2}, False)
+                self.assertEqual(acc.control_status("op_a")["is_owner"], True)
+                self.assertEqual(acc.control_status("op_b")["is_owner"], False)
+                self.assertEqual(fake_engine.mouse_down.call_count, 1)
+
+                # Operator B tries to hover and click while A is actively controlling -> blocked from hardware OS mouse,
+                # but still updates B's collaborative ghost cursor!
+                fake_engine.move_to.reset_mock()
+                s2.receive({"op": "hover", "seq": 1, "gesture": 0, "tick": now_ms, "x": 0.8, "y": 0.8}, True)
+                s2.receive({"op": "down", "seq": 2, "gesture": 1, "tick": now_ms, "x": 0.8, "y": 0.8}, False)
+                fake_engine.move_to.assert_not_called()
+                self.assertEqual(fake_engine.mouse_down.call_count, 1)
+                cursors = {c["id"]: c for c in acc.active_cursors()}
+                self.assertIn("op_b", cursors)
+                self.assertFalse(cursors["op_b"]["clicking"])
+
+                # Operator B explicitly claims control -> A's held mouse button is safely released first!
+                s2.receive({"op": "control_claim", "seq": 3, "gesture": 1, "tick": now_ms}, False)
+                fake_engine.mouse_up.assert_called_once_with("left")
+                self.assertTrue(acc.control_status("op_b")["is_owner"])
+                self.assertFalse(acc.control_status("op_a")["is_owner"])
+
+                # Now Operator B drives hardware mouse cleanly
+                s2.receive({"op": "down", "seq": 4, "gesture": 2, "tick": now_ms, "x": 0.6, "y": 0.4}, False)
+                self.assertEqual(fake_engine.mouse_down.call_count, 2)
+
+                s1.end()
+                s2.end()
+                await s1.pc.close()
+                await s2.pc.close()
+
+        asyncio.run(run_check())
+
     def test_binding_header_allows_permanent_peer_without_pin(self):
         from app.api import remote
 
