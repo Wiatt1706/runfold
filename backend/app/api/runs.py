@@ -25,11 +25,6 @@ def get_active_runs():
     return runner.active_runs_info()
 
 
-@router.get("/queue")
-def get_execution_queue():
-    return runner.queue_snapshot()
-
-
 @router.get("/stats")
 def get_stats():
     return {

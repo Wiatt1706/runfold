@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.code_sync import steps_to_python
-from app.core.data_tables import normalize_field_key
+from app.storage.data_tables import normalize_field_key
 from app.models import DataPoolCreate, WorkflowCreate, WorkflowStep
 
 

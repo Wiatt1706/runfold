@@ -659,9 +659,6 @@ body.pool-col-resizing, body.pool-col-resizing * { cursor: col-resize !important
 .ops-pager small { text-align: center; min-width: 22px; }
 
 /* Reviews and run history */
-.assist-requests { max-height: 25%; overflow: auto; }
-.ops-ui .scroll.review-body { flex: 0 1 auto; }
-.ops-ui .review-body + .ops-bottom { background: transparent; }
 .review-image { width: fit-content; max-width: 100%; position: relative; margin-inline: auto; }
 .review-image img { display: block; max-height: 45dvh; border-radius: 8px; }
 .review-image span { position: absolute; pointer-events: none; width: 17px; height: 17px; border-radius: 50%; background: #e22d59; border: 2px solid white; transform: translate(-50%,-50%); }

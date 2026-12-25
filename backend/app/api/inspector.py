@@ -10,7 +10,6 @@ from app.core.list_filter import describe_filter, normalize_filter, split_items
 from app.core.overlay_tools import (
     run_crop_region_subprocess,
     run_highlight_rects_async,
-    run_pick_control_subprocess,
     run_pick_list_subprocess,
     run_pick_point_subprocess,
 )
@@ -82,21 +81,6 @@ def pick_screen_point(req: Optional[PickTargetReq] = None):
     try:
         r = req or PickTargetReq()
         return run_pick_point_subprocess(
-            window_title=r.window_title,
-            hwnd=r.hwnd,
-            process_pattern=r.process_pattern,
-            auto_hide_studio=r.auto_hide_studio,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/pick-control")
-def pick_desktop_control(req: Optional[PickTargetReq] = None):
-    """Auto-hide Studio, pop up the target desktop window, and highlight UIA controls live for 1-click selection."""
-    try:
-        r = req or PickTargetReq()
-        return run_pick_control_subprocess(
             window_title=r.window_title,
             hwnd=r.hwnd,
             process_pattern=r.process_pattern,

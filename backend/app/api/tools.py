@@ -29,7 +29,6 @@ from app.api.inspector import (
     get_windows,
     inspect_uia_tree,
     ocr_scan,
-    pick_desktop_control,
     pick_list_desktop,
     pick_list_web,
     pick_screen_point,

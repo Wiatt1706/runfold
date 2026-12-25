@@ -112,15 +112,6 @@ export interface ArchitectResult {
   usage?: AIUsageSummary
 }
 
-export interface WorkflowAbstractResult {
-  reply: string
-  original_count: number
-  cleaned_count: number
-  workflow: ArchitectResult['workflow']
-  artifacts: ArchitectResult['artifacts']
-  usage?: AIUsageSummary
-}
-
 export interface StepMetricAggregate {
   step_id: string
   step_name: string
@@ -185,20 +176,6 @@ export interface AudioInputDeviceInfo {
   channels: number
 }
 
-export interface SkillCacheEntry {
-  id: string
-  scope_key: string
-  goal_key: string
-  domain: string
-  selector: string
-  action_kind: string
-  hit_count: number
-  fail_count: number
-  last_verified_at: string
-  updated_at: string
-  meta: Record<string, any>
-}
-
 export interface WorkflowBottleneck {
   step_id: string
   step_name: string
@@ -236,7 +213,6 @@ import type {
   BlueprintCase,
   CDPStatus,
   AiUsageStatus,
-  CopilotStatus,
   DashboardStats,
   DataField,
   DataFieldType,
@@ -245,7 +221,6 @@ import type {
   DataView,
   EditorCommand,
   EnvCheckResult,
-  ExecutionQueueInfo,
   GlobalConfig,
   MobileInfo,
   ParamPreset,
@@ -353,18 +328,6 @@ function chatExcerpt(value: string) {
 
 export const api = {
   // Workflows
-  planEditorChange: (prompt: string, editor: { types: string[]; selected: number }, signal: AbortSignal) =>
-    req<{ commands: EditorCommand[]; source: 'local' | 'ai' } | { question: string }>('/api/workflows/plan', {
-      method: 'POST', body: JSON.stringify({ prompt, editor }), signal,
-    }),
-  planHome: (prompt: string, draft: unknown[] | undefined, signal: AbortSignal, history: { user: string; assistant: string }[]) =>
-    req<WorkflowPlan | { reply: string } | { question: string } | { run_name: string }>('/api/workflows/plan', {
-      method: 'POST', body: JSON.stringify({ prompt, draft, home: true, history }), signal,
-    }),
-  planWorkflow: (prompt: string, draft?: unknown[], signal?: AbortSignal) =>
-    req<WorkflowPlan | { question: string }>('/api/workflows/plan', {
-      method: 'POST', body: JSON.stringify({ prompt, draft }), signal,
-    }),
   architectWorkspace: (
     prompt: string,
     history: { user: string; assistant: string }[],
@@ -438,10 +401,6 @@ export const api = {
     const res = await request('/api/tools/diagnostics/export', { headers: { 'X-Runfold-Local': 'studio' } })
     return res.blob()
   },
-  exportWorkflowBundle: (id: string) =>
-    req<{ schema: string; schema_version: number; exported_at: string; app_version: string; workflow: Partial<Workflow> }>(
-      `/api/workflows/${id}/export`,
-    ),
   importWorkflowBundle: (bundle: unknown) =>
     req<Workflow>('/api/workflows/import', { method: 'POST', body: JSON.stringify(bundle) }),
   listWorkflowVersions: (id: string, signal?: AbortSignal) =>
@@ -477,16 +436,7 @@ export const api = {
     req<ParamPreset[]>(`/api/param-presets?target_workflow_id=${encodeURIComponent(targetWorkflowId)}`),
   createParamPreset: (data: Partial<ParamPreset>) =>
     req<ParamPreset>('/api/param-presets', { method: 'POST', body: JSON.stringify(data) }),
-  updateParamPreset: (id: string, data: Partial<ParamPreset>) =>
-    req<ParamPreset>(`/api/param-presets/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteParamPreset: (id: string) => req<{ ok: boolean }>(`/api/param-presets/${id}`, { method: 'DELETE' }),
-  listRecentTraces: (limit = 8) =>
-    req<Array<{
-      id: string; goal: string; scope: string; url: string; window_title: string;
-      success: boolean; summary: string; steps_used: number; deterministic_steps: number;
-      zero_ai: boolean; inputs: Array<{ name: string; label: string; default?: string }>;
-      variables: Record<string, unknown>; summary_steps: string[]; created_at: string;
-    }>>(`/api/workflows/traces/recent?limit=${limit}`),
   createWorkflowFromTrace: (data: {
     trace_id?: string
     name: string
@@ -519,7 +469,6 @@ export const api = {
       method: 'POST', signal,
       body: JSON.stringify(opts),
     }, target),
-  toPython: (id: string) => req<{ code: string }>(`/api/workflows/${id}/to-python`, { method: 'POST' }),
   renderCode: (steps: WorkflowStep[]) =>
     req<{ code: string }>('/api/workflows/render-code', {
       method: 'POST',
@@ -573,8 +522,6 @@ export const api = {
   rerun: (id: string) => req<{ ok: boolean; run_id?: string }>(`/api/runs/${id}/rerun`, { method: 'POST' }),
   skipStepRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/skip-step`, { method: 'POST' }),
   takeoverRecordRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/takeover-record`, { method: 'POST' }),
-  restoreStudioForRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/restore-studio`, { method: 'POST' }),
-  getQueue: () => req<ExecutionQueueInfo>('/api/runs/queue'),
   cancelQueuedRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/cancel-queue`, { method: 'POST' }),
   boostQueuedRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${id}/boost-priority`, { method: 'POST' }),
   stopAllRuns: (signal?: AbortSignal) => req<{ stopped: number }>('/api/runs/stop-all', { method: 'POST', signal }),
@@ -610,7 +557,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ prompt, stream: !!onUpdate }), signal,
     }, undefined, onUpdate),
-  getPool: (id: string) => req<DataPool>(`/api/pools/${encodeURIComponent(id)}`),
   poolPage: (id: string, page: number, query: string, status: string, signal: AbortSignal, viewId = '', sort?: ViewSortRule) =>
     req<DataPool & { page: number; pages: number; matches: number }>(
       `/api/pools/${encodeURIComponent(id)}?` + new URLSearchParams({
@@ -640,7 +586,6 @@ export const api = {
   resetPool: (id: string, options?:{summary?:boolean;signal?:AbortSignal}) =>
     req<DataPool>(`/api/pools/${encodeURIComponent(id)}/reset`+(options?.summary?'?summary=true':''), {method:'POST',signal:options?.signal}),
   clearPoolConsumed: (id: string) => req<DataPool>(`/api/pools/${encodeURIComponent(id)}/clear-consumed?summary=true`, { method: 'POST' }),
-  deletePoolItem: (itemId: string) => req<{ ok: boolean }>(`/api/pools/items/${itemId}`, { method: 'DELETE' }),
   createTableTemplate: (templateKey: 'account_proxy' | 'task_pipeline') =>
     req<{ created: string[]; primary_id: string }>(`/api/pools/templates/${encodeURIComponent(templateKey)}`, { method: 'POST' }),
   createPoolField: (poolId: string, data: { name: string; field_key?: string; field_type: DataFieldType; config?: Record<string, any>; create_reverse?: boolean }) =>
@@ -689,11 +634,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(opts || {}),
     }),
-  pickDesktopControl: (opts?: { window_title?: string; hwnd?: number; process_pattern?: string; auto_hide_studio?: boolean }) =>
-    req<PickPointResult>('/api/tools/pick-control', {
-      method: 'POST',
-      body: JSON.stringify(opts || {}),
-    }),
   cropRegion: (
     save_as_template = true,
     name = '',
@@ -720,20 +660,13 @@ export const api = {
       { method: 'POST' }
     ),
   health: () => req<{ status: string; version: string; desktop_interactive?: boolean; visible_windows?: number; is_admin?: boolean }>('/api/health'),
-  toolboxOpen: (workflow_id = '') =>
-    req<{ open: boolean }>('/api/tools/toolbox/open', { method: 'POST', body: JSON.stringify({ workflow_id }) }),
-  toolboxClose: () => req<{ open: boolean }>('/api/tools/toolbox/close', { method: 'POST' }),
   mobileInfo: (signal?:AbortSignal) => req<MobileInfo>('/api/tools/mobile-info',{cache:'no-store', signal}),
-  tunnelCheck: () => req<{mobile_info:MobileInfo}>('/api/tools/tunnel/check',{method:'POST'}),
-  tunnelStart: () => req<{ running: boolean; public_url: string; mobile_info: MobileInfo }>('/api/tools/tunnel/start', { method: 'POST' }),
-  tunnelStop: () => req<{ running: boolean; public_url: string; mobile_info: MobileInfo }>('/api/tools/tunnel/stop', { method: 'POST' }),
   relayStatus: (signal?: AbortSignal) =>
     req<NonNullable<MobileInfo['relay']>>('/api/tools/relay/status', { cache: 'no-store', signal }),
   relayConnect: (relay_url?: string, secret?: string) =>
     req<NonNullable<MobileInfo['relay']> & { mobile_info: MobileInfo }>('/api/tools/relay/connect', {
       method: 'POST', body: JSON.stringify({ relay_url, secret }),
     }),
-  relayDisconnect: () => req<any>('/api/tools/relay/disconnect', { method: 'POST' }),
 
   listWindows: () => req<WindowInfo[]>('/api/tools/windows'),
   inspectUIATree: (hwnd: number, maxDepth = 4) => req<UIANode>(`/api/tools/uia/tree/${hwnd}?max_depth=${maxDepth}`),
@@ -779,15 +712,6 @@ export const api = {
       human_level?: string
       stealth_level?: string
     }>('/api/tools/browser/detection-report', { method: 'POST', body: JSON.stringify({ cdp_url, tab_index }) }),
-  pickSimilarWebElements: (cdp_url = 'http://127.0.0.1:9222', tab_index?: number) =>
-    req<{
-      cancelled: boolean
-      selector?: string
-      count?: number
-      sample_texts?: string[]
-      url?: string
-      title?: string
-    }>('/api/tools/browser/pick-similar', { method: 'POST', body: JSON.stringify({ cdp_url, tab_index }) }),
   previewListItems: (payload: Record<string, any>) =>
     req<{
       ok: boolean
@@ -875,14 +799,6 @@ export const api = {
     req<import('../types').AssistantMemory>('/api/vault/memories', { method: 'POST', body: JSON.stringify(item) }),
   deleteMemory: (id: string) => req<{ ok: boolean }>(`/api/vault/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listTemplates: () => req<TemplateAsset[]>('/api/vault/templates'),
-  uploadTemplate: async (file: File, name: string) => {
-    const fd = new FormData()
-    fd.append('file', file)
-    fd.append('name', name)
-    const res = await fetch('/api/vault/templates/upload', { method: 'POST', body: fd })
-    if (!res.ok) throw new Error('上传失败')
-    return res.json() as Promise<TemplateAsset>
-  },
   deleteTemplate: (id: string) => req<{ ok: boolean }>(`/api/vault/templates/${id}`, { method: 'DELETE' }),
   getConfig: () => req<GlobalConfig>('/api/vault/config'),
   saveConfig: (cfg: GlobalConfig) => req<GlobalConfig>('/api/vault/config', { method: 'PUT', body: JSON.stringify(cfg) }),
@@ -892,13 +808,6 @@ export const api = {
     req<WorkflowMetricsResult>(`/api/workflows/${encodeURIComponent(workflowId)}/metrics?limit=${limit}`),
   getRunMetrics: (runId: string, signal?: AbortSignal) =>
     req<RunMetricsResult>(`/api/runs/${encodeURIComponent(runId)}/metrics`, { signal }),
-  abstractWorkflow: (payload: {
-    workflow_id?: string
-    workflow_name?: string
-    steps: WorkflowStep[]
-    hint?: string
-    allow_mutations?: boolean
-  }) => req<WorkflowAbstractResult>('/api/workflows/abstract', { method: 'POST', body: JSON.stringify(payload) }),
   transcribeAudio: async (blob: Blob, filename = 'voice.webm', target?: Connection, signal?: AbortSignal) => {
     const fd = new FormData()
     fd.append('file', blob, filename)
@@ -914,8 +823,6 @@ export const api = {
   envCheck: () => req<EnvCheckResult>('/api/tools/env-check'),
   getAudioDevices: (target?: Connection) =>
     req<{ platform: string; count: number; devices: AudioInputDeviceInfo[] }>('/api/tools/audio/devices', undefined, target),
-  listSkillCache: (limit = 60) => req<{ skills: SkillCacheEntry[] }>(`/api/tools/skills?limit=${limit}`),
-  deleteSkillCache: (id: string) => req<{ ok: boolean }>(`/api/tools/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   optimizeWorkflowAI: (workflowId: string, payload: { hint?: string; allow_ai_rewrite?: boolean } = {}) =>
     req<WorkflowOptimizeResult>(`/api/workflows/${encodeURIComponent(workflowId)}/optimize`, {
       method: 'POST',
@@ -928,7 +835,6 @@ export const api = {
     }),
   allowLanFirewall: () => req<{ ok: boolean; detail: string }>('/api/tools/firewall/allow-lan', { method: 'POST' }),
   // Next-Gen Zero-Focus Streaming Copilot & Pluggable Multi-Audio Bus
-  copilotStatus: () => req<CopilotStatus>('/api/copilot/status'),
   getAudioEngines: () => req<AudioEngineCatalog>('/api/copilot/audio-engines'),
   updateAudioEngines: (payload: {
     engine?: AudioEngineId
@@ -942,17 +848,6 @@ export const api = {
   }) =>
     req<AudioEngineCatalog>('/api/copilot/audio-engines', {
       method: 'PUT',
-      headers: { 'X-Runfold-Local': 'studio' },
-      body: JSON.stringify(payload),
-    }),
-  streamCopilotSpeech: (payload: { text: string; is_final: boolean; session_id?: string; reset?: boolean }) =>
-    req<{
-      committed: string[]
-      dispatched: Array<Record<string, any>>
-      reply: string
-      status: CopilotStatus
-    }>('/api/copilot/stream-speech', {
-      method: 'POST',
       headers: { 'X-Runfold-Local': 'studio' },
       body: JSON.stringify(payload),
     }),

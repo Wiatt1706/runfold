@@ -32,7 +32,7 @@ from app.core.script_sdk import ExecutionContext
 from app.core.step_executor import StepExecutor
 from app.core.vision_engine import VisionEngine, capture_to_file
 from app.core.web_engine import WebAccessRestricted, WebSession
-from app.core.versioning import MAX_WORKFLOW_DEPTH
+from app.domain.versioning import MAX_WORKFLOW_DEPTH
 from app.core.workflow_contract import collect_outputs, resolve_inputs
 from app.core.window_engine import UIAEngine, minimize_studio_windows, restore_studio_windows
 from app.core.run_handle import ActiveRunHandle, QueuedJob, set_runner_hooks

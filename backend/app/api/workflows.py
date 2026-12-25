@@ -307,47 +307,6 @@ class HomeTurn(BaseModel):
     assistant: str = Field(max_length=500)
 
 
-class PlanRequest(BaseModel):
-    history: list[HomeTurn] = Field(default_factory=list, max_length=4)
-    home: bool = False
-    editor: EditorContext | None = None
-    prompt: str = Field(min_length=1, max_length=1600)
-    draft: list = Field(default_factory=list, max_length=40)
-
-
-@router.post("/plan")
-def generate_draft(req: PlanRequest):
-    """Preview only. The existing workflow save/run endpoints remain separate."""
-    if not req.prompt.strip():
-        raise HTTPException(422, "请描述要完成的任务")
-
-    bridge: AIBridge | None = None
-
-    def ask(prompt: str, **options):
-        nonlocal bridge
-        if bridge is None:
-            bridge = AIBridge()
-        return bridge.ask(prompt, **options)
-
-    try:
-        if req.editor is not None:
-            if req.draft:
-                raise ValueError("编辑操作和生成草稿不能混用")
-            res = plan_edits(req.prompt.strip(), req.editor, ask)
-        else:
-            res = plan_workflow(req.prompt.strip(), req.draft, ask, home=req.home,
-                                history=[turn.model_dump() for turn in req.history])
-        if isinstance(res, dict):
-            res["usage"] = safe_usage_summary(bridge)
-        return res
-    except MissingModelConfig as exc:
-        raise HTTPException(409, "请先在系统设置中配置 AI 模型，或尝试本地指令。") from exc
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(502, "无法生成草稿，请检查电脑端 AI 配置、模型兼容性和网络") from exc
-
-
 def _is_saved_preview(prompt: str) -> bool:
     if " ".join(prompt.lower().split()).rstrip(".?!") == "preview current workflow":
         return True

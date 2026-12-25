@@ -1,42 +1,19 @@
 """Unified Streaming Copilot, Multi-Engine Audio Switcher, and Safety Gate REST API."""
 from __future__ import annotations
 
-import threading
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.api.local import local_only
-from app.core.audio_engines import list_audio_engines, synthesize_speech_flexible
+from app.core.audio_engines import list_audio_engines
 from app.core.runner import runner
-from app.core.streaming_copilot import IncrementalClauseSegmenter, copilot_hub
+from app.core.streaming_copilot import copilot_hub
 from app.database import db
 from app.engine.action_contract import safety_gate_broker
 
 router = APIRouter(prefix="/api/copilot", tags=["copilot"])
-
-_SEG_LOCK = threading.Lock()
-_SESSION_SEGMENTERS: dict[str, IncrementalClauseSegmenter] = {}
-
-
-def _get_segmenter(session_id: str) -> IncrementalClauseSegmenter:
-    key = (session_id or "default").strip()[:64] or "default"
-    with _SEG_LOCK:
-        seg = _SESSION_SEGMENTERS.get(key)
-        if seg is None:
-            if len(_SESSION_SEGMENTERS) >= 32:
-                _SESSION_SEGMENTERS.pop(next(iter(_SESSION_SEGMENTERS)))
-            seg = IncrementalClauseSegmenter()
-            _SESSION_SEGMENTERS[key] = seg
-        return seg
-
-
-class StreamSpeechRequest(BaseModel):
-    text: str = Field(default="", max_length=2000)
-    is_final: bool = False
-    session_id: str = Field(default="default", max_length=64)
-    reset: bool = False
 
 
 class SafetyResolveRequest(BaseModel):
@@ -100,36 +77,6 @@ def update_audio_engines(req: AudioEngineUpdateRequest):
         updates["copilot_zero_focus"] = bool(req.zero_focus)
     saved = db.save_global_config(cfg.model_copy(update=updates)) if updates else cfg
     return list_audio_engines(saved)
-
-
-@router.post("/stream-speech", dependencies=[Depends(local_only)])
-def stream_speech_clause(req: StreamSpeechRequest):
-    """Feed interim or final speech into the mid-sentence clause dispatcher ('话没说完就开工')."""
-    seg = _get_segmenter(req.session_id)
-    if req.reset:
-        seg.reset()
-        if not req.text.strip():
-            return {"committed": [], "dispatched": [], "status": copilot_hub.snapshot()}
-
-    cfg = db.get_global_config()
-    speculative = bool(getattr(cfg, "copilot_speculative", True))
-    if not req.is_final and not speculative:
-        return {"committed": [], "dispatched": [], "status": copilot_hub.snapshot()}
-
-    clauses = seg.feed_final(req.text) if req.is_final else seg.feed_partial(req.text)
-    dispatched = [
-        copilot_hub.dispatch_clause(clause, is_partial=not req.is_final)
-        for clause in clauses
-    ]
-    replies = [str(d.get("reply") or "") for d in dispatched if d.get("reply")]
-    tts = synthesize_speech_flexible(" ".join(replies), cfg=cfg) if (req.is_final and replies) else None
-    return {
-        "committed": clauses,
-        "dispatched": dispatched,
-        "reply": " ".join(replies),
-        "tts": tts,
-        "status": copilot_hub.snapshot(),
-    }
 
 
 @router.post("/safety-gate/resolve", dependencies=[Depends(local_only)])

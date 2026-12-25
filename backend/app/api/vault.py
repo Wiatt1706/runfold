@@ -1,8 +1,5 @@
 from __future__ import annotations
-import io
-import time
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from PIL import Image
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.config import TEMPLATES_DIR
@@ -63,26 +60,6 @@ def delete_memory(memory_id: str):
 @router.get("/templates")
 def list_templates():
     return db.list_templates()
-
-
-@router.post("/templates/upload")
-async def upload_template(file: UploadFile = File(...), name: str = Form("")):
-    content = await file.read()
-    try:
-        img = Image.open(io.BytesIO(content))
-        w, h = img.size
-    except Exception:
-        raise HTTPException(status_code=400, detail="上传文件不是有效的图像")
-    fname = f"tpl_{int(time.time() * 1000)}.png"
-    out = TEMPLATES_DIR / fname
-    img.convert("RGB").save(str(out), format="PNG")
-    tpl = db.create_template(
-        name=name.strip() or (file.filename or fname),
-        filename=fname,
-        width=w,
-        height=h,
-    )
-    return tpl
 
 
 @router.delete("/templates/{template_id}")

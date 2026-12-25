@@ -204,7 +204,7 @@
 [data-state=online] .mc-status {color:#087855}
 [data-state=online] .mc-status::before {background:#13b681}
 [data-state=locked] .mc-status {color:#ac570d}
-[data-state=locked] .mc-pc,.mc-assist {color:#bd6516;background:#fff0db}
+[data-state=locked] .mc-pc {color:#bd6516;background:#fff0db}
 [data-state=offline] .mc-pc {color:#7e90ad;background:#eff3fa}
 [data-state=connecting] .mc-status {color:var(--rf-accent)}
 .mc-filters {display:flex;align-items:center;gap:2px}
@@ -213,7 +213,6 @@
 .mc-filters [aria-pressed=true]::before {content:"";position:absolute;z-index:-1;inset:7px 0;background:#e1eafe;border-radius:10px}
 .mc-source {display:flex;gap:8px;align-items:center;font-size:12px;color:var(--mc-text);margin-bottom:4px}
 .mc-source b {flex:none;color:#3158c7;font-weight:550}
-.mc-assist + .mc-copy b {color:#ab570e}
 .mc-source time,.mc-list time {margin-left:auto;font-size:11px;color:#667c9f}
 .mc-inbox-empty {padding:24px 10px;flex-direction:column;gap:5px;font-size:12px}
 .mc-inbox-empty svg {width:36px;height:36px;padding:7px;border-radius:13px;background:#e4f7ef;color:#0f916a;margin-bottom:3px}
