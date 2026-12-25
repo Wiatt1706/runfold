@@ -210,10 +210,13 @@ export async function saveApprovedDevice(binding: string, rawKey: string, baseUr
   saveLocalBinding(binding,baseUrl)
 }
 
-// The PC derives its binding from this value. Scope it to the full endpoint
-// (including the relay path) so different PCs never overwrite each other's keys.
+// The PC derives its binding from this value. Scope it to the normalized endpoint
+// (including the relay path) so different PCs never share a client secret or
+// overwrite each other's IndexedDB binding keys, while retries / QR rescans to the
+// same PC reuse the exact same identity and avoid duplicate device entries.
 function pairingClient(baseUrl: string) {
-  const storageKey = 'runfold_pair_client:' + baseUrl
+  const cleanBase = baseUrl.replace(/\/+$/, '')
+  const storageKey = 'runfold_pair_client:' + cleanBase
   try {
     const saved = localStorage.getItem(storageKey)
     if (saved && /^[a-f0-9]{64}$/.test(saved)) return saved
@@ -292,7 +295,7 @@ export async function pairDevice(code:string, signal:AbortSignal, target?:Target
   }
   if(binding && !code) throw new Error('电脑已绑定其他设备，请扫描电脑上的连接二维码')
   if(!/^[A-HJ-NP-Z2-9]{20}$/.test(code))throw new Error('请扫描电脑上的连接二维码')
-  const client = hex(crypto.getRandomValues(new Uint8Array(32)))
+  const client = pairingClient((target?.baseUrl || resolveApiBase()).replace(/\/+$/, ''))
   const secret = await importSecret(code)
   const key = await importSecret(await sign(secret,nonce,'device',client))
   const id = (await sign(secret,nonce,'binding',client)).slice(0,32)

@@ -709,6 +709,20 @@ export interface RemotePeer {
   updated_at: string
 }
 
+export interface PeerHistoryItem {
+  id: string
+  name: string
+  device_kind: 'desktop' | 'mobile'
+  connect_code: string
+  base_url: string
+  logo: string
+  color: string
+  group_id: string
+  connect_count: number
+  last_connected_at: string
+  created_at: string
+}
+
 export interface CanvasGroup {
   id: string
   name: string

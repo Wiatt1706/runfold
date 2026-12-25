@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useState } from 'react'
+import { memo, Suspense, useState } from 'react'
 import { ArrowLeft, ChevronRight, ListOrdered, Plus, Save, Trash2 } from 'lucide-react'
 import { api } from '../../api/client'
 import { createNewStep } from '../../constants/actions'
@@ -8,8 +8,9 @@ import { buildStepVisualSummary } from '../WorkflowEditor/stepRegistry'
 import { getStepVisualMeta } from '../ui/BrandIcons'
 import { ActionPickerPopover } from '../WorkflowEditor/ActionPickerPopover'
 import { Resource, message } from './Resource'
+import { lazyWithRetry } from '../../utils/chunkRecovery'
 
-const Inspector = lazy(() => import('../WorkflowEditor/StepInspector').then(m => ({ default: m.StepInspector })))
+const Inspector = lazyWithRetry(() => import('../WorkflowEditor/StepInspector').then(m => ({ default: m.StepInspector })))
 
 type Summaries = Awaited<ReturnType<typeof api.workflowSummaries>>
 export type Selection = { id: string; summaries?: Summaries; repairStepId?: string }

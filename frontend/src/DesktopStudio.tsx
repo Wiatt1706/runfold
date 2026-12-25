@@ -6,28 +6,41 @@ import { StudioNavigation, destinations, groups, useNavigation, type StudioTab }
 import { CommandPalette } from './components/CommandPalette'
 import { LiveConsoleDrawer } from './components/LiveConsoleDrawer'
 import { useStudioRealtime } from './hooks/useStudioRealtime'
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { OctagonX, Pause, Play, Search, Smartphone, Terminal, X } from 'lucide-react'
 import { api } from './api/client'
 import { checkRun, localShare } from './api/remote'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './components/ui/tooltip'
 import { Button } from './components/ui/button'
+import { ErrorBoundary } from './components/ui/ErrorBoundary'
 import type { MobileInfo, UpdateCheckResult } from './types'
 import type { CreationOptions } from './components/Blueprints/BlueprintsView'
 import { DashboardView } from './components/Dashboard/DashboardView'
 import type { SettingsSection } from './components/settingsSections'
 import { APP_VERSION } from './constants/release'
+import { consumeRecoveryTab, lazyWithRetry, onBeforeChunkReload, saveRecoveryTab } from './utils/chunkRecovery'
 
-const SettingsModal = React.lazy(() => import('./components/SettingsModal').then(m => ({ default: m.SettingsModal })))
-const DesktopShare = React.lazy(() => import('./components/DesktopShare').then(m => ({ default: m.DesktopShare })))
-const WorkflowWorkbench = React.lazy(() => import('./components/WorkflowEditor/WorkflowWorkbench').then(m => ({ default: m.WorkflowWorkbench })))
-const ScreenToolsView = React.lazy(() => import('./components/ScreenTools/ScreenToolsView').then(m => ({ default: m.ScreenToolsView })))
-const CreateWorkflowDialog = React.lazy(() => import('./components/Blueprints/BlueprintsView').then(m => ({ default: m.CreateWorkflowDialog })))
-const ApprovalsView = React.lazy(() => import('./components/Approvals/ApprovalsView').then(m => ({ default: m.ApprovalsView })))
-const ControlCanvasView = React.lazy(() => import('./components/ControlCanvas/ControlCanvasView').then(m => ({ default: m.ControlCanvasView })))
-const PoolsView = React.lazy(() => import('./components/ApprovalsPools/Pools').then(m => ({ default: m.Pools })))
-const SchedulerView = React.lazy(() => import('./components/Scheduler/SchedulerView').then(m => ({ default: m.SchedulerView })))
-const RunsView = React.lazy(() => import('./components/Runs/RunsView').then(m => ({ default: m.RunsView })))
+const tabImporters: Partial<Record<StudioTab | 'settings', () => Promise<unknown>>> = {
+  editor: () => import('./components/WorkflowEditor/WorkflowWorkbench'),
+  approvals: () => import('./components/Approvals/ApprovalsView'),
+  pools: () => import('./components/ApprovalsPools/Pools'),
+  devices: () => import('./components/ControlCanvas/ControlCanvasView'),
+  scheduler: () => import('./components/Scheduler/SchedulerView'),
+  runs: () => import('./components/Runs/RunsView'),
+  lab: () => import('./components/ScreenTools/ScreenToolsView'),
+  settings: () => import('./components/SettingsModal'),
+}
+
+const SettingsModal = lazyWithRetry(() => import('./components/SettingsModal').then(m => ({ default: m.SettingsModal })))
+const DesktopShare = lazyWithRetry(() => import('./components/DesktopShare').then(m => ({ default: m.DesktopShare })))
+const WorkflowWorkbench = lazyWithRetry(() => import('./components/WorkflowEditor/WorkflowWorkbench').then(m => ({ default: m.WorkflowWorkbench })))
+const ScreenToolsView = lazyWithRetry(() => import('./components/ScreenTools/ScreenToolsView').then(m => ({ default: m.ScreenToolsView })))
+const CreateWorkflowDialog = lazyWithRetry(() => import('./components/Blueprints/BlueprintsView').then(m => ({ default: m.CreateWorkflowDialog })))
+const ApprovalsView = lazyWithRetry(() => import('./components/Approvals/ApprovalsView').then(m => ({ default: m.ApprovalsView })))
+const ControlCanvasView = lazyWithRetry(() => import('./components/ControlCanvas/ControlCanvasView').then(m => ({ default: m.ControlCanvasView })))
+const PoolsView = lazyWithRetry(() => import('./components/ApprovalsPools/Pools').then(m => ({ default: m.Pools })))
+const SchedulerView = lazyWithRetry(() => import('./components/Scheduler/SchedulerView').then(m => ({ default: m.SchedulerView })))
+const RunsView = lazyWithRetry(() => import('./components/Runs/RunsView').then(m => ({ default: m.RunsView })))
 
 function LoadingView() {
   return <div role="status" className="p-6 text-sm text-slate-500">正在载入…</div>
@@ -43,7 +56,21 @@ export type { StudioTab } from './components/StudioNavigation'
 
 export default function DesktopStudioApp() {
   const [inspecting, setInspecting] = useState(false)
-  const [activeTab, setActiveTab] = useState<StudioTab>('dashboard')
+  const [activeTab, setActiveTab] = useState<StudioTab>(() => {
+    const restored = consumeRecoveryTab(Object.keys(destinations).filter(k => k !== 'lab'))
+    return (restored as StudioTab) || 'dashboard'
+  })
+  const activeTabRef = useRef<StudioTab>(activeTab)
+  activeTabRef.current = activeTab
+
+  useEffect(() => onBeforeChunkReload(() => {
+    saveRecoveryTab(activeTabRef.current)
+  }), [])
+
+  const prefetchTab = useCallback((id: StudioTab | 'settings') => {
+    const loader = tabImporters[id]
+    if (loader) void loader().catch(() => {})
+  }, [])
   const navigation = useNavigation()
   const [creating, setCreating] = useState<CreationOptions | null>(null)
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(null)
@@ -208,6 +235,7 @@ export default function DesktopStudioApp() {
           layout={navigation}
           active={activeTab}
           onSelect={setActiveTab}
+          onPrefetch={prefetchTab}
           onInspect={() => setInspecting(true)}
           onSettings={() => openSettings()}
           pending={pendingApprovals}
@@ -326,8 +354,8 @@ export default function DesktopStudioApp() {
           )}
 
           <main className="flex-1 min-h-0 overflow-hidden select-text">
-            <React.Suspense fallback={<LoadingView />}>
-              <div className="h-full" hidden={activeTab !== 'dashboard'}>
+            <div className="h-full" hidden={activeTab !== 'dashboard'}>
+              <ErrorBoundary label={destinations.dashboard.label}>
                 <DashboardView
                   onRefresh={rt.refreshAll}
                   stats={rt.stats}
@@ -345,27 +373,83 @@ export default function DesktopStudioApp() {
                   onRunStarted={rid => setSelectedRunId(rid)}
                   onNotify={notify}
                 />
-              </div>
-              {activeTab === 'editor' && (
-                <WorkflowWorkbench
-                  workflows={rt.workflows}
-                  selectedId={selectedWorkflowId}
-                  activeRun={editorRun || null}
-                  stepStates={editorRun ? editorRun.step_states || {} : selectedWorkflowId === rt.finishedWorkflowId ? rt.stepStates : {}}
-                  onClearRunStates={() => rt.setStepStates({})}
-                  onOpenApprovals={() => setActiveTab('approvals')}
-                  recorderTick={rt.recorderTick}
-                  onSelect={setSelectedWorkflowId}
-                  onRefresh={rt.refreshAll}
-                  onInspect={() => setInspecting(true)}
-                  onNewWorkflow={setCreating}
-                  onOpenLogs={() => setConsoleOpen(v => !v)}
-                  logsCount={rt.liveLogs.length}
-                  onRunStarted={rid => setSelectedRunId(rid)}
-                  onNotify={notify}
-                />
-              )}
-              {creating && (
+              </ErrorBoundary>
+            </div>
+            {activeTab !== 'dashboard' && (
+              <ErrorBoundary key={activeTab} label={destinations[activeTab].label}>
+                <React.Suspense fallback={<LoadingView />}>
+                  {activeTab === 'editor' && (
+                    <WorkflowWorkbench
+                      workflows={rt.workflows}
+                      selectedId={selectedWorkflowId}
+                      activeRun={editorRun || null}
+                      stepStates={editorRun ? editorRun.step_states || {} : selectedWorkflowId === rt.finishedWorkflowId ? rt.stepStates : {}}
+                      onClearRunStates={() => rt.setStepStates({})}
+                      onOpenApprovals={() => setActiveTab('approvals')}
+                      recorderTick={rt.recorderTick}
+                      onSelect={setSelectedWorkflowId}
+                      onRefresh={rt.refreshAll}
+                      onInspect={() => setInspecting(true)}
+                      onNewWorkflow={setCreating}
+                      onOpenLogs={() => setConsoleOpen(v => !v)}
+                      logsCount={rt.liveLogs.length}
+                      onRunStarted={rid => setSelectedRunId(rid)}
+                      onNotify={notify}
+                    />
+                  )}
+                  {activeTab === 'approvals' && (
+                    <ApprovalsView
+                      approvals={rt.approvals}
+                      activeRuns={activeRuns}
+                      onRefresh={rt.refreshAll}
+                      onOpenMobileModal={openMobileModal}
+                      onOpenDevices={() => setActiveTab('devices')}
+                      onNotify={notify}
+                    />
+                  )}
+                  {activeTab === 'pools' && (
+                    <PoolsView
+                      approvals={rt.approvals}
+                      activeRuns={activeRuns}
+                      pools={rt.pools}
+                      onRefresh={rt.refreshPools}
+                      onOpenMobileModal={openMobileModal}
+                      onNotify={notify}
+                    />
+                  )}
+                  {activeTab === 'devices' && (
+                    <ControlCanvasView
+                      approvals={rt.approvals}
+                      activeRuns={activeRuns}
+                      onRefresh={rt.refreshAll}
+                      onOpenMobileModal={openMobileModal}
+                      onNotify={notify}
+                    />
+                  )}
+                  {activeTab === 'scheduler' && (
+                    <SchedulerView schedules={rt.schedules} workflows={rt.workflows} onRefresh={rt.refreshAll} onNotify={notify} />
+                  )}
+                  {activeTab === 'runs' && (
+                    <RunsView
+                      onEdit={id => {
+                        if (!rt.workflows.some(w => w.id === id)) return notify(t('此流程已不存在', 'Workflow no longer exists'), 'warn')
+                        setSelectedWorkflowId(id)
+                        setActiveTab('editor')
+                      }}
+                      runs={rt.runs}
+                      queue={rt.stats?.queue}
+                      activeRuns={activeRuns}
+                      selectedRunId={selectedRunId}
+                      onSelectRun={setSelectedRunId}
+                      onRefresh={rt.refreshAll}
+                      onNotify={notify}
+                    />
+                  )}
+                </React.Suspense>
+              </ErrorBoundary>
+            )}
+            {creating && (
+              <ErrorBoundary label={t('新建流程', 'Create workflow')} onReset={() => setCreating(null)}>
                 <React.Suspense fallback={null}>
                   <CreateWorkflowDialog
                     options={creating}
@@ -376,68 +460,22 @@ export default function DesktopStudioApp() {
                     onOpen={id => { setCreating(null); setSelectedWorkflowId(id); setActiveTab('editor') }}
                   />
                 </React.Suspense>
-              )}
-              {activeTab === 'approvals' && (
-                <ApprovalsView
-                  approvals={rt.approvals}
-                  activeRuns={activeRuns}
-                  onRefresh={rt.refreshAll}
-                  onOpenMobileModal={openMobileModal}
-                  onOpenDevices={() => setActiveTab('devices')}
-                  onNotify={notify}
-                />
-              )}
-              {activeTab === 'pools' && (
-                <PoolsView
-                  approvals={rt.approvals}
-                  activeRuns={activeRuns}
-                  pools={rt.pools}
-                  onRefresh={rt.refreshPools}
-                  onOpenMobileModal={openMobileModal}
-                  onNotify={notify}
-                />
-              )}
-              {activeTab === 'devices' && (
-                <ControlCanvasView
-                  approvals={rt.approvals}
-                  activeRuns={activeRuns}
-                  onRefresh={rt.refreshAll}
-                  onOpenMobileModal={openMobileModal}
-                  onNotify={notify}
-                />
-              )}
-              {activeTab === 'scheduler' && (
-                <SchedulerView schedules={rt.schedules} workflows={rt.workflows} onRefresh={rt.refreshAll} onNotify={notify} />
-              )}
-              <Dialog.Root open={inspecting} onOpenChange={setInspecting}>
-                <Dialog.Portal>
-                  <Dialog.Overlay className="fixed inset-0 z-[65] bg-slate-950/25 backdrop-blur-sm" />
-                  <Dialog.Content aria-describedby={undefined} className="inspection-dialog af-light-theme">
-                    <div className="flex items-center justify-between px-5 pt-4">
-                      <Dialog.Title className="font-semibold">{destinations.lab.label}</Dialog.Title>
-                      <Dialog.Close aria-label={t('关闭', 'Close')}><X size={18} /></Dialog.Close>
-                    </div>
+              </ErrorBoundary>
+            )}
+            <Dialog.Root open={inspecting} onOpenChange={setInspecting}>
+              <Dialog.Portal>
+                <Dialog.Overlay className="fixed inset-0 z-[65] bg-slate-950/25 backdrop-blur-sm" />
+                <Dialog.Content aria-describedby={undefined} className="inspection-dialog af-light-theme">
+                  <div className="flex items-center justify-between px-5 pt-4">
+                    <Dialog.Title className="font-semibold">{destinations.lab.label}</Dialog.Title>
+                    <Dialog.Close aria-label={t('关闭', 'Close')}><X size={18} /></Dialog.Close>
+                  </div>
+                  <ErrorBoundary label={destinations.lab.label}>
                     <React.Suspense fallback={<LoadingView />}><ScreenToolsView onNotify={notify} /></React.Suspense>
-                  </Dialog.Content>
-                </Dialog.Portal>
-              </Dialog.Root>
-              {activeTab === 'runs' && (
-                <RunsView
-                  onEdit={id => {
-                    if (!rt.workflows.some(w => w.id === id)) return notify(t('此流程已不存在', 'Workflow no longer exists'), 'warn')
-                    setSelectedWorkflowId(id)
-                    setActiveTab('editor')
-                  }}
-                  runs={rt.runs}
-                  queue={rt.stats?.queue}
-                  activeRuns={activeRuns}
-                  selectedRunId={selectedRunId}
-                  onSelectRun={setSelectedRunId}
-                  onRefresh={rt.refreshAll}
-                  onNotify={notify}
-                />
-              )}
-            </React.Suspense>
+                  </ErrorBoundary>
+                </Dialog.Content>
+              </Dialog.Portal>
+            </Dialog.Root>
           </main>
 
           {consoleOpen && (
@@ -482,16 +520,18 @@ export default function DesktopStudioApp() {
         </div>
 
         {settingsOpen && (
-          <React.Suspense fallback={null}>
-            <SettingsModal
-              open={settingsOpen}
-              initialSection={settingsSection}
-              updateInfo={updateInfo}
-              onCheckUpdate={force => checkDesktopUpdate(Boolean(force), false)}
-              onClose={() => setSettingsOpen(false)}
-              onNotify={notify}
-            />
-          </React.Suspense>
+          <ErrorBoundary label={t('系统设置', 'Settings')} onReset={() => setSettingsOpen(false)}>
+            <React.Suspense fallback={null}>
+              <SettingsModal
+                open={settingsOpen}
+                initialSection={settingsSection}
+                updateInfo={updateInfo}
+                onCheckUpdate={force => checkDesktopUpdate(Boolean(force), false)}
+                onClose={() => setSettingsOpen(false)}
+                onNotify={notify}
+              />
+            </React.Suspense>
+          </ErrorBoundary>
         )}
 
         <CommandPalette
@@ -509,15 +549,17 @@ export default function DesktopStudioApp() {
         />
 
         {showMobileModal && mobileInfo && (
-          <React.Suspense fallback={null}>
-            <DesktopShare
-              initial={mobileInfo}
-              close={() => setShowMobileModal(false)}
-              refresh={refreshShare}
-              settings={() => { setShowMobileModal(false); openSettings('network') }}
-              test={async () => { await api.createDemoApproval(); await rt.refreshAll(); notify(t('已发送模拟协助请求', 'Test request sent'), 'success') }}
-            />
-          </React.Suspense>
+          <ErrorBoundary label={t('远程互联', 'Remote access')} onReset={() => setShowMobileModal(false)}>
+            <React.Suspense fallback={null}>
+              <DesktopShare
+                initial={mobileInfo}
+                close={() => setShowMobileModal(false)}
+                refresh={refreshShare}
+                settings={() => { setShowMobileModal(false); openSettings('network') }}
+                test={async () => { await api.createDemoApproval(); await rt.refreshAll(); notify(t('已发送模拟协助请求', 'Test request sent'), 'success') }}
+              />
+            </React.Suspense>
+          </ErrorBoundary>
         )}
 
         <div className="fixed bottom-5 right-5 z-[90] space-y-2 max-w-[min(384px,90vw)] pointer-events-none">

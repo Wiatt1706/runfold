@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import time
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -452,6 +452,12 @@ def claim(req: DesktopRequest, key: str, pin: str, servers: list):
             raise HTTPException(403, "这台设备仅允许响应流程协助")
         if len(access._sessions) >= max_sessions:
             raise HTTPException(409, f"同时连接的设备已达上限（{max_sessions}台）")
+        # Close any previous session from the exact same device key/binding so reconnects never leave ghost entries!
+        stale_same_device: list[Any] = []
+        for old_nonce, old_sess in list(access._sessions.items()):
+            if getattr(old_sess, "key", "") == key and old_nonce != req.nonce:
+                stale_same_device.append(old_sess)
+                access._sessions.pop(old_nonce, None)
         already_leased = bool(access._sessions or access._legacy_session)
         session = Session(key, pin, servers)
         session.run_id = req.run_id
@@ -459,6 +465,8 @@ def claim(req: DesktopRequest, key: str, pin: str, servers: list):
         session.session_id = req.nonce[:16]
         access.resume_id = req.resume or req.nonce
         access.add_session(req.nonce, session)
+    for old_sess in stale_same_device:
+        old_sess.end()
     session.task = asyncio.create_task(session.supervise())
     if not already_leased:
         try:
@@ -538,6 +546,7 @@ def active_stream(nonce: str):
 @router.websocket("/stream")
 async def stream_socket(ws: WebSocket):
     await ws.accept()
+    stream = None
     try:
         req = Proof(**await asyncio.wait_for(ws.receive_json(), timeout=5))
         stream = active_stream(req.nonce)
@@ -548,6 +557,11 @@ async def stream_socket(ws: WebSocket):
     except (HTTPException, WebSocketDisconnect, ValueError, TypeError, KeyError, asyncio.TimeoutError):
         pass
     finally:
+        # When a WS stream drops, shorten idle orphan lifetime (4s grace for HTTP fallback instead of 18s ghost HUD).
+        if stream is not None and not stream.session.closed.is_set() and stream.poll == 0:
+            cutoff = time.monotonic() - 14.0
+            stream.session.heartbeat = min(stream.session.heartbeat or cutoff, cutoff)
+            stream.session.last_alive = min(stream.session.last_alive or cutoff, cutoff)
         try:
             await ws.close()
         except (RuntimeError, OSError, WebSocketDisconnect):

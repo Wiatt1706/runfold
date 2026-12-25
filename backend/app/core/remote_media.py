@@ -56,11 +56,10 @@ _shared_hud_refs = 0
 
 def _hud_summary_payload() -> tuple[str, str]:
     conns = access.active_connections()
-    count = max(1, len(conns))
-    names = [str(c.get("label") or "远程设备") for c in conns[:4]]
+    count = len(conns)
     detail = json.dumps({"count": count, "devices": conns[:8]}, ensure_ascii=False)
-    label = f"{count} 台设备正在控制主屏幕"
-    return label, detail if names else json.dumps({"count": count, "devices": []}, ensure_ascii=False)
+    label = f"{count} 台设备正在控制主屏幕" if count else "暂无远端连接"
+    return label, detail
 
 
 def _acquire_remote_hud() -> RuntimeHUDProcess:
@@ -573,6 +572,8 @@ class Session:
             if self.stream:
                 self.stream._fingerprint = None
                 self.stream._refresh = 0.0
+                self.stream._h264_force_key = True
+                self.stream._h264_last_hash = None
         return {"monitor": self.monitor_index, "monitors": len(self.monitors), "width": target["width"], "height": target["height"]}
 
     def cleanup_uploads(self):
@@ -916,10 +917,12 @@ class Session:
                 now = time.monotonic()
                 if now - last_check > 1:
                     last_check = now
-                    config = await asyncio.to_thread(db.get_global_config)
-                    if self.pin and self.pin != config.mobile_pin.strip():
-                        access.revoke()
-                        break
+                    # Permanent trusted bindings do not depend on temporary PIN rotation;
+                    # only end non-permanent sessions whose cached PIN no longer matches.
+                    if self.pin and self.trust_mode != "permanent":
+                        config = await asyncio.to_thread(db.get_global_config)
+                        if self.pin != config.mobile_pin.strip():
+                            break
                 if (not self.stream and not self.rtc_lost and self.command and self.command.readyState == "open"
                         and self.command.bufferedAmount < 4096):
                     self.command.send(json.dumps(self.sample(), ensure_ascii=False))
@@ -936,6 +939,10 @@ class Session:
             self.cleanup_uploads()
             if self.text_task:
                 await self.text_task
+            no_more_sessions = access.remove_session(self)
+            if no_more_sessions:
+                runner.release_remote(access.disconnect)
+                runner.release_remote(self.release)
             if self.indicator:
                 _release_remote_hud(self.indicator)
                 self.indicator = None
@@ -949,21 +956,20 @@ class Session:
                         log.warning("记录远程接管次数失败", exc_info=True)
             finally:
                 self.pool.shutdown(wait=False, cancel_futures=True)
-                no_more_sessions = access.remove_session(self)
-                if no_more_sessions:
-                    runner.release_remote(access.disconnect)
-                    runner.release_remote(self.release)
                 _sync_remote_hud()
                 broadcaster.emit("remote_changed", access.remote_changed_payload())
                 self.done.set()
                 log.info("远程桌面会话已结束")
 
     def end(self):
+        was_closed = self.closed.is_set()
         self.closed.set()
         access.remove_cursor(self.session_id)
         self.pointer.close()
         if self.clipboard_meta_task and not self.clipboard_meta_task.done():
             self.clipboard_meta_task.cancel()
         self.cleanup_uploads()
+        if not was_closed:
+            _sync_remote_hud()
         if not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self.ready.set)

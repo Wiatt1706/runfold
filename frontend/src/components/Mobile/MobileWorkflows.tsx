@@ -9,8 +9,9 @@ import { PageSkeleton } from './MobileShell'
 import type { PageCache } from './pageCache'
 import type { Launcher, Task } from './useMobileSync'
 import type { DeviceActions } from './useDeviceActions'
+import { loadWithRetry } from '../../utils/chunkRecovery'
 
-const WorkflowAssistant = lazy(() => import('../WorkflowEditor/WorkflowAssistant')
+const WorkflowAssistant = lazy(() => loadWithRetry(() => import('../WorkflowEditor/WorkflowAssistant'))
   .then(module => ({default: module.WorkflowAssistant}))
   .catch(() => ({default: () => <p className="mc-empty" role="status">
     {t('流程助手暂时不可用，请检查网络或重新打开应用','Assistant unavailable. Check your network or reopen the app.')}

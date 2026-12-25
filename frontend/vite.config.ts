@@ -6,6 +6,20 @@ const backendPort = process.env.VITE_BACKEND_PORT || '18766'
 export default defineConfig({
   base: './',
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        // Keep shared vendor libraries in stable chunks instead of fragmenting
+        // dozens of tiny icon/radix micro-chunks across every lazy menu view.
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (/[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/.test(id)) return 'vendor-react'
+          if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) return 'vendor-icons'
+          if (/[\\/]node_modules[\\/]@radix-ui[\\/]/.test(id)) return 'vendor-radix'
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     strictPort: true,

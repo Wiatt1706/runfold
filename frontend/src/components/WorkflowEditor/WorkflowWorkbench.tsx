@@ -59,12 +59,13 @@ import {
 import { Button } from '../ui/button'
 import { SimpleSelect } from '../ui/select'
 import { cn } from '../../lib/utils'
+import { lazyWithRetry } from '../../utils/chunkRecovery'
 
-const StepInspector = React.lazy(() => import('./StepInspector').then(m => ({ default: m.StepInspector })))
+const StepInspector = lazyWithRetry(() => import('./StepInspector').then(m => ({ default: m.StepInspector })))
 
-const WorkflowVersions = React.lazy(() => import('./WorkflowVersions').then(m => ({ default: m.WorkflowVersions })))
+const WorkflowVersions = lazyWithRetry(() => import('./WorkflowVersions').then(m => ({ default: m.WorkflowVersions })))
 
-const ScriptModeEditor = React.lazy(() => import('./ScriptModeEditor').then(m => ({ default: m.ScriptModeEditor })))
+const ScriptModeEditor = lazyWithRetry(() => import('./ScriptModeEditor').then(m => ({ default: m.ScriptModeEditor })))
 
 interface Props {
   workflows: Workflow[]

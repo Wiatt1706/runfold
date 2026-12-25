@@ -13,6 +13,7 @@ import numpy as np
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from app.core.h264_encoder import RealtimeH264Encoder, is_h264_ready, warmup_h264_encoder
 from app.core.remote import DesktopUnavailable, access, signature
 
 
@@ -28,6 +29,18 @@ _PROFILES = {
     "micro": (240, 42, 2, 18_000),
     # Free-tier soft floor: keeps remote takeover readable & responsive when high-speed relay quota is spent.
     "floor": (720, 56, 10, 65_000),
+}
+
+# Hardware H.264 over ordered WebSocket: higher FPS ceilings at a fraction of JPEG bandwidth!
+_H264_PROFILES = {
+    # longest edge, target bitrate (bps), max fps, soft pacing budget (bytes/sec)
+    "clear": (1920, 4_800_000, 60, 4_000_000),
+    "balanced": (1440, 2_400_000, 45, 2_000_000),
+    "economy": (960, 550_000, 20, 420_000),
+    "preview": (960, 900_000, 24, 520_000),
+    "thumb": (480, 260_000, 10, 120_000),
+    "micro": (280, 110_000, 4, 48_000),
+    "floor": (720, 320_000, 15, 85_000),
 }
 
 
@@ -103,9 +116,14 @@ class DesktopStream:
         self._frame_seq: int | None = None
         self._frame_limit = 0
         self._last_profile = ""
+        self._h264_requested = False
+        self._h264_force_key = False
+        self._h264_enc: RealtimeH264Encoder | None = None
+        self._h264_last_hash: tuple[Any, ...] | None = None
         self._wake = asyncio.Event()
         self.capturing = asyncio.Lock()
         self.socket = False
+        warmup_h264_encoder()
 
     _shared_encode_lock = threading.Lock()
     _shared_full_cache: dict[tuple[tuple[int, int], tuple[int, int], int, int], tuple[float, Any, bytes]] = {}
@@ -131,6 +149,14 @@ class DesktopStream:
             self._partial = self._reuse and data.get("partial") is True
             self._atlas = self._partial and data.get("atlas") is True
             self._pipeline = self._partial and data.get("pipeline") is True
+            want_h264 = data.get("h264") is True
+            if want_h264 and not self._h264_requested:
+                warmup_h264_encoder()
+                self._h264_force_key = True
+            self._h264_requested = want_h264
+            if data.get("keyframe") is True:
+                self._h264_force_key = True
+                self.wake_now(force_refresh=True)
             self.ack = data["frame"]
             self._ack_changed.set()
             # Measure delivery through presentation and acknowledgement on
@@ -189,6 +215,47 @@ class DesktopStream:
         if should_wake:
             self.wake_now()
 
+    def _capture_h264(self, limit: int, bitrate: int, fps: int, force_key: bool):
+        from app.core.remote_media import Screen
+
+        scr = self.session.screen
+        is_real_screen = isinstance(scr, Screen)
+        seq = None
+        if is_real_screen:
+            want_seq = self._frame_seq if (not force_key and self._frame_limit == limit) else None
+            changed, seq, pixels = scr.read_bgr_if_changed(self.session.size, limit, want_seq)
+            if not changed and not force_key:
+                return None, b"", False, "", 0, 0, ""
+            assert pixels is not None
+        else:
+            frame = scr.read(self.session.size, limit)
+            pixels = frame.to_ndarray(format="bgr24")
+
+        # Fast static-frame skip when DXGI seq is unavailable (e.g. mss/synthetic tests)
+        if not force_key and self._h264_last_hash is not None:
+            sig = (pixels.shape, _tiles(pixels))
+            if sig == self._h264_last_hash:
+                return sig, b"", False, "", pixels.shape[1], pixels.shape[0], ""
+        else:
+            sig = (pixels.shape, _tiles(pixels))
+
+        if self._h264_enc is None:
+            self._h264_enc = RealtimeH264Encoder()
+        encoded = self._h264_enc.encode(pixels, bitrate=bitrate, fps=fps, force_keyframe=force_key, non_blocking=True)
+        if encoded is None:
+            return None
+        if is_real_screen:
+            self._frame_seq = seq
+            self._frame_limit = limit
+        raw_bytes, is_key, avc_codec, w, h = encoded
+        self._h264_last_hash = sig
+        return sig, raw_bytes, is_key, avc_codec, w, h, self._h264_enc.encoder_label
+
+    def close(self) -> None:
+        if self._h264_enc is not None:
+            self._h264_enc.close()
+            self._h264_enc = None
+
     def _capture(self, limit: int, quality: int, confirmed, partial: bool, atlas: bool):
         from app.core.remote_media import Screen
 
@@ -243,10 +310,17 @@ class DesktopStream:
             from app.core.relay_client import relay_client
             floor_active = relay_client.relay_floor()
             profile = self.session.track.profile
-            if floor_active:
+            use_h264 = ordered and not self.poll and self._h264_requested and is_h264_ready()
+            if use_h264:
+                h_key = "floor" if floor_active else (profile if profile in _H264_PROFILES else "balanced")
+                limit, h264_bitrate, fps, budget = _H264_PROFILES[h_key]
+                quality = 74
+            elif floor_active:
                 limit, quality, fps, budget = _PROFILES["floor"]
+                h264_bitrate = 320_000
             else:
                 limit, quality, fps, budget = _PROFILES.get(profile, _PROFILES["balanced"])
+                h264_bitrate = 1_800_000
                 if not self.session.pointer.held:
                     self._compact = profile == "economy" and time.monotonic() < self._slow_until
                 if self._compact:
@@ -280,6 +354,7 @@ class DesktopStream:
             if self._last_profile and self._last_profile != profile:
                 self._pacing = 0.0
                 self._refresh = 0.0
+                self._h264_force_key = True
             self._last_profile = profile
             gap = max(1 / fps, self._pacing)
             wait_sec = max(0.0, self.last_frame + gap - time.monotonic())
@@ -294,6 +369,70 @@ class DesktopStream:
             if not self.active():
                 raise PermissionError
             self.last_frame = time.monotonic()
+
+            if use_h264:
+                try:
+                    force_key = self._h264_force_key or self._h264_enc is None or (self.last_frame >= self._refresh)
+                    h_res = await self.session.loop.run_in_executor(
+                        self.session.pool,
+                        self._capture_h264,
+                        limit,
+                        h264_bitrate,
+                        fps,
+                        force_key,
+                    )
+                    if h_res is not None:
+                        sig, h264_bytes, is_key, avc_codec, hw, hh, enc_label = h_res
+                        if not self.active():
+                            raise PermissionError
+                        self.session.set_unavailable(False)
+                        self.sent += 1
+                        iv = self.sent.to_bytes(12, "big")
+                        if h264_bytes:
+                            self._h264_force_key = False
+                            self._image = self.sent
+                            if is_key:
+                                self._refresh = self.last_frame + 12.0
+                        info = {
+                            **self.session.sample(),
+                            "image": self._image,
+                            "inline_ack": True,
+                            "partial": True,
+                            "atlas": True,
+                            "profile": profile,
+                            "codec": "h264",
+                            **({"avc": avc_codec, "keyframe": is_key, "w": hw, "h": hh, "enc": enc_label} if h264_bytes else {}),
+                            **({"floor": True} if floor_active else {}),
+                        }
+                        meta = json.dumps(info, ensure_ascii=False, separators=(",", ":")).encode()
+                        packet = iv + self.video.encrypt(iv, meta + b"\n" + h264_bytes, None)
+                        self._sent_at[self.sent] = time.monotonic()
+                        self._sent_at.pop(self.sent - 4, None)
+                        max_pace = 0.25 if floor_active else 0.012
+                        self._pacing = min(max_pace, len(packet) / max(1, budget)) if h264_bytes else 0.0
+                        return packet
+                except DesktopUnavailable:
+                    self._h264_force_key = True
+                    self.session.set_unavailable(True)
+                    self.sent += 1
+                    iv = self.sent.to_bytes(12, "big")
+                    info = {**self.session.sample(), "image": self._image, "inline_ack": True,
+                            "partial": True, "atlas": True, "profile": profile,
+                            **({"floor": True} if floor_active else {})}
+                    meta = json.dumps(info, ensure_ascii=False, separators=(",", ":")).encode()
+                    packet = iv + self.video.encrypt(iv, meta + b"\n", None)
+                    self._sent_at[self.sent] = time.monotonic()
+                    self._pacing = 0.6
+                    return packet
+                except asyncio.CancelledError:
+                    if self.session.closed.is_set():
+                        raise PermissionError from None
+                    raise
+                except Exception:
+                    # Seamless automatic fallback to JPEG tiles if hardware H.264 fails mid-stream
+                    self._h264_requested = False
+                    self.close()
+
             try:
                 refresh = self.last_frame >= self._refresh
                 # Only an ordered WS decoder can use the preceding in-flight
@@ -351,9 +490,10 @@ class DesktopStream:
             large = 0
             while self.active() and not self.poll:
                 # Never queue duplicate full screenshots behind a slow
-                # download, while letting pipelined WS sessions overlap 2 delta/medium frames.
+                # download, while letting pipelined WS sessions overlap 2-3 delta/H.264 frames.
                 pending = self._image > self.ack and not self._pipeline
-                if pending or large > self.ack or self.sent - self.ack >= 2:
+                max_inflight = 3 if (self._h264_requested and is_h264_ready()) else 2
+                if pending or large > self.ack or self.sent - self.ack >= max_inflight:
                     self._ack_changed.clear()
                     try:
                         await asyncio.wait_for(self._ack_changed.wait(), timeout=1)
@@ -375,3 +515,4 @@ class DesktopStream:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            self.close()

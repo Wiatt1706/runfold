@@ -13,7 +13,7 @@ export const destinations = {
   editor: { label: t('流程工坊', 'Workflow editor'), icon: Workflow, desc: t('查看与精细编辑步骤流程', 'Inspect and edit workflow steps') },
   approvals: { label: t('人工审批', 'Approvals'), icon: Bell, desc: t('待确认审批、人工协助与远程接管', 'Pending approvals and remote takeover') },
   pools: { label: t('数据池', 'Data pools'), icon: Database, desc: t('批量数据与多维表格', 'Manage workflow input tables') },
-  devices: { label: t('中控画布', 'Control Canvas'), icon: LayoutGrid, desc: t('多设备实时中控画布与远程操控', 'Real-time multi-device control canvas') },
+  devices: { label: t('设备中控', 'Device Console'), icon: LayoutGrid, desc: t('多设备分组监控与远程操控工作台', 'Multi-device control console and remote operations') },
   scheduler: { label: t('定时任务', 'Schedules'), icon: CalendarClock, desc: t('自动运行计划与触发记录', 'Manage scheduled runs') },
   runs: { label: t('运行记录', 'Run history'), icon: History, desc: t('执行历史、队列与日志', 'Inspect queue, errors and logs') },
   lab: { label: t('拾取工具', 'Inspector'), icon: ScanEye, desc: t('屏幕取点、控件定位和浏览器调试', 'Inspect controls, images, OCR and the browser') },
@@ -71,6 +71,7 @@ type Props = {
   layout: ReturnType<typeof useNavigation>
   active: StudioTab
   onSelect: (id: StudioTab) => void
+  onPrefetch?: (id: StudioTab | 'settings') => void
   onInspect?: () => void
   onSettings: () => void
   pending: number
@@ -78,7 +79,7 @@ type Props = {
   update: boolean
 }
 
-export function StudioNavigation({ layout, active, onSelect, onInspect, onSettings, pending, running, update }: Props) {
+export function StudioNavigation({ layout, active, onSelect, onPrefetch, onInspect, onSettings, pending, running, update }: Props) {
   const counts: Partial<Record<StudioTab, number>> = { approvals: pending, runs: running }
   const [toolsOpen, setToolsOpen] = useState(() => {
     try { return localStorage.getItem('af.nav.tools') === 'open' } catch { return false }
@@ -100,6 +101,8 @@ export function StudioNavigation({ layout, active, onSelect, onInspect, onSettin
         <Tooltip key={id}>
           <TooltipTrigger asChild>
             <button type="button" className="studio-link" aria-label={name} aria-current={active === id ? 'page' : undefined}
+              onMouseEnter={() => onPrefetch?.(id)}
+              onFocus={() => onPrefetch?.(id)}
               onClick={() => {
                 close()
                 if (id === 'settings') onSettings()

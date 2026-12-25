@@ -1,15 +1,12 @@
 import {
   FolderMinus,
   FolderPlus,
-  LayoutGrid,
   Maximize2,
   Play,
   Plus,
   Power,
-  Redo2,
   RefreshCw,
   Trash2,
-  Undo2,
   Zap,
 } from 'lucide-react'
 import { t } from '../../locale'
@@ -27,11 +24,8 @@ interface CanvasContextMenuProps {
   selectedIds: Set<string>
   startedIds: Set<string>
   autoStartIds: Set<string>
-  canUndo: boolean
-  canRedo: boolean
   onClose: () => void
   onCreateGroup: () => void
-  onTidySelected: (ids: Set<string>) => void
   onUngroupPeers: (ids: Set<string>) => void
   onStartPeers: (ids: string[]) => void
   onStopPeers: (ids: string[]) => void
@@ -41,10 +35,6 @@ interface CanvasContextMenuProps {
   onExpandPeer: (peer: RemotePeer) => void
   onReconnectPeer: (peer: RemotePeer) => void
   onAddDevice: () => void
-  onTidyAll: () => void
-  onFitAll: () => void
-  onUndo: () => void
-  onRedo: () => void
 }
 
 export function CanvasContextMenu({
@@ -52,11 +42,8 @@ export function CanvasContextMenu({
   selectedIds,
   startedIds,
   autoStartIds,
-  canUndo,
-  canRedo,
   onClose,
   onCreateGroup,
-  onTidySelected,
   onUngroupPeers,
   onStartPeers,
   onStopPeers,
@@ -66,10 +53,6 @@ export function CanvasContextMenu({
   onExpandPeer,
   onReconnectPeer,
   onAddDevice,
-  onTidyAll,
-  onFitAll,
-  onUndo,
-  onRedo,
 }: CanvasContextMenuProps) {
   return (
     <div
@@ -84,10 +67,6 @@ export function CanvasContextMenu({
             <FolderPlus size={14} />
             <span>{t(`将所选 ${selectedIds.size} 台编为分组`, `Group ${selectedIds.size} selected`)}</span>
           </button>
-          <button type="button" role="menuitem" onClick={() => { onTidySelected(selectedIds); onClose() }}>
-            <LayoutGrid size={14} />
-            <span>{t('整齐排列所选设备', 'Tidy selected devices')}</span>
-          </button>
           <button type="button" role="menuitem" onClick={() => { onUngroupPeers(selectedIds); onClose() }}>
             <FolderMinus size={14} />
             <span>{t('批量移出分组', 'Ungroup selected')}</span>
@@ -99,7 +78,7 @@ export function CanvasContextMenu({
           </button>
           <button type="button" role="menuitem" onClick={() => { onStopPeers(Array.from(selectedIds)); onClose() }}>
             <Power size={14} />
-            <span>{t('批量关闭连接', 'Stop all selected')}</span>
+            <span>{t('批量断开连接', 'Stop all selected')}</span>
           </button>
           <button type="button" role="menuitem" onClick={() => { onToggleAutoStart(Array.from(selectedIds)); onClose() }}>
             <Zap size={14} />
@@ -144,7 +123,7 @@ export function CanvasContextMenu({
           )}
           <button type="button" role="menuitem" onClick={() => { onExpandPeer(menu.peer!); onClose() }}>
             <Maximize2 size={14} />
-            <span>{t('放大专注操控', 'Focus remote control')}</span>
+            <span>{t('进入专注远控', 'Focus remote control')}</span>
           </button>
           <button type="button" role="menuitem" onClick={() => { onReconnectPeer(menu.peer!); onClose() }}>
             <RefreshCw size={14} />
@@ -157,29 +136,10 @@ export function CanvasContextMenu({
           </button>
         </>
       ) : (
-        <>
-          <button type="button" role="menuitem" onClick={() => { onClose(); onAddDevice() }}>
-            <Plus size={14} />
-            <span>{t('连接并添加设备', 'Connect & add device')}</span>
-          </button>
-          <button type="button" role="menuitem" onClick={() => { onTidyAll(); onClose() }}>
-            <LayoutGrid size={14} />
-            <span>{t('整理全部画布排布', 'Auto-tidy all')}</span>
-          </button>
-          <button type="button" role="menuitem" onClick={() => { onFitAll(); onClose() }}>
-            <Maximize2 size={14} />
-            <span>{t('适应全部设备', 'Fit all devices')}</span>
-          </button>
-          <div className="cc-ctx-sep" />
-          <button type="button" role="menuitem" disabled={!canUndo} onClick={() => { onUndo(); onClose() }}>
-            <Undo2 size={14} />
-            <span>{t('撤销 (Ctrl+Z)', 'Undo (Ctrl+Z)')}</span>
-          </button>
-          <button type="button" role="menuitem" disabled={!canRedo} onClick={() => { onRedo(); onClose() }}>
-            <Redo2 size={14} />
-            <span>{t('重做 (Ctrl+Shift+Z)', 'Redo (Ctrl+Shift+Z)')}</span>
-          </button>
-        </>
+        <button type="button" role="menuitem" onClick={() => { onClose(); onAddDevice() }}>
+          <Plus size={14} />
+          <span>{t('连接并添加设备', 'Connect & add device')}</span>
+        </button>
       )}
     </div>
   )

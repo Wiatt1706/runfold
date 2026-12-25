@@ -340,8 +340,9 @@ def main_hud_light(workflow_name: str, api_base: str, run_id: str) -> None:
                     ).pack(side="right", padx=(px(6), 0))
 
         def _render_remote_hud() -> None:
-            cnt = max(1, int(remote_state["count"]))
-            count_lbl.configure(text=f"{cnt} 台远端接入")
+            devs = remote_state["devices"] or []
+            cnt = len(devs) if isinstance(devs, list) else max(0, int(remote_state["count"]))
+            count_lbl.configure(text=f"{cnt} 台远端接入" if cnt > 0 else "无远端接入")
             drawer_title.configure(text=f"正在连接本机（主屏幕）· {cnt} 台")
             chev_lbl.configure(text="▴" if remote_state["expanded"] else "▾")
             _render_dots()

@@ -1,12 +1,13 @@
 import { getStoredPin, resolveApiBase } from './connection'
 import {
   buildPollAckFields,
-  decodeEncryptedFramePacket,
   deriveAesGcmKeyFromSign,
   drawTiles,
   encryptInputBatch,
   validTiles,
 } from './remoteTransport'
+import { createSessionFrameDecoder } from './remote/frameDecoder'
+import { supportsWebCodecsH264, WebCodecsH264Decoder } from './remote/h264Decoder'
 import type { RemoteCursorInfo } from '../types'
 
 export { drawTiles }
@@ -22,6 +23,7 @@ export type DesktopSample = {
   x?:number; y?:number; local_pointer?:boolean; pointer_seq?:number
   image?:number; inline_ack?:boolean; profile?:'clear'|'balanced'|'economy'|'preview'|'thumb'|'micro'
   partial?:boolean; base?:number; patch?:[number,number]; atlas?:boolean; tiles?:number[]
+  codec?:'h264'; avc?:string; keyframe?:boolean; w?:number; h?:number; enc?:string
   frame_ms?:number; local_busy?:boolean; text_ack?:{seq:number;status:string}
   unavailable?:boolean; floor?:boolean
   clipboard_version?:number; clipboard_self?:boolean
@@ -31,18 +33,48 @@ export type DesktopSample = {
   clipboard_result?:{seq:number;status:string;text?:string}
 }
 type Ack={frame:number;tick:number;profile:string;idle:boolean;partial:boolean;local_pointer:boolean;atlas?:boolean}
-type Message=Partial<Ack>&{op:string;reuse?:boolean;auto?:boolean;pipeline?:boolean}
+type Message=Partial<Ack>&{op:string;reuse?:boolean;auto?:boolean;pipeline?:boolean;h264?:boolean;keyframe?:boolean}
 type Receive=(bitmap:ImageBitmap|null,data:DesktopSample,network:string,bytes:number)=>void
 type Fail=(message:string,recover?:boolean)=>void
 type Sign=(...parts:string[])=>Promise<string>
 // Authenticated binary frames use a distinct key for each direction. Counters
 // never reset when a proxy drops the WebSocket and the session resumes on HTTP.
 export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
-  const [video,input]=await Promise.all([
+  const [videoRawHex,video,input,h264Ok]=await Promise.all([
+    sign('frames'),
     deriveAesGcmKeyFromSign(sign,'frames','decrypt'),
     deriveAesGcmKeyFromSign(sign,'inputs','encrypt'),
+    supportsWebCodecsH264(),
   ])
   signal.throwIfAborted()
+  const decoder = createSessionFrameDecoder(videoRawHex, video)
+  let h264Enabled = h264Ok
+  let needKeyframe = false
+  let pendingH264Meta: { meta: DesktopSample; encTag: string } | null = null
+  const h264Decoder = h264Ok
+    ? new WebCodecsH264Decoder({
+        onFrame(vf) {
+          if (closed || polling) return
+          const w = vf.displayWidth || vf.codedWidth || width
+          const h = vf.displayHeight || vf.codedHeight || height
+          if (w && h) { width = w; height = h }
+          const snap = pendingH264Meta
+          if (!snap) return
+          const cloned = vf.clone()
+          void createImageBitmap(cloned).then((bmp) => {
+            try {
+              if (!closed && !polling) {
+                render(bmp, { ...snap.meta, patch: undefined, tiles: undefined }, snap.encTag, bytes)
+              }
+            } finally {
+              bmp.close()
+            }
+          }).catch(() => {}).finally(() => cloned.close())
+        },
+        onNeedKeyframe() { needKeyframe = true },
+        onFallbackToJpeg() { h264Enabled = false },
+      })
+    : null
   const base=new URL(resolveApiBase()+'/api/remote/',location.href)
   const pin=getStoredPin()
   let ws:WebSocket|undefined
@@ -60,6 +92,8 @@ export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
     clearTimeout(timeout)
     clearTimeout(retry)
     queue=[]
+    decoder.dispose()
+    h264Decoder?.close()
     ws?.close()
   }
   const discard=()=>{queue=[];heartbeat=latestAck=undefined}
@@ -92,28 +126,52 @@ export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
   async function display(raw:ArrayBuffer,socket=false){
     if(closed||(socket&&polling))return
     bytes+=raw.byteLength
-    const decoded=await decodeEncryptedFramePacket(raw,video,received)
+    const decoded=await decoder.decode(raw,received,lastImage)
     if(!decoded)return
-    const {frameNo:frame,meta,jpegBytes:jpg}=decoded
-    if(meta.unavailable){
-      if(closed||(socket&&polling)||frame<=received)return
-      received=frame
-      lastImage=0
-      lastDisplay=healthySince=0
-      inlineAck=!!meta.inline_ack
-      render(null,meta,'等待电脑桌面',bytes)
-      return
-    }
-    // An authenticated no-change packet only validates the exact image
-    // already drawn. Missing or out-of-order canvases must stay stale.
-    const delta=meta.patch||meta.tiles
-    if(!jpg.byteLength&&(!lastImage||lastImage!==meta.image||delta))return
-    if(delta&&(!lastImage||meta.base!==lastImage))return
-    const image=jpg.byteLength?await createImageBitmap(new Blob([jpg],{type:'image/jpeg'})):null
+    const {frameNo:frame,meta,bitmap:image,h264Buf,skipBitmap}=decoded
     try{
+      if(meta.unavailable){
+        if(closed||(socket&&polling)||frame<=received)return
+        received=frame
+        lastImage=0
+        lastDisplay=healthySince=0
+        inlineAck=!!meta.inline_ack
+        render(null,meta,'等待电脑桌面',bytes)
+        return
+      }
+      if(meta.codec==='h264'){
+        if(closed||(socket&&polling)||frame<=received)return
+        inlineAck=!!meta.inline_ack
+        partial=!!meta.partial
+        atlas=partial&&!!meta.atlas
+        received=frame
+        if(meta.w&&meta.h){width=meta.w;height=meta.h}
+        if(h264Buf&&h264Buf.byteLength){
+          lastImage=meta.image||frame
+          count++
+          const now=performance.now()
+          const elapsed=now-measured
+          lastDisplay=now
+          if(elapsed>=1500){
+            fps=Math.round(1000*count/elapsed)
+            measured=now
+            count=0
+          }
+          const encSuffix = meta.enc ? `(${meta.enc.toUpperCase()})` : ''
+          const tag = meta.floor ? ' · 省流保底' : ''
+          const encTag = `WS·H264${encSuffix} · ${width}×${height}${fps ? ' · ' + fps + ' fps' : ''}${tag}`
+          pendingH264Meta = { meta, encTag }
+          h264Decoder?.decode(new Uint8Array(h264Buf), { avc: meta.avc, keyframe: meta.keyframe, w: meta.w, h: meta.h })
+        }else{
+          const tag = meta.floor ? ' · 省流保底' : ''
+          render(null, meta, `WS·H264 · ${width}×${height}${fps ? ' · ' + fps + ' fps' : ''}${tag}`, bytes)
+        }
+        return
+      }
+      if(skipBitmap)return
       if(closed||(socket&&polling)||frame<=received)return
-      // Decrypt and decode are asynchronous. Re-check the exact base at
-      // presentation time, including after a WebSocket-to-HTTP switch.
+      // Decrypt and decode ran off-main-thread in Web Worker. Re-check exact base
+      // at presentation time, including after a WebSocket-to-HTTP switch.
       if(meta.tiles){
         if(!image||meta.patch||!meta.image||meta.base!==lastImage||!validTiles(image,meta.tiles,width,height))return
       }else if(meta.patch){
@@ -232,6 +290,11 @@ export async function desktopStream(nonce:string,sign:Sign,signal:AbortSignal) {
       message.partial=partial
       message.atlas=atlas
       message.pipeline=!polling
+      if(!polling && h264Enabled) message.h264 = true
+      if(!polling && needKeyframe){
+        message.keyframe = true
+        needKeyframe = false
+      }
       message.profile=message.auto?profile:message.profile||'balanced'
       if(idle!==!!message.idle){
         idle=!!message.idle

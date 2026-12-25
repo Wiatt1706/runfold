@@ -31,8 +31,9 @@ class PeerTrustAndCursorTests(unittest.TestCase):
         acc = DesktopAccess(store_path)
 
         # 1. Permanent desktop peer with custom logo/color & view-only control=False
+        perm_client = "a" * 64
         p1 = acc.request_pair(
-            "desktop-alpha", "设计主机",
+            perm_client, "设计主机",
             device_kind="desktop", logo="spark", color="#e11d48", want_permanent=True,
         )
         self.assertEqual(p1["status"], "pending")
@@ -65,6 +66,13 @@ class PeerTrustAndCursorTests(unittest.TestCase):
         self.assertFalse(reloaded.valid(res2["key"]))  # session grant does NOT survive restart
         self.assertTrue(reloaded.valid(res3["key"]))   # unexpired timed grant survives restart
 
+        # Silent cryptographic re-authorization after update: same 64-char client auto-approves with zero duplicate!
+        reauth = reloaded.request_pair(perm_client, "设计主机", device_kind="desktop", logo="spark", color="#e11d48")
+        self.assertEqual(reauth["status"], "approved")
+        self.assertEqual(reauth["binding"], res1["binding"])
+        self.assertEqual(reauth["key"], res1["key"])
+        self.assertEqual(len(reloaded.list_devices()), 2)  # p1 + p3 only, zero duplicate!
+
         dev1 = reloaded.device_for_binding(res1["binding"])
         self.assertIsNotNone(dev1)
         self.assertEqual(dev1["device_kind"], "desktop")
@@ -79,15 +87,21 @@ class PeerTrustAndCursorTests(unittest.TestCase):
         self.assertTrue(dev1_after["keyboard"])
 
         # Single-device revoke kicks ONLY target device's active session while keeping other devices alive
-        s1 = Mock(key=res1["key"], nonce="n1", session_id="s1")
-        s3 = Mock(key=res3["key"], nonce="n3", session_id="s3")
+        s1 = Mock(key=res1["key"], binding=res1["binding"], nonce="n1", session_id="s1", closed=Mock(is_set=lambda: False))
+        s1_closed = Mock(key=res1["key"], binding=res1["binding"], nonce="n1c", session_id="s1c", closed=Mock(is_set=lambda: True))
+        s3 = Mock(key=res3["key"], binding=res3["binding"], nonce="n3", session_id="s3", closed=Mock(is_set=lambda: False))
         reloaded.add_session("n1", s1)
+        reloaded.add_session("n1c", s1_closed)
         reloaded.add_session("n3", s3)
+        # active_connections must ignore closed sessions and deduplicate by binding
+        self.assertEqual(len(reloaded.active_connections()), 2)
         self.assertTrue(reloaded.revoke_device(res1["binding"]))
         s1.end.assert_called_once()
         s3.end.assert_not_called()
         self.assertFalse(reloaded.valid(res1["key"]))
         self.assertTrue(reloaded.valid(res3["key"]))
+        # Once revoked, silent re-auth is rejected and falls back to pending manual approval
+        self.assertEqual(reloaded.request_pair(perm_client, "设计主机")["status"], "pending")
 
     def test_multiplayer_cursors_and_per_session_control_enforcement(self):
         from app.core import remote_media as media
@@ -388,6 +402,39 @@ class FleetStorageAndRelayResolutionTests(unittest.TestCase):
             self.assertEqual(after_del["peers"][0]["group_id"], "")
             self.assertEqual(p_mob["device_kind"], "mobile")
 
+            # Reconnecting the same device via a different URL (e.g. relay vs LAN) deduplicates by connect_code!
+            p_pc_relay = client.post("/api/peers", headers=local_headers, json={
+                "name": "主控 PC-01",
+                "base_url": "https://relay.example/d/pc_office01",
+                "device_kind": "desktop",
+                "connect_code": "482917305",
+                "binding": "b" * 32,
+                "device_key": "f" * 64,
+            }).json()
+            self.assertEqual(p_pc_relay["id"], p_pc["id"])
+            self.assertEqual(len(client.get("/api/peers/canvas", headers=local_headers).json()["peers"]), 2)
+            # Restore LAN URL for history assertion below
+            client.post("/api/peers", headers=local_headers, json={
+                "id": p_pc["id"],
+                "name": "主控 PC-01",
+                "base_url": "http://192.168.1.50:18765",
+                "device_kind": "desktop",
+                "connect_code": "482917305",
+            })
+
+            # Connection history persists even after removing a peer from the canvas
+            hist = client.get("/api/peers/history", headers=local_headers).json()["items"]
+            self.assertGreaterEqual(len(hist), 2)
+            self.assertEqual(client.delete(f"/api/peers/{p_pc['id']}", headers=local_headers).status_code, 200)
+            hist_after_del = client.get("/api/peers/history", headers=local_headers).json()["items"]
+            pc_hist = next(h for h in hist_after_del if h["base_url"] == "http://192.168.1.50:18765")
+            self.assertEqual(pc_hist["name"], "主控 PC-01")
+            self.assertEqual(pc_hist["connect_code"], "482917305")
+            # Deleting a single history entry and clearing the rest works
+            self.assertEqual(client.delete(f"/api/peers/history/{pc_hist['id']}", headers=local_headers).status_code, 200)
+            self.assertEqual(client.delete("/api/peers/history", headers=local_headers).status_code, 200)
+            self.assertEqual(len(client.get("/api/peers/history", headers=local_headers).json()["items"]), 0)
+
     def test_cloud_relay_sunlogin_code_resolution_for_pc_and_mobile(self):
         path = Path(__file__).resolve().parent.parent / "cloud-relay" / "server.py"
         with patch.dict(os.environ, {"AUTOFORGE_RELAY_SECRET": "mesh-secret", "RUNFOLD_ADMIN_SECRET": "mesh-admin"}):
@@ -420,6 +467,41 @@ class FleetStorageAndRelayResolutionTests(unittest.TestCase):
 
                 # Once disconnected, code resolution cleanly returns 404
                 self.assertEqual(client.get("/api/resolve/482917305").status_code, 404)
+
+    def test_h264_encoder_annex_b_and_stream_negotiation(self):
+        from app.core.h264_encoder import RealtimeH264Encoder, extract_avc_codec_string
+
+        enc = RealtimeH264Encoder()
+        try:
+            img = np.zeros((360, 640, 3), dtype=np.uint8)
+            img[:, :, 2] = 140
+            r1 = enc.encode(img, bitrate=1_500_000, fps=30, force_keyframe=True)
+            self.assertIsNotNone(r1)
+            raw1, key1, avc1, w1, h1 = r1
+            self.assertTrue(key1)
+            self.assertEqual((w1, h1), (640, 360))
+            self.assertTrue(avc1.startswith("avc1."))
+            self.assertEqual(extract_avc_codec_string(raw1), avc1)
+            self.assertGreater(len(raw1), 32)
+
+            # Second frame with small motion -> delta P-frame
+            img[40:120, 80:200] = [255, 255, 255]
+            r2 = enc.encode(img, bitrate=1_500_000, fps=30, force_keyframe=False)
+            self.assertIsNotNone(r2)
+            raw2, key2, _avc2, w2, h2 = r2
+            self.assertFalse(key2)
+            self.assertEqual((w2, h2), (640, 360))
+            self.assertGreater(len(raw2), 0)
+
+            # Resolution change automatically forces a fresh keyframe
+            img2 = np.zeros((720, 1280, 3), dtype=np.uint8)
+            r3 = enc.encode(img2, bitrate=2_400_000, fps=45, force_keyframe=False)
+            self.assertIsNotNone(r3)
+            _raw3, key3, _avc3, w3, h3 = r3
+            self.assertTrue(key3)
+            self.assertEqual((w3, h3), (1280, 720))
+        finally:
+            enc.close()
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import logging
 import re
 import secrets
@@ -14,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSoc
 from pydantic import BaseModel, Field
 
 from app.api.local import local_only, same_origin_headers
-from app.config import SERVER_PORT
+from app.config import SECRET_KEY_PATH, SERVER_PORT
 from app.core.relay_client import _ws_to_http_base, ensure_device_identity, normalize_relay_url, relay_client, relay_endpoint
 from app.core.remote import access
 from app.database import db
@@ -37,10 +38,24 @@ def _local_identity() -> dict[str, Any]:
     }
 
 
-def _client_id_for_target(base_url: str) -> str:
-    """Deterministic per-target client identity derived from this PC's persistent device_id."""
+def _client_id_for_target(base_url: str = "") -> str:
+    """Stable, unguessable 256-bit per-target client identity derived from this PC's local vault key.
+
+    Scoped per target host/device_id so two targets never share the same client secret,
+    yet invariant across port shifts and software updates.
+    """
     dev_id, _ = ensure_device_identity()
-    return hashlib.sha256(f"{dev_id}::{base_url.rstrip('/')}".encode("utf-8")).hexdigest()
+    clean = (base_url or "").strip().rstrip("/")
+    parsed = urlsplit(clean)
+    if "/d/" in parsed.path:
+        scope = "relay:" + parsed.path.split("/d/", 1)[1].split("/", 1)[0]
+    else:
+        scope = "host:" + (parsed.hostname or clean or "local").lower()
+    try:
+        secret_bytes = SECRET_KEY_PATH.read_bytes() if SECRET_KEY_PATH.exists() else dev_id.encode("utf-8")
+    except OSError:
+        secret_bytes = dev_id.encode("utf-8")
+    return hmac.new(secret_bytes, f"runfold-peer-client::{dev_id}::{scope}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _normalize_target_input(raw: str) -> tuple[str, str, str]:
@@ -163,6 +178,24 @@ def get_canvas():
         "inbound": access.status(),
         "relay": relay_client.status(),
     }
+
+
+@router.get("/history", dependencies=[Depends(local_only)])
+def list_peer_history(limit: int = 20):
+    return {"items": db.list_peer_history(limit=limit)}
+
+
+@router.delete("/history", dependencies=[Depends(local_only)])
+def clear_peer_history():
+    deleted = db.clear_peer_history()
+    return {"ok": True, "deleted": deleted}
+
+
+@router.delete("/history/{history_id}", dependencies=[Depends(local_only)])
+def delete_peer_history(history_id: str):
+    if not db.delete_peer_history(history_id):
+        raise HTTPException(404, "未找到该历史连接记录")
+    return {"ok": True}
 
 
 class PeerUpsertReq(BaseModel):

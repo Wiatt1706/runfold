@@ -424,10 +424,10 @@ export const FocusedRemoteStage: React.FC<Props> = ({
             type="button"
             className="cc-focus-back"
             onClick={onExit}
-            aria-label={t('返回中控画布', 'Back to control canvas')}
+            aria-label={t('返回设备中控', 'Back to device console')}
           >
             <ArrowLeft size={15} />
-            <span>{t('返回画布', 'Back to canvas')}</span>
+            <span>{t('返回中控', 'Back')}</span>
           </button>
 
           <span className="h-4 w-px bg-slate-200" />
@@ -442,13 +442,8 @@ export const FocusedRemoteStage: React.FC<Props> = ({
                 </span>
               )}
               {!controlAllowed && (
-                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
+                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium shrink-0 whitespace-nowrap">
                   <Eye size={10} />{t('仅观看', 'View only')}
-                </span>
-              )}
-              {isLive && telemetry?.localBusy && (
-                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
-                  <Hand size={10} />{t('本机优先', 'Local priority')}
                 </span>
               )}
               {isLive && !telemetry?.localBusy && heldByOther && (
@@ -479,7 +474,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
             </div>
             <div className="cc-focus-sub text-[10.5px] font-mono truncate">
               {isLive
-                ? `${telemetry?.transport === 'webrtc' ? 'WebRTC' : telemetry?.transport === 'http' ? 'HTTP' : 'WS'} · ${telemetry?.width || 0}×${telemetry?.height || 0} · ${telemetry?.fps || 0} fps${typeof telemetry?.rttMs === 'number' ? ` · ${telemetry.rttMs}ms` : ''} · ${fmtBitrate(telemetry?.bytesPerSec || 0)}`
+                ? `${telemetry?.transport === 'webrtc' ? 'WebRTC' : telemetry?.transport === 'http' ? (telemetry?.codec === 'h264' ? `HTTP·H264${telemetry.encoder ? `(${telemetry.encoder.toUpperCase()})` : ''}` : 'HTTP') : telemetry?.codec === 'h264' ? `WS·H264${telemetry.encoder ? `(${telemetry.encoder.toUpperCase()})` : ''}` : 'WS'} · ${telemetry?.width || 0}×${telemetry?.height || 0} · ${telemetry?.fps || 0} fps${typeof telemetry?.rttMs === 'number' ? ` · ${telemetry.rttMs}ms` : ''} · ${fmtBitrate(telemetry?.bytesPerSec || 0)}`
                 : status === 'idle'
                   ? t('已就绪 · 点击启动连接', 'Ready · click Start to connect')
                   : status === 'unpaired'
@@ -611,6 +606,14 @@ export const FocusedRemoteStage: React.FC<Props> = ({
 
       {/* Main Light Studio Viewport Canvas */}
       <div ref={stageBoxRef} className="cc-focus-viewport">
+        <div
+          className="cc-focus-local-pill"
+          data-visible={Boolean(isLive && telemetry?.localBusy)}
+          aria-live="polite"
+        >
+          <Hand size={12} />
+          <span>{t('本机操作优先，已暂停远端输入', 'Local input active — remote paused')}</span>
+        </div>
         <div className="cc-focus-canvas-wrap" data-mobile={isMobile} data-live={isLive}>
           <video
             ref={videoRef}

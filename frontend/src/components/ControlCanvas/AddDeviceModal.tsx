@@ -1,27 +1,54 @@
 import * as Dialog from '@radix-ui/react-dialog'
-import React, { useEffect, useRef, useState } from 'react'
-import { ChevronDown, Laptop, Link2, LoaderCircle, Plus, ShieldCheck, X } from 'lucide-react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { Clock, Laptop, Link2, LoaderCircle, Monitor, Plus, Smartphone, Trash2, X } from 'lucide-react'
 import { peersApi } from '../../api/peers'
 import { SimpleSelect } from '../ui/select'
-import type { CanvasGroup, RemotePeer } from '../../types'
+import { DeviceIdentityBadge } from '../ui/DeviceIdentityMark'
+import type { CanvasGroup, PeerHistoryItem, RemotePeer } from '../../types'
 import { t } from '../../locale'
 
 interface Props {
   open: boolean
   initialPeer?: RemotePeer
+  existingPeers?: RemotePeer[]
   groups: CanvasGroup[]
   onClose: () => void
   onAdded: (peer: RemotePeer) => void
   onNotify: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void
 }
 
-export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onClose, onAdded, onNotify }) => {
+function formatConnectCode(code: string): string {
+  const digits = code.replace(/\D+/g, '')
+  if (digits.length === 9) {
+    return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`
+  }
+  return code
+}
+
+function formatShortAddress(item: PeerHistoryItem): string {
+  if (item.connect_code) return formatConnectCode(item.connect_code)
+  try {
+    const u = new URL(item.base_url)
+    return u.pathname && u.pathname !== '/' ? `${u.host}${u.pathname}` : u.host
+  } catch {
+    return item.base_url
+  }
+}
+
+export const AddDeviceModal: React.FC<Props> = ({
+  open,
+  initialPeer,
+  existingPeers = [],
+  groups,
+  onClose,
+  onAdded,
+  onNotify,
+}) => {
   const [target, setTarget] = useState(initialPeer?.base_url || initialPeer?.connect_code || '')
   const [pin, setPin] = useState('')
   const [name, setName] = useState(initialPeer?.name || '')
   const [groupId, setGroupId] = useState(initialPeer?.group_id || '')
-  const [wantPermanent, setWantPermanent] = useState(true)
-  const [moreOpen, setMoreOpen] = useState(false)
+  const [history, setHistory] = useState<PeerHistoryItem[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [pending, setPending] = useState<{
@@ -34,14 +61,24 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
   } | null>(null)
   const pollRef = useRef<AbortController | null>(null)
 
+  const existingUrlSet = useMemo(
+    () => new Set(existingPeers.map((p) => p.base_url.replace(/\/+$/, ''))),
+    [existingPeers],
+  )
+  const groupIdSet = useMemo(() => new Set(groups.map((g) => g.id)), [groups])
+
   useEffect(() => {
     if (open) {
-      setTarget(initialPeer?.base_url || initialPeer?.connect_code || '')
+      setTarget(initialPeer?.connect_code || initialPeer?.base_url || '')
       setName(initialPeer?.name || '')
       setGroupId(initialPeer?.group_id || '')
-      setMoreOpen(Boolean(initialPeer?.name || initialPeer?.group_id))
       setPin('')
       setError('')
+      const ctrl = new AbortController()
+      void peersApi.listHistory(12, ctrl.signal)
+        .then((res) => setHistory(res.items || []))
+        .catch(() => {})
+      return () => ctrl.abort()
     } else {
       pollRef.current?.abort()
       setPending(null)
@@ -61,20 +98,23 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
     setBusy(false)
   }
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!target.trim() || busy) return
+  const startConnect = async (override?: { target: string; name: string; groupId: string; pin?: string }) => {
+    const useTarget = (override ? override.target : target).trim()
+    const useName = (override ? override.name : name).trim()
+    const useGroupId = override ? override.groupId : groupId
+    const usePin = (override?.pin !== undefined ? override.pin : pin).trim()
+    if (!useTarget || busy) return
+
     setBusy(true)
     setError('')
     const ctrl = new AbortController()
     pollRef.current = ctrl
     try {
       const res = await peersApi.initiatePair({
-        target: target.trim(),
-        pin: pin.trim(),
-        name: name.trim(),
-        group_id: groupId,
-        want_permanent: wantPermanent,
+        target: useTarget,
+        pin: usePin,
+        name: useName,
+        group_id: useGroupId,
       }, ctrl.signal)
       if (res.status === 'approved' && res.peer) {
         onAdded(res.peer)
@@ -83,7 +123,7 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
         return
       }
       if (res.status === 'pending' && res.pending_id && res.base_url) {
-        const resolvedName = res.resolved?.name || name.trim() || target.trim()
+        const resolvedName = res.resolved?.name || useName || useTarget
         const resolvedKind: 'desktop' | 'mobile' = res.resolved?.device_kind === 'mobile' ? 'mobile' : 'desktop'
         const resolvedCode = res.resolved?.connect_code || ''
         setPending({
@@ -104,7 +144,7 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
             name: resolvedName,
             device_kind: resolvedKind,
             connect_code: resolvedCode,
-            group_id: groupId,
+            group_id: useGroupId,
           }, ctrl.signal)
           if (polled.status === 'approved' && polled.peer) {
             onAdded(polled.peer)
@@ -144,6 +184,38 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
     }
   }
 
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    void startConnect()
+  }
+
+  const applyHistoryItem = (item: PeerHistoryItem, autoConnect = false) => {
+    const nextTarget = item.connect_code || item.base_url
+    const nextGroup = item.group_id && groupIdSet.has(item.group_id) ? item.group_id : ''
+    setTarget(nextTarget)
+    setName(item.name)
+    setGroupId(nextGroup)
+    setError('')
+    if (autoConnect) {
+      void startConnect({ target: nextTarget, name: item.name, groupId: nextGroup })
+    }
+  }
+
+  const removeHistoryItem = async (e: React.MouseEvent, id: string) => {
+    e.stopPropagation()
+    setHistory((prev) => prev.filter((item) => item.id !== id))
+    try {
+      await peersApi.deleteHistory(id)
+    } catch { /* ignore */ }
+  }
+
+  const clearAllHistory = async () => {
+    setHistory([])
+    try {
+      await peersApi.clearHistory()
+    } catch { /* ignore */ }
+  }
+
   const addLocal = async () => {
     if (busy) return
     setBusy(true)
@@ -151,7 +223,7 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
     try {
       const peer = await peersApi.addLocal()
       onAdded(peer)
-      onNotify(t('已将本机加入中控画布', 'Added this PC to Control Canvas'), 'success')
+      onNotify(t('已将本机加入设备中控', 'Added this PC to Device Console'), 'success')
       onClose()
     } catch (e: any) {
       setError(e?.message || t('添加本机失败', 'Failed to add local PC'))
@@ -171,7 +243,7 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
         <Dialog.Overlay className="fixed inset-0 z-[80] bg-slate-950/28 backdrop-blur-[6px] animate-in fade-in-0" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed z-[81] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(448px,calc(100%-24px))] rounded-[24px] bg-white/95 backdrop-blur-2xl border border-white/90 shadow-[0_28px_70px_-14px_rgba(15,23,42,0.24),0_0_0_0.5px_rgba(15,23,42,0.08)] overflow-hidden"
+          className="fixed z-[81] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(468px,calc(100%-24px))] max-h-[calc(100vh-32px)] overflow-y-auto rounded-[24px] bg-white/95 backdrop-blur-2xl border border-white/90 shadow-[0_28px_70px_-14px_rgba(15,23,42,0.24),0_0_0_0.5px_rgba(15,23,42,0.08)]"
         >
           {/* Minimal Apple Header */}
           <div className="flex items-start justify-between px-6 pt-6 pb-3">
@@ -184,7 +256,7 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
                   {t('连接设备', 'Connect Device')}
                 </Dialog.Title>
                 <p className="text-[12px] text-[#6e6e73] mt-0.5">
-                  {t('自动识别电脑与手机，输入识别码或地址即可直连', 'Auto-detects PC or phone — just enter an ID or address')}
+                  {t('自动识别电脑与手机，授权方式由被连接方确认', 'Auto-detects PC or phone — trust policy is set by the host')}
                 </p>
               </div>
             </div>
@@ -208,7 +280,7 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
                   {t('等待对方设备确认授权', 'Waiting for approval')}
                 </div>
                 <p className="text-[12px] text-[#6e6e73]">
-                  {t('请在对方设备的 Runfold 中核对以下 4 位码并点击同意', 'Verify this 4-digit code on the target device')}
+                  {t('请在对方设备的 Runfold 中核对以下 4 位码并选择授权方式', 'Verify this 4-digit code on the target device and approve')}
                 </p>
               </div>
               <div className="inline-flex items-center gap-2">
@@ -232,7 +304,7 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
               </div>
             </div>
           ) : (
-            <form onSubmit={handleSubmit} className="px-6 pt-2 pb-6 space-y-4">
+            <form onSubmit={handleSubmit} className="px-6 pt-2 pb-6 space-y-3.5">
               {/* Primary Hero Input */}
               <div className="space-y-1.5">
                 <label className="block text-[11.5px] font-medium text-[#6e6e73]">
@@ -241,101 +313,136 @@ export const AddDeviceModal: React.FC<Props> = ({ open, initialPeer, groups, onC
                 <input
                   autoFocus
                   required
-                  className="w-full h-12 px-4 rounded-2xl bg-[#f5f5f7] hover:bg-[#efeff2] focus:bg-white border border-transparent focus:border-[#0071e3]/40 focus:ring-4 focus:ring-[#0071e3]/10 outline-none font-mono text-[15px] font-medium tracking-[0.04em] text-[#1d1d1f] placeholder:text-[#98989d] placeholder:font-sans placeholder:text-[13px] placeholder:tracking-normal transition-all"
+                  className="w-full h-11 px-4 rounded-2xl bg-[#f5f5f7] hover:bg-[#efeff2] focus:bg-white border border-transparent focus:border-[#0071e3]/40 focus:ring-4 focus:ring-[#0071e3]/10 outline-none font-mono text-[15px] font-medium tracking-[0.04em] text-[#1d1d1f] placeholder:text-[#98989d] placeholder:font-sans placeholder:text-[13px] placeholder:tracking-normal transition-all"
                   value={target}
                   onChange={(e) => setTarget(e.target.value)}
                   placeholder={t('例如 482 917 305 或 192.168.1.50', 'e.g. 482 917 305 or 192.168.1.50')}
                 />
               </div>
 
-              {/* Clean Permanent Trust Switch Card */}
-              <label className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#f5f5f7]/90 hover:bg-[#efeff2] transition-colors cursor-pointer select-none">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className={`size-8 rounded-xl grid place-items-center shrink-0 transition-colors ${
-                    wantPermanent ? 'bg-emerald-500/12 text-emerald-600' : 'bg-slate-200/80 text-slate-400'
-                  }`}>
-                    <ShieldCheck size={16} />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-[#1d1d1f]">
-                      {t('长期免问信任', 'Permanent trust')}
-                    </div>
-                    <div className="text-[11px] text-[#6e6e73] truncate">
-                      {t('一次授权后直连免确认，对方可随时解除', 'Reconnect silently until revoked by host')}
-                    </div>
-                  </div>
-                </div>
-                <span className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors ${
-                  wantPermanent ? 'bg-[#34c759]' : 'bg-slate-300'
-                }`}>
+              {/* Frequently Used Fields: Remark Name & Verification Code */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[#6e6e73]">
+                    {t('备注名称', 'Display name')}
+                  </label>
                   <input
-                    type="checkbox"
-                    checked={wantPermanent}
-                    onChange={(e) => setWantPermanent(e.target.checked)}
-                    className="sr-only"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#f5f5f7] hover:bg-[#efeff2] focus:bg-white border border-transparent focus:border-[#0071e3]/40 focus:ring-4 focus:ring-[#0071e3]/10 outline-none text-[13px] text-[#1d1d1f] placeholder:text-[#98989d] transition-all"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder={t('如：设计主机 / 直播测试机', 'e.g. Workstation-01')}
                   />
-                  <span className={`inline-block size-5 rounded-full bg-white shadow-sm transition-transform ${
-                    wantPermanent ? 'translate-x-[18px]' : 'translate-x-[2px]'
-                  }`} />
-                </span>
-              </label>
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[#6e6e73]">
+                    {t('访问验证码', 'Access PIN')}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#f5f5f7] hover:bg-[#efeff2] focus:bg-white border border-transparent focus:border-[#0071e3]/40 focus:ring-4 focus:ring-[#0071e3]/10 outline-none font-mono text-[13px] text-[#1d1d1f] placeholder:text-[#98989d] placeholder:font-sans transition-all"
+                    value={pin}
+                    onChange={(e) => setPin(e.target.value)}
+                    placeholder={t('留空走对方弹窗确认', 'Optional PIN')}
+                  />
+                </div>
+              </div>
 
-              {/* Optional Collapsible Advanced Settings (Name, Group, PIN) */}
-              <div className="rounded-2xl border border-slate-200/70 bg-white overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setMoreOpen(v => !v)}
-                  className="w-full flex items-center justify-between px-4 py-2.5 text-[12px] font-medium text-[#6e6e73] hover:text-[#1d1d1f] transition-colors"
-                >
-                  <span>{t('更多选项（备注名、分组、验证码）', 'More options (name, group, PIN)')}</span>
-                  <ChevronDown size={14} className={`transition-transform duration-200 ${moreOpen ? 'rotate-180' : ''}`} />
-                </button>
-                {moreOpen && (
-                  <div className="px-4 pb-4 pt-1 space-y-3 border-t border-slate-100">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="space-y-1">
-                        <label className="block text-[11px] font-medium text-[#6e6e73]">
-                          {t('备注名称', 'Display name')}
-                        </label>
-                        <input
-                          className="w-full h-9 px-3 rounded-xl bg-[#f4f5f7] hover:bg-[#eceef2] focus:bg-white focus:ring-2 focus:ring-[#0071e3]/20 outline-none text-[12.5px] text-[#1d1d1f] placeholder:text-[#a1a1aa]"
-                          value={name}
-                          onChange={(e) => setName(e.target.value)}
-                          placeholder={t('如：设计主机 / 直播测试机', 'e.g. Workstation-01')}
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="block text-[11px] font-medium text-[#6e6e73]">
-                          {t('访问验证码', 'Access PIN')}
-                        </label>
-                        <input
-                          type="password"
-                          autoComplete="off"
-                          className="w-full h-9 px-3 rounded-xl bg-[#f4f5f7] hover:bg-[#eceef2] focus:bg-white focus:ring-2 focus:ring-[#0071e3]/20 outline-none font-mono text-[12.5px] text-[#1d1d1f] placeholder:text-[#a1a1aa] placeholder:font-sans"
-                          value={pin}
-                          onChange={(e) => setPin(e.target.value)}
-                          placeholder={t('留空走弹窗确认', 'Optional 6-digit PIN')}
-                        />
-                      </div>
-                    </div>
+              {groups.length > 0 && (
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[#6e6e73]">
+                    {t('归属分组', 'Group')}
+                  </label>
+                  <SimpleSelect
+                    ariaLabel={t('归属分组', 'Group')}
+                    value={groupId}
+                    onValueChange={setGroupId}
+                    options={groupOptions}
+                    placeholder={t('未分组（自由画布）', 'Ungrouped')}
+                  />
+                </div>
+              )}
 
-                    {groups.length > 0 && (
-                      <div className="space-y-1">
-                        <label className="block text-[11px] font-medium text-[#6e6e73]">
-                          {t('归属分组', 'Group')}
-                        </label>
-                        <SimpleSelect
-                          ariaLabel={t('归属分组', 'Group')}
-                          value={groupId}
-                          onValueChange={setGroupId}
-                          options={groupOptions}
-                          placeholder={t('未分组（自由画布）', 'Ungrouped')}
-                        />
-                      </div>
+              {/* Recent Connection History for Quick Reconnect */}
+              {history.length > 0 && (
+                <div className="rounded-2xl border border-slate-200/75 bg-[#f8f9fb]/80 overflow-hidden">
+                  <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200/60">
+                    <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#6e6e73]">
+                      <Clock size={12} />
+                      <span>{t('最近连接', 'Recent devices')}</span>
+                    </span>
+                    {history.length > 1 && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void clearAllHistory()}
+                        className="text-[11px] text-[#8e8e93] hover:text-red-600 transition-colors"
+                      >
+                        {t('清空记录', 'Clear')}
+                      </button>
                     )}
                   </div>
-                )}
-              </div>
+                  <div className="max-h-[168px] overflow-y-auto divide-y divide-slate-200/50">
+                    {history.map((item) => {
+                      const onCanvas = existingUrlSet.has(item.base_url.replace(/\/+$/, ''))
+                      return (
+                        <div
+                          key={item.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => applyHistoryItem(item, false)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              applyHistoryItem(item, false)
+                            }
+                          }}
+                          className="group flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/90 transition-colors cursor-pointer"
+                          title={t('点击填入表单，或点右侧快捷连接', 'Click to fill form, or use Quick Connect')}
+                        >
+                          <DeviceIdentityBadge logo={item.logo} color={item.color} size={22} />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              {item.device_kind === 'mobile'
+                                ? <Smartphone size={11} className="shrink-0 text-slate-400" />
+                                : <Monitor size={11} className="shrink-0 text-slate-400" />}
+                              <span className="text-[12.5px] font-medium text-[#1d1d1f] truncate">{item.name}</span>
+                              {onCanvas && (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 text-[10px] font-medium leading-none">
+                                  {t('已添加', 'Added')}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-[#8e8e93] truncate">
+                              {formatShortAddress(item)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              applyHistoryItem(item, true)
+                            }}
+                            className="h-7 px-2.5 rounded-full bg-[#0071e3]/10 hover:bg-[#0071e3] text-[#0071e3] hover:text-white text-[11.5px] font-medium transition-colors shrink-0 disabled:opacity-50"
+                          >
+                            {t('快捷连接', 'Connect')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            aria-label={t('删除记录', 'Remove record')}
+                            onClick={(e) => void removeHistoryItem(e, item.id)}
+                            className="size-6 rounded-full text-slate-400 hover:text-red-600 hover:bg-red-50 grid place-items-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all shrink-0"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
 
               {error && (
                 <div role="alert" className="rounded-xl bg-red-50/90 border border-red-200/80 px-3.5 py-2.5 text-[12px] text-red-700">

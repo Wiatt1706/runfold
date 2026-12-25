@@ -7,11 +7,25 @@ import { connectHostRelay, relayEndpoint, type HostRelayState } from './mobileHo
 const STORAGE_KEY = 'runfold_mobile_host_identity_v1'
 const TRUSTED_KEY = 'runfold_mobile_host_trusted_v1'
 
+interface NativeCaptureResult {
+  jpeg?: string
+  h264?: string
+  codec?: string
+  keyframe?: boolean
+  avc?: string
+  w?: number
+  h?: number
+  width?: number
+  height?: number
+  enc?: string
+  unchanged?: boolean
+}
+
 interface NativeScreenShare {
   start: (opts?: { control?: boolean }) => Promise<void>
   stop: () => Promise<void>
   status: () => Promise<{ sharing?: boolean; accessibility?: boolean; control?: boolean }>
-  capture: (opts: { edge: number; quality: number; session?: string; force?: boolean }) => Promise<{ jpeg?: string; width?: number; height?: number }>
+  capture: (opts: { edge: number; quality: number; session?: string; force?: boolean; codec?: string; bitrate?: number }) => Promise<NativeCaptureResult>
   session?: (opts: Record<string, any>) => Promise<any>
   settings?: () => Promise<void>
 }
@@ -174,6 +188,9 @@ export function useMobileHost() {
     videoKey: CryptoKey
     inputKey: CryptoKey
     sent: number
+    lastImage: number
+    lastCodec: 'h264' | 'jpeg'
+    lastEnc: string
     profile: string
     paused: boolean
     closed: boolean
@@ -322,7 +339,29 @@ export function useMobileHost() {
     setCaptureSource('app')
   }, [])
 
-  const renderMobileFrameJpeg = useCallback(async (maxEdge: number, quality: number, sessionId = '', force = false): Promise<Uint8Array> => {
+  const renderMobileFrame = useCallback(async (
+    maxEdge: number,
+    quality: number,
+    sessionId = '',
+    force = false,
+    wantH264 = false,
+    bitrate = 1_800_000,
+  ): Promise<{
+    bytes: Uint8Array
+    codec?: 'h264' | 'jpeg'
+    keyframe?: boolean
+    avc?: string
+    w?: number
+    h?: number
+    enc?: string
+    unchanged?: boolean
+  }> => {
+    const decodeB64 = (b64: string): Uint8Array => {
+      const bin = atob(b64)
+      const out = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+      return out
+    }
     const native = screenShareRef.current
     if (native && captureSourceRef.current === 'screen') {
       try {
@@ -331,12 +370,32 @@ export function useMobileHost() {
           quality: Math.round(quality * 100),
           session: sessionId,
           force,
+          codec: wantH264 ? 'h264' : '',
+          bitrate,
         })
-        if (!frame?.jpeg) return new Uint8Array(0)
-        const bin = atob(frame.jpeg)
-        const out = new Uint8Array(bin.length)
-        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-        return out
+        if (frame?.unchanged) {
+          return { bytes: new Uint8Array(0), unchanged: true }
+        }
+        if (frame?.codec === 'h264' && frame.h264) {
+          return {
+            bytes: decodeB64(frame.h264),
+            codec: 'h264',
+            keyframe: Boolean(frame.keyframe),
+            avc: frame.avc,
+            w: frame.w || frame.width,
+            h: frame.h || frame.height,
+            enc: frame.enc || 'mc',
+          }
+        }
+        if (frame?.jpeg) {
+          return {
+            bytes: decodeB64(frame.jpeg),
+            codec: 'jpeg',
+            w: frame.w || frame.width,
+            h: frame.h || frame.height,
+          }
+        }
+        return { bytes: new Uint8Array(0) }
       } catch {
         // The user may stop projection from the system notification.
         captureSourceRef.current = 'app'
@@ -385,8 +444,8 @@ export function useMobileHost() {
       }
     }
     const blob = await new Promise<Blob | null>(res => canvas.toBlob(res, 'image/jpeg', quality))
-    if (!blob) return new Uint8Array(0)
-    return new Uint8Array(await blob.arrayBuffer())
+    if (!blob) return { bytes: new Uint8Array(0), codec: 'jpeg' }
+    return { bytes: new Uint8Array(await blob.arrayBuffer()), codec: 'jpeg', w: canvas.width, h: canvas.height }
   }, [])
 
   const dispatchMobileInput = useCallback((op: string, data: Record<string, any>, sess: { peer: MobileTrustedPeer; nonce: string }) => {
@@ -408,7 +467,7 @@ export function useMobileHost() {
       syncCursors()
     }
     if (!sess.peer.control) return
-    if (['down', 'up', 'scroll', 'key', 'chord'].includes(op)) {
+    if (['down', 'move', 'up', 'scroll', 'key', 'chord'].includes(op)) {
       void callNativeSession({ nonce: sess.nonce, op: 'input', input: { ...data, op } })
     }
   }, [callNativeSession, syncCursors])
@@ -432,7 +491,8 @@ export function useMobileHost() {
 
     if (path === '/api/remote/pair-request' && method === 'POST') {
       const body = JSON.parse(dec.decode(rawBody) || '{}')
-      const binding = (await sha256Hex(String(body.client || randomHex(16)))).slice(0, 32)
+      const rawClient = String(body.client || '')
+      const binding = (await sha256Hex(rawClient || randomHex(16))).slice(0, 32)
       const label = String(body.label || '远程设备').slice(0, 40)
       const deviceKind = body.device_kind === 'desktop' ? 'desktop' : 'mobile'
       const logo = String(body.logo || 'fold').slice(0, 120)
@@ -445,6 +505,31 @@ export function useMobileHost() {
         device_logo: id.logo,
         device_color: id.color,
         device_kind: 'mobile',
+      }
+      if (!body.pin && rawClient.length >= 32) {
+        const existing = trustedRef.current.find(p => p.binding === binding && p.trust_mode === 'permanent' && p.key)
+        if (existing) {
+          const refreshed: MobileTrustedPeer = {
+            ...existing,
+            label: label || existing.label,
+            device_kind: deviceKind,
+            logo,
+            color,
+          }
+          setTrusted(prev => {
+            const next = [...prev.filter(p => p.binding !== binding), refreshed]
+            saveTrustedPeers(next)
+            return next
+          })
+          return jsonRes(200, {
+            status: 'approved',
+            binding,
+            key: refreshed.key,
+            pin: id.pin,
+            trust_mode: refreshed.trust_mode,
+            host: hostMeta,
+          })
+        }
       }
       if (body.pin) {
         if (String(body.pin).trim() !== id.pin) return jsonRes(403, { detail: '连接口令不正确，请核对手机验证码' })
@@ -533,7 +618,19 @@ export function useMobileHost() {
         deriveAesKey(matched.key, nonce, 'frames', 'encrypt'),
         deriveAesKey(matched.key, nonce, 'inputs', 'decrypt'),
       ])
-      const session = { nonce, peer: matched, videoKey, inputKey, sent: 0, profile: 'thumb', paused: false, closed: false }
+      const session = {
+        nonce,
+        peer: matched,
+        videoKey,
+        inputKey,
+        sent: 0,
+        lastImage: 0,
+        lastCodec: 'jpeg' as const,
+        lastEnc: '',
+        profile: 'thumb',
+        paused: false,
+        closed: false,
+      }
       sessionsRef.current.set(nonce, session)
       // Grants a native control slot keyed by the session nonce (used by touch input and WebRTC).
       await callNativeSession({ nonce, op: 'open', control: matched.control })
@@ -584,16 +681,29 @@ export function useMobileHost() {
       if (!sess || sess.closed) return jsonRes(409, { detail: '会话已结束' })
       sess.profile = body.profile || sess.profile
       sess.paused = Boolean(body.paused)
-      const edges: Record<string, [number, number]> = {
-        micro: [220, 0.5], thumb: [340, 0.55], preview: [480, 0.6],
-        economy: [640, 0.63], balanced: [800, 0.66], clear: [960, 0.7],
+      const edges: Record<string, [number, number, number]> = {
+        micro: [240, 0.5, 220_000],
+        thumb: [380, 0.56, 520_000],
+        preview: [560, 0.62, 1_100_000],
+        economy: [720, 0.65, 1_800_000],
+        balanced: [960, 0.7, 3_000_000],
+        clear: [1280, 0.76, 4_500_000],
       }
-      const [edge, q] = edges[sess.profile] || edges.thumb
-      const jpg = sess.paused ? new Uint8Array(0) : await renderMobileFrameJpeg(edge, q, sess.nonce, sess.sent === 0)
+      const [edge, q, bitrate] = edges[sess.profile] || edges.thumb
+      const wantH264 = body.h264 === true && captureSourceRef.current === 'screen' && Boolean(screenShareRef.current)
+      const forceKey = body.keyframe === true || sess.sent === 0
+      const frame = sess.paused
+        ? { bytes: new Uint8Array(0) }
+        : await renderMobileFrame(edge, q, sess.nonce, forceKey, wantH264, bitrate)
       sess.sent += 1
+      if (!frame.unchanged && frame.bytes.byteLength > 0) {
+        sess.lastImage = sess.sent
+        sess.lastCodec = frame.codec === 'h264' ? 'h264' : 'jpeg'
+        sess.lastEnc = frame.enc || ''
+      }
       const iv = new Uint8Array(12)
       new DataView(iv.buffer).setUint32(8, sess.sent)
-      const meta = {
+      const meta: Record<string, any> = {
         tick: Math.round(performance.now()),
         control: sess.peer.control,
         keyboard: sess.peer.control,
@@ -603,16 +713,27 @@ export function useMobileHost() {
         trust_mode: sess.peer.trust_mode,
         paused: sess.paused,
         remote_cursors: Array.from(cursorsRef.current.values()).map(c => ({ ...c, self: c.id === sess.nonce.slice(0, 16) })),
-        image: sess.sent,
+        image: sess.lastImage || sess.sent,
         inline_ack: true,
         partial: false,
         atlas: false,
         profile: sess.profile,
       }
+      if (frame.codec === 'h264' && frame.bytes.byteLength > 0) {
+        meta.codec = 'h264'
+        meta.keyframe = Boolean(frame.keyframe)
+        if (frame.avc) meta.avc = frame.avc
+        if (frame.w) meta.w = frame.w
+        if (frame.h) meta.h = frame.h
+        meta.enc = frame.enc || 'mc'
+      } else if (frame.unchanged && sess.lastCodec === 'h264') {
+        meta.codec = 'h264'
+        if (sess.lastEnc) meta.enc = sess.lastEnc
+      }
       const metaBytes = enc.encode(JSON.stringify(meta) + '\n')
-      const plain = new Uint8Array(metaBytes.byteLength + jpg.byteLength)
+      const plain = new Uint8Array(metaBytes.byteLength + frame.bytes.byteLength)
       plain.set(metaBytes, 0)
-      plain.set(jpg, metaBytes.byteLength)
+      plain.set(frame.bytes, metaBytes.byteLength)
       const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, sess.videoKey, plain))
       const packet = new Uint8Array(12 + cipher.byteLength)
       packet.set(iv, 0)
@@ -641,7 +762,7 @@ export function useMobileHost() {
     }
 
     return jsonRes(404, { detail: 'Not found' })
-  }, [callNativeSession, dispatchMobileInput, renderMobileFrameJpeg, syncCursors, syncPendingState])
+  }, [callNativeSession, dispatchMobileInput, renderMobileFrame, syncCursors, syncPendingState])
 
   useEffect(() => {
     setRelay({ connected: false })

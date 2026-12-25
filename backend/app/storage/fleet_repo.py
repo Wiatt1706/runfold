@@ -57,6 +57,32 @@ def init_fleet_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_remote_peers_group ON remote_peers(group_id);
         CREATE INDEX IF NOT EXISTS idx_remote_peers_url ON remote_peers(base_url);
+
+        CREATE TABLE IF NOT EXISTS peer_history (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            device_kind TEXT DEFAULT 'desktop',
+            connect_code TEXT DEFAULT '',
+            base_url TEXT NOT NULL UNIQUE,
+            logo TEXT DEFAULT 'fold',
+            color TEXT DEFAULT '#365ce5',
+            group_id TEXT DEFAULT '',
+            connect_count INTEGER DEFAULT 1,
+            last_connected_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_peer_history_last ON peer_history(last_connected_at DESC);
+
+        INSERT OR IGNORE INTO peer_history (
+            id, name, device_kind, connect_code, base_url, logo, color, group_id,
+            connect_count, last_connected_at, created_at
+        )
+        SELECT
+            'hist_' || id, name, device_kind, connect_code, base_url, logo, color, group_id,
+            1, COALESCE(NULLIF(last_seen_at, ''), updated_at, created_at), created_at
+        FROM remote_peers
+        WHERE base_url != '';
         """
     )
 
@@ -78,6 +104,83 @@ class FleetRepositoryMixin:
             d["pin"] = self._cipher.decrypt(pin_enc) if pin_enc else ""  # type: ignore[attr-defined]
             d["device_key"] = self._cipher.decrypt(key_enc) if key_enc else ""  # type: ignore[attr-defined]
         return d
+
+    def _record_peer_history_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        name: str,
+        base_url: str,
+        device_kind: str,
+        connect_code: str,
+        logo: str,
+        color: str,
+        group_id: str,
+        now: str,
+    ) -> None:
+        clean_url = (base_url or "").strip().rstrip("/")
+        if not clean_url:
+            return
+        existing = conn.execute("SELECT * FROM peer_history WHERE base_url = ?", (clean_url,)).fetchone()
+        if existing is not None:
+            conn.execute(
+                """
+                UPDATE peer_history
+                SET name = ?, device_kind = ?, connect_code = ?, logo = ?, color = ?,
+                    group_id = ?, connect_count = connect_count + 1, last_connected_at = ?
+                WHERE id = ?
+                """,
+                (
+                    (name or existing["name"]).strip()[:60] or existing["name"],
+                    device_kind if device_kind in ("desktop", "mobile") else existing["device_kind"],
+                    connect_code or existing["connect_code"],
+                    (logo or existing["logo"] or "fold")[:120],
+                    (color or existing["color"] or "#365ce5")[:16],
+                    group_id if group_id is not None else existing["group_id"],
+                    now,
+                    existing["id"],
+                ),
+            )
+        else:
+            hid = new_id("hist")
+            conn.execute(
+                """
+                INSERT INTO peer_history (
+                    id, name, device_kind, connect_code, base_url, logo, color, group_id,
+                    connect_count, last_connected_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    hid,
+                    (name or "远程设备").strip()[:60] or "远程设备",
+                    device_kind if device_kind in ("desktop", "mobile") else "desktop",
+                    connect_code or "",
+                    clean_url,
+                    (logo or "fold")[:120],
+                    (color or "#365ce5")[:16],
+                    group_id or "",
+                    now,
+                    now,
+                ),
+            )
+
+    def list_peer_history(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._tx() as conn:  # type: ignore[attr-defined]
+            rows = conn.execute(
+                "SELECT * FROM peer_history ORDER BY last_connected_at DESC, created_at DESC LIMIT ?",
+                (max(1, min(100, int(limit))),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_peer_history(self, history_id: str) -> bool:
+        with self._tx() as conn:  # type: ignore[attr-defined]
+            cur = conn.execute("DELETE FROM peer_history WHERE id = ?", (history_id,))
+            return cur.rowcount > 0
+
+    def clear_peer_history(self) -> int:
+        with self._tx() as conn:  # type: ignore[attr-defined]
+            cur = conn.execute("DELETE FROM peer_history")
+            return cur.rowcount
 
     def list_remote_peers(self, include_secrets: bool = False) -> list[dict[str, Any]]:
         with self._tx() as conn:  # type: ignore[attr-defined]
@@ -137,6 +240,12 @@ class FleetRepositoryMixin:
                 existing = conn.execute("SELECT * FROM remote_peers WHERE id = ?", (peer_id,)).fetchone()
             if existing is None and clean_url:
                 existing = conn.execute("SELECT * FROM remote_peers WHERE base_url = ?", (clean_url,)).fetchone()
+            clean_code = (connect_code or "").strip()
+            if existing is None and clean_code:
+                existing = conn.execute("SELECT * FROM remote_peers WHERE connect_code = ?", (clean_code,)).fetchone()
+            clean_binding = (binding or "").strip()
+            if existing is None and clean_binding:
+                existing = conn.execute("SELECT * FROM remote_peers WHERE binding = ?", (clean_binding,)).fetchone()
 
             if existing is not None:
                 pid = existing["id"]
@@ -221,6 +330,18 @@ class FleetRepositoryMixin:
                     ),
                 )
             row = conn.execute("SELECT * FROM remote_peers WHERE id = ?", (pid,)).fetchone()
+            if row is not None:
+                self._record_peer_history_locked(
+                    conn,
+                    name=row["name"],
+                    base_url=row["base_url"],
+                    device_kind=row["device_kind"],
+                    connect_code=row["connect_code"],
+                    logo=row["logo"],
+                    color=row["color"],
+                    group_id=row["group_id"],
+                    now=now,
+                )
             return self._decode_peer(row, include_secrets=False)
 
     def patch_remote_peer(self, peer_id: str, patch: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -246,6 +367,15 @@ class FleetRepositoryMixin:
             vals.append(peer_id)
             conn.execute(f"UPDATE remote_peers SET {', '.join(sets)} WHERE id = ?", vals)
             row = conn.execute("SELECT * FROM remote_peers WHERE id = ?", (peer_id,)).fetchone()
+            if row is not None and any(k in patch for k in ("name", "device_kind", "logo", "color", "group_id")):
+                conn.execute(
+                    """
+                    UPDATE peer_history
+                    SET name = ?, device_kind = ?, logo = ?, color = ?, group_id = ?
+                    WHERE base_url = ?
+                    """,
+                    (row["name"], row["device_kind"], row["logo"], row["color"], row["group_id"], row["base_url"]),
+                )
             return self._decode_peer(row, include_secrets=False)
 
     def delete_remote_peer(self, peer_id: str) -> bool:

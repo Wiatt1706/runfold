@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import { Activity, Bell, Blocks, CalendarClock, Database, Sparkles, Workflow, type LucideIcon } from 'lucide-react'
 import { t } from '../../locale'
+import { loadWithRetry } from '../../utils/chunkRecovery'
 import type { DevicePage, DeviceTab } from './useMobileSync'
 import type { RemoteDesktop } from './RemoteDesktop'
 
@@ -89,7 +90,7 @@ export function RemotePanel(props: ComponentProps<typeof RemoteDesktop>) {
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     let active = true
-    import('./RemoteDesktop').then(module => {
+    loadWithRetry(() => import('./RemoteDesktop')).then(module => {
       if (active) setDesktop(() => module.RemoteDesktop)
     }).catch(() => { if (active) setFailed(true) })
     return () => { active = false }

@@ -1,14 +1,15 @@
 import { t } from './locale'
-import { lazy, Suspense } from 'react'
+import { Suspense } from 'react'
 import { readDesktopQr } from './utils/pairing'
 import { clientRoute } from './runtime'
 import { listSavedHosts, setActiveHost, setBrowserPin, setInvitation, setStoredPin } from './api/connection'
+import { lazyWithRetry } from './utils/chunkRecovery'
 
 const Client = clientRoute.mobile
-  ? lazy(() => import('./components/Mobile/MobileApp').then(({ MobileApp }) => ({ default: MobileApp })))
+  ? lazyWithRetry(() => import('./components/Mobile/MobileApp').then(({ MobileApp }) => ({ default: MobileApp })))
   : clientRoute.runo
-    ? lazy(() => import('./components/Runo/RunoApp'))
-    : lazy(() => import('./DesktopStudio'))
+    ? lazyWithRetry(() => import('./components/Runo/RunoApp'))
+    : lazyWithRetry(() => import('./DesktopStudio'))
 
 // Resolve pairing before the first API request, even under StrictMode.
 if (clientRoute.mobile) {

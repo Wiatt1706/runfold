@@ -512,6 +512,31 @@ class DesktopAccess:
         binding = self._pair_binding(clean_client)
         with self.lock:
             now = time.monotonic()
+            self._prune_expired_devices_locked()
+            # Silent cryptographic re-authorization: a previously permanently/timed trusted device
+            # proves possession of the 256-bit client preimage of its stored SHA-256 binding.
+            if not pin and len(clean_client) >= 32:
+                existing = self._devices.get(binding)
+                if (
+                    existing is not None
+                    and self._is_device_active_locked(existing)
+                    and existing.get("trust_mode") in ("permanent", "timed")
+                ):
+                    existing["label"] = clean_label
+                    existing["device_kind"] = clean_kind
+                    existing["logo"] = clean_logo
+                    existing["color"] = clean_color
+                    existing["last_seen"] = int(time.time())
+                    self._save(self.binding, self._key, self.direct, self.keyboard, self.shortcuts, self.clipboard)
+                    self._pending_pairs = {
+                        pid: p for pid, p in self._pending_pairs.items() if p["binding"] != binding
+                    }
+                    return {
+                        "status": "approved",
+                        "binding": binding,
+                        "key": existing["key"],
+                        "trust_mode": existing["trust_mode"],
+                    }
             if pin:
                 if not expected_pin or not hmac.compare_digest(pin.strip().encode(), expected_pin.strip().encode()):
                     raise ValueError("连接口令不正确，请核对电脑端口令")
@@ -792,13 +817,16 @@ class DesktopAccess:
         return True
 
     def active_connections(self) -> list[dict[str, Any]]:
-        """Return live connected inbound remote controllers with identity and mode."""
+        """Return live connected inbound remote controllers with identity and mode (deduplicated per device)."""
         with self.lock:
             sessions: list[Any] = list(self._sessions.values())
             if self._legacy_session is not None and self._legacy_session not in sessions:
                 sessions.append(self._legacy_session)
-            out: list[dict[str, Any]] = []
+            by_device: dict[str, dict[str, Any]] = {}
             for s in sessions:
+                closed_ev = getattr(s, "closed", None)
+                if closed_ev is not None and closed_ev.is_set():
+                    continue
                 key = getattr(s, "key", "")
                 binding = getattr(s, "binding", "")
                 dev = self._devices.get(binding) if binding else None
@@ -808,8 +836,10 @@ class DesktopAccess:
                             binding = b
                             dev = info
                             break
-                out.append({
-                    "session_id": str(getattr(s, "session_id", "") or getattr(s, "nonce", "")[:16]),
+                sid = str(getattr(s, "session_id", "") or getattr(s, "nonce", "")[:16])
+                dedup_key = binding or sid
+                by_device[dedup_key] = {
+                    "session_id": sid,
                     "binding": binding,
                     "label": str(getattr(s, "peer_label", "") or (dev.get("label") if dev else "") or "远程设备")[:40],
                     "device_kind": str(getattr(s, "peer_kind", "") or (dev.get("device_kind") if dev else "") or "mobile"),
@@ -817,8 +847,8 @@ class DesktopAccess:
                     "color": str(getattr(s, "peer_color", "") or (dev.get("color") if dev else "") or "#365ce5"),
                     "control": bool(getattr(s, "control", dev.get("control", True) if dev else True)),
                     "trust_mode": str(getattr(s, "trust_mode", "") or (dev.get("trust_mode") if dev else "") or "permanent"),
-                })
-            return out
+                }
+            return list(by_device.values())
 
     def remote_changed_payload(self) -> dict[str, Any]:
         conns = self.active_connections()

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft, AudioLines, CalendarClock, Check, ChevronDown, Database, ExternalLink, GripVertical, History as Clock,
   MessageSquare, MicOff, Minus, MousePointer2, PanelTopOpen, Plus, RotateCcw, Settings, Square, Workflow, X,
@@ -22,13 +22,14 @@ import { LiveVoice } from './LiveVoice'
 import { WakeSettings } from './WakeSettings'
 import type { Selection } from './Editor'
 import './runo.css'
+import { lazyWithRetry } from '../../utils/chunkRecovery'
 
-const Editor = lazy(() => import('./Editor'))
-const Flows = lazy(() => import('./Library').then(m => ({ default: m.Flows })))
-const RunPreview = lazy(() => import('./Library').then(m => ({ default: m.RunPreview })))
-const RunDetails = lazy(() => import('./RunDetails'))
-const Pools = lazy(() => import('./Library').then(m => ({ default: m.Pools })))
-const Schedules = lazy(() => import('./Library').then(m => ({ default: m.Schedules })))
+const Editor = lazyWithRetry(() => import('./Editor'))
+const Flows = lazyWithRetry(() => import('./Library').then(m => ({ default: m.Flows })))
+const RunPreview = lazyWithRetry(() => import('./Library').then(m => ({ default: m.RunPreview })))
+const RunDetails = lazyWithRetry(() => import('./RunDetails'))
+const Pools = lazyWithRetry(() => import('./Library').then(m => ({ default: m.Pools })))
+const Schedules = lazyWithRetry(() => import('./Library').then(m => ({ default: m.Schedules })))
 const app = new URL('./App.svg', import.meta.url).href
 const mark = new URL('./Runfold.svg', import.meta.url).href
 const tabs = [
