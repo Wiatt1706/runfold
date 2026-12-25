@@ -2,30 +2,13 @@ import * as Dialog from '@radix-ui/react-dialog'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  Bell,
-  FolderMinus,
   FolderPlus,
-  Hand,
   LayoutGrid,
-  Leaf,
-  Maximize2,
   Monitor,
-  MousePointer2,
   Play,
   Plus,
-  Power,
-  QrCode,
-  Redo2,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
   Smartphone,
-  Sparkles,
   Trash2,
-  Undo2,
-  Zap,
 } from 'lucide-react'
 import { openPeerStream, peersApi, type PeerStreamHandle, type PeerStreamTelemetry } from '../../api/peers'
 import { t } from '../../locale'
@@ -40,10 +23,12 @@ import type {
 } from '../../types'
 import { DEVICE_COLOR_PRESETS } from '../ui/DeviceIdentityMark'
 import { ErrorBoundary } from '../ui/ErrorBoundary'
-import { SimpleSelect } from '../ui/select'
 import { AddDeviceModal } from './AddDeviceModal'
 import { ApprovalsDrawer } from './ApprovalsDrawer'
+import { CanvasBottomDock } from './CanvasBottomDock'
+import { CanvasContextMenu, type CanvasContextMenuState } from './CanvasContextMenu'
 import { CanvasScrollbars } from './CanvasScrollbars'
+import { CanvasTopBar } from './CanvasTopBar'
 import {
   autoTidyLayout,
   clampZoom,
@@ -146,7 +131,7 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
   const [approvalsOpen, setApprovalsOpen] = useState(false)
   const [filterOpen, setFilterOpen] = useState(false)
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; mode: 'canvas' | 'peer' | 'selection'; peer?: RemotePeer } | null>(null)
+  const [contextMenu, setContextMenu] = useState<CanvasContextMenuState | null>(null)
   const [deleteConfirmPeers, setDeleteConfirmPeers] = useState<RemotePeer[] | null>(null)
 
   // Manual start + persistent per-device Auto-Start preferences
@@ -1416,197 +1401,41 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
             })
           }}
         >
-          {/* Minimalist Flush 3-Column Top Bar: Left Compact Status+Mode Icon · Dead-Center Search-Locate · Right Quiet Demo+Host ID */}
-          <div className="cc-top-bar" onPointerDown={(e) => e.stopPropagation()}>
-            <div className="cc-top-section cc-top-left">
-              {hasDevices ? (
-                <>
-                  <div className="cc-fleet-pills" role="status">
-                    <span className="cc-metric-item" title={t('在线实时 / 全部设备', 'Live / Total')}>
-                      <span className="cc-dot-live" />
-                      <strong>{fleetStats.liveCount}</strong>
-                      <span className="cc-metric-muted">/ {fleetStats.total}</span>
-                    </span>
-                  </div>
-
-                  <span className="cc-bar-sep" />
-
-                  {/* Single Compact Icon Button for Stream Quality / Bandwidth Mode (Zero complex text clutter!) */}
-                  <button
-                    type="button"
-                    className="cc-bar-icon-btn"
-                    data-testid="canvas-bandwidth-hud"
-                    aria-label={t('带宽调度模式', 'Bandwidth scheduling mode')}
-                    title={
-                      prefs.bandwidth_mode === 'eco'
-                        ? t(`极致省流模式 · 省流 ${fleetStats.savingsPct}%（点击切换）`, `Eco mode · -${fleetStats.savingsPct}%`)
-                        : prefs.bandwidth_mode === 'high'
-                          ? t(`高清优先模式 · ${fmtTotalBitrate(fleetStats.totalBps)}（点击切换）`, `High quality mode`)
-                          : t(`智能省流模式 · 省流 ${fleetStats.savingsPct}%（点击切换）`, `Auto mode · -${fleetStats.savingsPct}%`)
-                    }
-                    onClick={() => {
-                      const order: Array<CanvasPrefs['bandwidth_mode']> = ['auto', 'eco', 'high']
-                      const next = order[(order.indexOf(prefs.bandwidth_mode) + 1) % order.length]
-                      togglePref('bandwidth_mode', next)
-                      onNotify(
-                        next === 'eco' ? t('已切换至极致省流模式', 'Switched to Eco mode')
-                          : next === 'high' ? t('已切换至高清优先模式', 'Switched to High quality mode')
-                            : t('已切换至智能省流模式', 'Switched to Auto mode'),
-                        'info',
-                      )
-                    }}
-                  >
-                    {prefs.bandwidth_mode === 'eco'
-                      ? <Leaf size={14} className="text-emerald-600" />
-                      : prefs.bandwidth_mode === 'high'
-                        ? <Zap size={14} className="text-amber-500" />
-                        : <Sparkles size={14} className="text-[#0071e3]" />}
-                  </button>
-                </>
-              ) : (
-                <span className="cc-bar-brand-hint">{t('多设备实时中控台', 'Multi-Device Control Canvas')}</span>
-              )}
-            </div>
-
-            {/* Dead-Center Search-as-Locate + ArrowUp/ArrowDown + Esc + Unified Filter Popover Icon */}
-            <div className="cc-top-center">
-              {hasDevices && (
-                <div className="cc-search-center-wrap">
-                  <Search size={13} className="text-slate-400 shrink-0" />
-                  <input
-                    ref={searchInputRef}
-                    aria-label={t('搜索画布设备', 'Search canvas devices')}
-                    placeholder={t('定位设备名称或识别码…', 'Locate device or ID…')}
-                    value={query}
-                    onChange={(e) => {
-                      setQuery(e.target.value)
-                      setSearchIdx(0)
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault()
-                        setQuery('')
-                        setSearchIdx(0)
-                        e.currentTarget.blur()
-                      } else if ((e.key === 'ArrowDown' || e.key === 'Enter') && searchMatches.length > 0) {
-                        e.preventDefault()
-                        setSearchIdx(i => (i + 1) % searchMatches.length)
-                      } else if (e.key === 'ArrowUp' && searchMatches.length > 0) {
-                        e.preventDefault()
-                        setSearchIdx(i => (i - 1 + searchMatches.length) % searchMatches.length)
-                      }
-                    }}
-                  />
-                  {query.trim() && (
-                    <div className="cc-search-nav">
-                      <span className="cc-search-count">
-                        {searchMatches.length > 0 ? `${(searchIdx % searchMatches.length) + 1}/${searchMatches.length}` : '0'}
-                      </span>
-                      {searchMatches.length > 1 && (
-                        <>
-                          <button
-                            type="button"
-                            className="cc-search-step-btn"
-                            aria-label={t('上一个匹配', 'Previous match')}
-                            onClick={() => setSearchIdx(i => (i - 1 + searchMatches.length) % searchMatches.length)}
-                          >
-                            <ArrowUp size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="cc-search-step-btn"
-                            aria-label={t('下一个匹配', 'Next match')}
-                            onClick={() => setSearchIdx(i => (i + 1) % searchMatches.length)}
-                          >
-                            <ArrowDown size={11} />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                  <div className="relative">
-                    <button
-                      type="button"
-                      className="cc-filter-icon-btn"
-                      aria-label={t('筛选设备', 'Filter devices')}
-                      aria-expanded={filterOpen}
-                      data-active={filterKind !== 'all' || Boolean(filterGroup)}
-                      onClick={() => setFilterOpen(v => !v)}
-                      title={t('按类型与分组筛选', 'Filter by type & group')}
-                    >
-                      <SlidersHorizontal size={13} />
-                      {(filterKind !== 'all' || Boolean(filterGroup)) && <span className="cc-filter-dot" />}
-                    </button>
-
-                    {filterOpen && (
-                      <div className="cc-filter-popover" role="dialog" aria-label={t('筛选条件', 'Filter options')}>
-                        <div className="cc-filter-row">
-                          <span className="cc-filter-label">{t('设备类型', 'Device type')}</span>
-                          <div className="cc-kind-flat flex" role="group" aria-label={t('设备类型筛选', 'Device type filter')}>
-                            {(['all', 'desktop', 'mobile'] as const).map(k => (
-                              <button
-                                key={k}
-                                type="button"
-                                aria-pressed={filterKind === k}
-                                onClick={() => setFilterKind(k)}
-                              >
-                                {k === 'all' ? t('全部', 'All') : k === 'desktop' ? t('电脑', 'PC') : t('手机', 'Phone')}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {groups.length > 0 && (
-                          <div className="cc-filter-row">
-                            <span className="cc-filter-label">{t('所属分组', 'Group')}</span>
-                            <SimpleSelect
-                              ariaLabel={t('按分组筛选', 'Filter by group')}
-                              value={filterGroup}
-                              onValueChange={setFilterGroup}
-                              className="h-8 w-full text-xs"
-                              options={[
-                                { value: '', label: t('全部分组', 'All groups') },
-                                ...groups.map(g => ({ value: g.id, label: g.name })),
-                              ]}
-                            />
-                          </div>
-                        )}
-
-                        {hasActiveFilter && (
-                          <div className="pt-1 border-t border-slate-100 flex justify-end">
-                            <button
-                              type="button"
-                              className="cc-clear-filter-btn"
-                              onClick={() => {
-                                setFilterKind('all')
-                                setFilterGroup('')
-                                setFilterOpen(false)
-                              }}
-                            >
-                              {t('清除筛选', 'Clear')}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Right: Host ID (Reminders Inbox moved cleanly to Bottom Dock!) */}
-            <div className="cc-top-section cc-top-right">
-              <button
-                type="button"
-                className="cc-bar-btn"
-                onClick={onOpenMobileModal}
-                title={t('查看本机识别码与入站授权设置', 'Host ID & inbound permissions')}
-              >
-                <QrCode size={14} />
-                <span className="hidden sm:inline">{t('本机被控', 'Host ID')}</span>
-              </button>
-            </div>
-          </div>
+          <CanvasTopBar
+            hasDevices={hasDevices}
+            liveCount={fleetStats.liveCount}
+            totalCount={fleetStats.total}
+            savingsPct={fleetStats.savingsPct}
+            totalBpsText={fmtTotalBitrate(fleetStats.totalBps)}
+            bandwidthMode={prefs.bandwidth_mode}
+            onCycleBandwidth={() => {
+              const order: Array<CanvasPrefs['bandwidth_mode']> = ['auto', 'eco', 'high']
+              const next = order[(order.indexOf(prefs.bandwidth_mode) + 1) % order.length]
+              togglePref('bandwidth_mode', next)
+              onNotify(
+                next === 'eco' ? t('已切换至极致省流模式', 'Switched to Eco mode')
+                  : next === 'high' ? t('已切换至高清优先模式', 'Switched to High quality mode')
+                    : t('已切换至智能省流模式', 'Switched to Auto mode'),
+                'info',
+              )
+            }}
+            query={query}
+            onQueryChange={(q) => { setQuery(q); setSearchIdx(0) }}
+            searchInputRef={searchInputRef}
+            searchMatchesCount={searchMatches.length}
+            searchIdx={searchIdx}
+            onSearchIdxChange={setSearchIdx}
+            filterOpen={filterOpen}
+            onToggleFilterOpen={() => setFilterOpen(v => !v)}
+            filterKind={filterKind}
+            onFilterKindChange={setFilterKind}
+            filterGroup={filterGroup}
+            onFilterGroupChange={setFilterGroup}
+            groups={groups}
+            hasActiveFilter={hasActiveFilter}
+            onClearFilter={() => { setFilterKind('all'); setFilterGroup(''); setFilterOpen(false) }}
+            onOpenMobileModal={onOpenMobileModal}
+          />
 
           {/* 1:1 Native Retina Screen-Space World Layer (Zero CSS-scale blur!) */}
           {hasDevices && (
@@ -1891,331 +1720,51 @@ const ControlCanvasInner: React.FC<ControlCanvasProps> = ({
             </div>
           )}
 
-          {/* Separated 3-Mode Context Menu: Multi-Selection vs Single Device vs Empty Canvas */}
           {contextMenu && (
-            <div
-              className="cc-ctx-menu"
-              role="menu"
-              style={{ left: contextMenu.x, top: contextMenu.y }}
-              onPointerDown={(e) => e.stopPropagation()}
-            >
-              {contextMenu.mode === 'selection' ? (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      pushHistory()
-                      void handleCreateGroup()
-                      setContextMenu(null)
-                    }}
-                  >
-                    <FolderPlus size={14} />
-                    <span>{t(`将所选 ${selectedIds.size} 台编为分组`, `Group ${selectedIds.size} selected`)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleTidySelected(selectedIds)
-                      setContextMenu(null)
-                    }}
-                  >
-                    <LayoutGrid size={14} />
-                    <span>{t('整齐排列所选设备', 'Tidy selected devices')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleUngroupPeers(selectedIds)
-                      setContextMenu(null)
-                    }}
-                  >
-                    <FolderMinus size={14} />
-                    <span>{t('批量移出分组', 'Ungroup selected')}</span>
-                  </button>
-                  <div className="cc-ctx-sep" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleStartPeers(Array.from(selectedIds))
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Play size={14} />
-                    <span>{t('批量启动连接', 'Start all selected')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleStopPeers(Array.from(selectedIds))
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Power size={14} />
-                    <span>{t('批量关闭连接', 'Stop all selected')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleToggleAutoStart(Array.from(selectedIds))
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Zap size={14} />
-                    <span>{t('切换批量自动启动', 'Toggle auto-start for selected')}</span>
-                  </button>
-                  <div className="cc-ctx-sep" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="cc-ctx-danger"
-                    onClick={() => {
-                      const targets = peersRef.current.filter(p => selectedIds.has(p.id))
-                      setContextMenu(null)
-                      if (targets.length) setDeleteConfirmPeers(targets)
-                    }}
-                  >
-                    <Trash2 size={14} />
-                    <span>{t(`断开并移除所选 (${selectedIds.size})`, `Disconnect & remove (${selectedIds.size})`)}</span>
-                  </button>
-                </>
-              ) : contextMenu.mode === 'peer' && contextMenu.peer ? (
-                <>
-                  {contextMenu.peer.has_key && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        if (startedIds.has(contextMenu.peer!.id)) handleStopPeers([contextMenu.peer!.id])
-                        else handleStartPeers([contextMenu.peer!.id])
-                        setContextMenu(null)
-                      }}
-                    >
-                      <Power size={14} />
-                      <span>{startedIds.has(contextMenu.peer.id) ? t('关闭当前连接', 'Stop connection') : t('启动连接', 'Start connection')}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleToggleAutoStart([contextMenu.peer!.id])
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Zap size={14} />
-                    <span>{autoStartIds.has(contextMenu.peer.id) ? t('取消自动启动', 'Disable auto-start') : t('设为自动启动', 'Enable auto-start')}</span>
-                  </button>
-                  <div className="cc-ctx-sep" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      pushHistory()
-                      void handleCreateGroup()
-                      setContextMenu(null)
-                    }}
-                  >
-                    <FolderPlus size={14} />
-                    <span>{t('以此设备创建分组', 'Group this device')}</span>
-                  </button>
-                  {contextMenu.peer.group_id && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        handleUngroupPeers(new Set([contextMenu.peer!.id]))
-                        setContextMenu(null)
-                      }}
-                    >
-                      <FolderMinus size={14} />
-                      <span>{t('移出当前分组', 'Remove from group')}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleExpandPeer(contextMenu.peer!)
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Maximize2 size={14} />
-                    <span>{t('放大专注操控', 'Focus remote control')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      failedOpeningRef.current.delete(contextMenu.peer!.id)
-                      handleStartPeers([contextMenu.peer!.id])
-                      handleReconnectPeer(contextMenu.peer!)
-                      setContextMenu(null)
-                    }}
-                  >
-                    <RefreshCw size={14} />
-                    <span>{t('重新连接画面', 'Reconnect stream')}</span>
-                  </button>
-                  <div className="cc-ctx-sep" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="cc-ctx-danger"
-                    onClick={() => {
-                      const target = contextMenu.peer!
-                      setContextMenu(null)
-                      setDeleteConfirmPeers([target])
-                    }}
-                  >
-                    <Trash2 size={14} />
-                    <span>{t('断开并移除', 'Disconnect & remove')}</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setContextMenu(null)
-                      setPairingPeer(undefined)
-                      setAddModalOpen(true)
-                    }}
-                  >
-                    <Plus size={14} />
-                    <span>{t('连接并添加设备', 'Connect & add device')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleTidyAll()
-                      setContextMenu(null)
-                    }}
-                  >
-                    <LayoutGrid size={14} />
-                    <span>{t('整理全部画布排布', 'Auto-tidy all')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      fitAll()
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Maximize2 size={14} />
-                    <span>{t('适应全部设备', 'Fit all devices')}</span>
-                  </button>
-                  <div className="cc-ctx-sep" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={undoStackRef.current.length === 0 && historyTick >= 0}
-                    onClick={() => {
-                      handleUndo()
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Undo2 size={14} />
-                    <span>{t('撤销 (Ctrl+Z)', 'Undo (Ctrl+Z)')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={redoStackRef.current.length === 0 && historyTick >= 0}
-                    onClick={() => {
-                      handleRedo()
-                      setContextMenu(null)
-                    }}
-                  >
-                    <Redo2 size={14} />
-                    <span>{t('重做 (Ctrl+Shift+Z)', 'Redo (Ctrl+Shift+Z)')}</span>
-                  </button>
-                </>
-              )}
-            </div>
+            <CanvasContextMenu
+              menu={contextMenu}
+              selectedIds={selectedIds}
+              startedIds={startedIds}
+              autoStartIds={autoStartIds}
+              canUndo={undoStackRef.current.length > 0 && historyTick >= 0}
+              canRedo={redoStackRef.current.length > 0 && historyTick >= 0}
+              onClose={() => setContextMenu(null)}
+              onCreateGroup={() => { pushHistory(); void handleCreateGroup() }}
+              onTidySelected={handleTidySelected}
+              onUngroupPeers={handleUngroupPeers}
+              onStartPeers={handleStartPeers}
+              onStopPeers={handleStopPeers}
+              onToggleAutoStart={handleToggleAutoStart}
+              onRequestDeleteSelection={() => {
+                const targets = peersRef.current.filter(p => selectedIds.has(p.id))
+                if (targets.length) setDeleteConfirmPeers(targets)
+              }}
+              onRequestDeletePeer={(target) => setDeleteConfirmPeers([target])}
+              onExpandPeer={handleExpandPeer}
+              onReconnectPeer={(target) => {
+                failedOpeningRef.current.delete(target.id)
+                handleStartPeers([target.id])
+                handleReconnectPeer(target)
+              }}
+              onAddDevice={() => { setPairingPeer(undefined); setAddModalOpen(true) }}
+              onTidyAll={handleTidyAll}
+              onFitAll={fitAll}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+            />
           )}
 
-          {/* Pure Minimalist 2 + [ + ] + 2 Bottom Dock with Animated Space-Hold Slider & Reminders Inbox Icon */}
           {hasDevices && (
-            <div className="cc-dock-wrap" onPointerDown={(e) => e.stopPropagation()}>
-              <div className="cc-dock" role="toolbar" aria-label={t('画布工具组', 'Canvas tools')}>
-                {/* Left 2: Animated Sliding Select ↔ Hand Pill (slides smoothly when holding Space!) */}
-                <div className="cc-tool-pair" data-active={spacePan || tool === 'hand' ? 'hand' : 'select'}>
-                  <span className="cc-tool-slider" aria-hidden="true" />
-                  <button
-                    type="button"
-                    className="cc-dock-icon-btn"
-                    aria-label={t('选择工具', 'Select tool')}
-                    aria-pressed={!spacePan && tool === 'select'}
-                    title={t('选择与框选多设备 (V)', 'Select & marquee (V)')}
-                    onClick={() => setTool('select')}
-                  >
-                    <MousePointer2 size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    className="cc-dock-icon-btn"
-                    aria-label={t('抓手工具', 'Hand tool')}
-                    aria-pressed={spacePan || tool === 'hand'}
-                    title={t('抓手平移画布 (H / 按住空格)', 'Hand pan (H / Space)')}
-                    onClick={() => setTool('hand')}
-                  >
-                    <Hand size={16} />
-                  </button>
-                </div>
-
-                <span className="cc-dock-sep" />
-
-                {/* Dead-Center Focal Add Device Button */}
-                <button
-                  type="button"
-                  className="cc-dock-add-btn"
-                  aria-label={t('添加设备', 'Add device')}
-                  title={t('连接并添加新设备', 'Connect & add new device')}
-                  onClick={() => {
-                    setPairingPeer(undefined)
-                    setAddModalOpen(true)
-                  }}
-                >
-                  <Plus size={19} strokeWidth={2.4} />
-                </button>
-
-                <span className="cc-dock-sep" />
-
-                {/* Right 2: Fit All · Reminders Inbox Modal Trigger */}
-                <div className="cc-dock-wing">
-                  <button
-                    type="button"
-                    className="cc-dock-icon-btn"
-                    aria-label={t('适应全部设备', 'Fit all devices')}
-                    onClick={fitAll}
-                    title={t('适应全部设备 (0)', 'Fit all (0)')}
-                  >
-                    <Maximize2 size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className="cc-dock-icon-btn relative"
-                    aria-label={t('提醒待办', 'Reminders & Inbox')}
-                    aria-pressed={approvalsOpen}
-                    onClick={() => setApprovalsOpen(v => !v)}
-                    title={t('查看所有连接设备的提醒与待办', 'All connected device reminders & todos')}
-                  >
-                    <Bell size={16} />
-                    {pendingApprovalsCount > 0 && (
-                      <span className="cc-dock-badge">{pendingApprovalsCount > 99 ? '99+' : pendingApprovalsCount}</span>
-                    )}
-                  </button>
-                </div>
-              </div>
-            </div>
+            <CanvasBottomDock
+              tool={tool}
+              spacePan={spacePan}
+              approvalsOpen={approvalsOpen}
+              pendingApprovalsCount={pendingApprovalsCount}
+              onSetTool={setTool}
+              onAddDevice={() => { setPairingPeer(undefined); setAddModalOpen(true) }}
+              onFitAll={fitAll}
+              onToggleApprovals={() => setApprovalsOpen(v => !v)}
+            />
           )}
         </div>
 

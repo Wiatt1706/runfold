@@ -1,3 +1,6 @@
+import { DiagnosticsDrawer } from './DiagnosticsDrawer'
+import { PostRecordBanner } from './PostRecordBanner'
+import { useWorkflowHistory } from './useWorkflowHistory'
 import type { CreationOptions } from '../Blueprints/BlueprintsView'
 import { WorkflowSidebar } from './WorkflowSidebar'
 import { WorkflowSettingsModal } from './WorkflowSettingsModal'
@@ -6,14 +9,12 @@ import { RunButton, WorkflowMenu, type EditorViewMode } from './WorkflowCommands
 import { t as tr } from '../../locale'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
   ChevronRight,
   Download,
   History,
-  Info,
   Layers,
   Loader2,
   PanelLeft,
@@ -24,14 +25,13 @@ import {
   Settings2,
   Sparkles,
   X,
-  XCircle,
   Zap,
 } from 'lucide-react'
 import { api, type ProposalKind, type WorkflowMetricsResult, type WorkflowOptimizeResult } from '../../api/client'
 import { useCodeSync } from './useCodeSync'
 import { createNewStep } from '../../constants/actions'
 import { APP_VERSION } from '../../constants/release'
-import type { ActiveRunInfo, StepExecState, Workflow, WorkflowDiagnosis, WorkflowStep } from '../../types'
+import type { ActiveRunInfo, StepExecState, Workflow, WorkflowDiagnosis } from '../../types'
 import { WorkflowAssistant } from './WorkflowAssistant'
 import { RunToolbar } from './RunToolbar'
 import { StepFlowCanvas } from './StepFlowCanvas'
@@ -57,7 +57,6 @@ import {
   type BranchKey,
 } from './stepTree'
 import { Button } from '../ui/button'
-import { Badge } from '../ui/badge'
 import { SimpleSelect } from '../ui/select'
 import { cn } from '../../lib/utils'
 
@@ -84,8 +83,6 @@ interface Props {
   onRunStarted: (runId: string) => void
   onNotify: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void
 }
-
-const MAX_HISTORY = 40
 
 export const WorkflowWorkbench: React.FC<Props> = ({
   workflows,
@@ -178,9 +175,40 @@ export const WorkflowWorkbench: React.FC<Props> = ({
     onNotify,
   })
 
-  // Undo / Redo stacks for steps editing
-  const [undoStack, setUndoStack] = useState<WorkflowStep[][]>([])
-  const [redoStack, setRedoStack] = useState<WorkflowStep[][]>([])
+  const [recStatus, setRecStatus] = useState<RecorderStatus | null>(null)
+  const [recBusy, setRecBusy] = useState(false)
+  const recording = recStatus !== null
+  const recordingRef = useRef(false)
+  recordingRef.current = recording
+  const [postRecordSummary, setPostRecordSummary] = useState<{ count: number; stepIds: Set<string> } | null>(null)
+  const [wfMetrics, setWfMetrics] = useState<WorkflowMetricsResult | null>(null)
+  const preRecordIdsRef = useRef<Set<string>>(new Set())
+  const [recOpts, setRecOpts] = useState(defaultRecorderOptions)
+
+  const {
+    undoStack,
+    redoStack,
+    canUndo,
+    canRedo,
+    clearHistory,
+    pushUndoSnapshot,
+    commitSteps,
+    handleUndo,
+    handleRedo,
+  } = useWorkflowHistory({
+    draftRef,
+    recordingRef,
+    viewModeRef,
+    setDraft,
+    setDirty,
+    setEditTick,
+    setSelectedStepId,
+    onBeforeCommit: () => setPostRecordSummary(null),
+    invalidatePending,
+    renderCodeForSteps,
+    scheduleCodeRefresh,
+    onNotify,
+  })
 
   // Multi-select batch orchestration mode (pack into loop / IF / toggle / delete)
   const [packMode, setPackMode] = useState(false)
@@ -229,16 +257,6 @@ export const WorkflowWorkbench: React.FC<Props> = ({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [packMode, packIds, selectedStepId])
 
-  const [recStatus, setRecStatus] = useState<RecorderStatus | null>(null)
-  const [recBusy, setRecBusy] = useState(false)
-  const recording = recStatus !== null
-  const recordingRef = useRef(false)
-  recordingRef.current = recording
-  const [postRecordSummary, setPostRecordSummary] = useState<{ count: number; stepIds: Set<string> } | null>(null)
-  const [wfMetrics, setWfMetrics] = useState<WorkflowMetricsResult | null>(null)
-  const preRecordIdsRef = useRef<Set<string>>(new Set())
-  const [recOpts, setRecOpts] = useState(defaultRecorderOptions)
-
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const currentWf = workflows.find((w) => w.id === selectedId) || workflows[0] || null
 
@@ -262,8 +280,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
     setDiagOpen(false)
     setOptResult(null)
     setOptOpen(false)
-    setUndoStack([])
-    setRedoStack([])
+    clearHistory()
     setPackMode(false)
     setPackIds([])
 
@@ -371,65 +388,6 @@ export const WorkflowWorkbench: React.FC<Props> = ({
     setDirty(true)
     setEditTick((t) => t + 1)
   }, [])
-
-  /** Commit a steps tree mutation with undo history + live code refresh in Split/Code views */
-  const commitSteps = useCallback(
-    (nextSteps: WorkflowStep[], opts?: { pushHistory?: boolean; immediateCode?: boolean }) => {
-      if (recordingRef.current) {
-        onNotify('录制中已锁定步骤编辑，完成或放弃录制后再修改', 'warn')
-        return
-      }
-      const cur = draftRef.current
-      if (!cur) return
-      if (cur.steps === nextSteps) return
-      setPostRecordSummary(null)
-      invalidatePending()
-      setRedoStack([])
-      if (opts?.pushHistory !== false) {
-        const snapshot = cur.steps
-        setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), snapshot])
-      }
-      setDraft((prev) => (prev ? { ...prev, steps: nextSteps } : prev))
-      setDirty(true)
-      setEditTick((t) => t + 1)
-      if (opts?.immediateCode) {
-        if (viewModeRef.current === 'split' || viewModeRef.current === 'code') {
-          renderCodeForSteps(nextSteps)
-        }
-      } else {
-        scheduleCodeRefresh(nextSteps)
-      }
-    },
-    [renderCodeForSteps, scheduleCodeRefresh]
-  )
-
-  const handleUndo = useCallback(() => {
-    const cur = draftRef.current
-    if (!cur || undoStack.length === 0) return
-    const previous = undoStack[undoStack.length - 1]
-    setUndoStack((prev) => prev.slice(0, -1))
-    setRedoStack((prev) => [...prev, cur.steps])
-    setDraft((prev) => (prev ? { ...prev, steps: previous } : prev))
-    setDirty(true)
-    setSelectedStepId(id => id && findStepInTree(previous, id) ? id : null)
-    setEditTick(t => t + 1)
-    scheduleCodeRefresh(previous)
-    onNotify('已撤销上一步流程修改', 'info')
-  }, [undoStack, scheduleCodeRefresh, onNotify])
-
-  const handleRedo = useCallback(() => {
-    const cur = draftRef.current
-    if (!cur || redoStack.length === 0) return
-    const restored = redoStack[redoStack.length - 1]
-    setRedoStack((prev) => prev.slice(0, -1))
-    setUndoStack((prev) => [...prev, cur.steps])
-    setDraft((prev) => (prev ? { ...prev, steps: restored } : prev))
-    setDirty(true)
-    setSelectedStepId(id => id && findStepInTree(restored, id) ? id : null)
-    setEditTick(t => t + 1)
-    scheduleCodeRefresh(restored)
-    onNotify('已重做流程修改', 'info')
-  }, [redoStack, scheduleCodeRefresh, onNotify])
 
   const showMetrics = async () => {
     const target = draftRef.current
@@ -647,7 +605,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
         && review.tick === editVersion.current && !recordingRef.current) {
       const previous = draftRef.current.steps
       loadDraft(workflow)
-      if (keepUndo) setUndoStack([...undoStack.slice(-(MAX_HISTORY - 1)), previous])
+      if (keepUndo) pushUndoSnapshot(previous)
       onClearRunStates?.()
       onNotify(keepUndo ? tr('已应用并保存草稿，可用 Ctrl+Z 撤销', 'Draft saved. Press Ctrl+Z to undo.')
         : tr('已加载保存的草稿', 'Saved draft loaded'), 'success')
@@ -678,8 +636,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
       setCodeDirty(false)
       setCodeSyncError(null)
       setSelectedStepId(null)
-      setUndoStack([])
-      setRedoStack([])
+      clearHistory()
       if (viewMode === 'code' || viewMode === 'split') {
         await renderCodeForSteps([])
       } else {
@@ -1175,68 +1132,16 @@ export const WorkflowWorkbench: React.FC<Props> = ({
 
   // Shared Diagnostics Bottom Drawer (works identically across Steps, Split, and Code!)
   const diagnosticsDrawer = diagOpen && diag && (
-    <div className="border-t border-[color:var(--rf-edge)] bg-white max-h-48 flex flex-col shrink-0 z-20">
-      <div className="px-4 py-2 border-b border-[#f0f1f4] flex items-center justify-between gap-2 text-xs bg-[#fafbfd]">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="font-semibold text-[#18181b]">运行前静态体检</span>
-          <Badge variant="blue" className="font-mono">
-            {diag.lane_label}
-          </Badge>
-          <span className="font-mono text-[11px] text-[#64748b]">
-            健康分 {diag.score} · {diag.summary.errors} 错 / {diag.summary.warnings} 警
-          </span>
-        </div>
-        <button onClick={() => setDiagOpen(false)} className="p-1 rounded-lg hover:bg-[#f4f5f8] text-[#71717a]">
-          <X className="w-3.5 h-3.5" />
-        </button>
-      </div>
-      <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
-        {diag.issues.length === 0 ? (
-          <div className="py-3 text-center text-xs text-[#16a34a] flex items-center justify-center gap-1.5">
-            <CheckCircle2 className="w-4 h-4" /> 未发现配置或语法问题，可放心运行
-          </div>
-        ) : (
-          diag.issues.map((iss, idx) => (
-            <div
-              key={idx}
-              onClick={() => {
-                if (iss.step_id) {
-                  setSelectedStepId(iss.step_id)
-                  setShowInspector(true)
-                  setFlowScrollTick((t) => t + 1)
-                  setCodeFocusTick((t) => t + 1)
-                }
-              }}
-              className={cn(
-                'px-3 py-2 rounded-xl border text-xs flex items-start gap-2.5 transition',
-                iss.step_id && 'cursor-pointer hover:shadow-xs',
-                iss.severity === 'error'
-                  ? 'bg-[#fef2f2] border-[#fecaca] text-[#991b1b]'
-                  : iss.severity === 'warning'
-                  ? 'bg-[#fffbeb] border-[#fde68a] text-[#92400e]'
-                  : 'bg-[#eff6ff] border-[#bfdbfe] text-[#1e40af]'
-              )}
-            >
-              {iss.severity === 'error' ? (
-                <XCircle className="w-3.5 h-3.5 text-[#dc2626] mt-0.5 shrink-0" />
-              ) : iss.severity === 'warning' ? (
-                <AlertTriangle className="w-3.5 h-3.5 text-[#d97706] mt-0.5 shrink-0" />
-              ) : (
-                <Info className="w-3.5 h-3.5 text-[#2563eb] mt-0.5 shrink-0" />
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="font-medium">
-                  {iss.step_name ? `[${iss.step_name}] ` : ''}
-                  {iss.message}
-                </div>
-                {iss.suggestion && <div className="text-[11px] opacity-80 mt-0.5">{iss.suggestion}</div>}
-              </div>
-              <ChevronRight className="w-3.5 h-3.5 opacity-40 shrink-0 mt-0.5" />
-            </div>
-          ))
-        )}
-      </div>
-    </div>
+    <DiagnosticsDrawer
+      diag={diag}
+      onClose={() => setDiagOpen(false)}
+      onSelectStep={(stepId) => {
+        setSelectedStepId(stepId)
+        setShowInspector(true)
+        setFlowScrollTick((t) => t + 1)
+        setCodeFocusTick((t) => t + 1)
+      }}
+    />
   )
 
   return (
@@ -1632,8 +1537,8 @@ export const WorkflowWorkbench: React.FC<Props> = ({
                       totalStepCount={totalStepCount}
                       hasRunStates={!isCurrentWfRunning && Object.keys(stepStates).length > 0}
                       onClearRunStates={onClearRunStates}
-                      canUndo={undoStack.length > 0}
-                      canRedo={redoStack.length > 0}
+                      canUndo={canUndo}
+                      canRedo={canRedo}
                       isSplitView={viewMode === 'split'}
                       onUndo={handleUndo}
                       onRedo={handleRedo}
@@ -1773,43 +1678,15 @@ export const WorkflowWorkbench: React.FC<Props> = ({
 
               {/* Post-Record Non-Intrusive Review Floating Pill */}
               {postRecordSummary && !isCurrentWfRunning && (
-                <div className="absolute bottom-3 max-w-[95%] w-max left-1/2 -translate-x-1/2 z-20 flex flex-wrap justify-center items-center gap-2 px-3 py-1.5 rounded-xl bg-white/95 backdrop-blur-md border border-emerald-200 shadow-lg text-xs text-slate-700">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                  <span className="font-medium text-emerald-800 whitespace-nowrap">
-                    {tr(`本次新录 ${postRecordSummary.count} 步`, `Recorded ${postRecordSummary.count} steps`)}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={saving || codeSyncing || optBusy}
-                    onClick={() => void openReview('abstract')}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium transition whitespace-nowrap disabled:opacity-50"
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    {tr('AI 清洗抽象', 'AI abstract')}
-                  </button>
-                  {canOptimize && <button
-                    type="button"
-                    onClick={() => { setMenu('waits'); setPostRecordSummary(null) }}
-                    className="px-2 py-0.5 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-800 font-medium transition whitespace-nowrap"
-                  >
-                    {tr('精简等待', 'Optimize waits')}
-                  </button>}
-                  <button
-                    type="button"
-                    onClick={() => { setPostRecordSummary(null); void launchRun({}) }}
-                    className="px-2 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 font-medium transition whitespace-nowrap"
-                  >
-                    {tr('立即试跑', 'Test run')}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="关闭录制提示"
-                    onClick={() => setPostRecordSummary(null)}
-                    className="p-0.5 rounded-full text-slate-400 hover:text-slate-700"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                <PostRecordBanner
+                  count={postRecordSummary.count}
+                  disabled={saving || codeSyncing || optBusy}
+                  canOptimize={canOptimize}
+                  onAbstract={() => void openReview('abstract')}
+                  onOptimizeWaits={() => { setMenu('waits'); setPostRecordSummary(null) }}
+                  onTestRun={() => { setPostRecordSummary(null); void launchRun({}) }}
+                  onDismiss={() => setPostRecordSummary(null)}
+                />
               )}
             </div>
 
