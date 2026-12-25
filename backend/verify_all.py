@@ -65,7 +65,8 @@ def main():
 
     with TestClient(server_main.app) as client:
         print("3. Testing Desktop SPA (/), Mobile PWA (/mobile), Widget State & Mobile QR Info...")
-        assert str(client.get("/api/health").json()["version"]).startswith("2.")
+        from app.config import APP_VERSION
+        assert str(client.get("/api/health").json()["version"]) == APP_VERSION
         assert "Runfold" in client.get("/").text
         assert "Runfold" in client.get("/mobile").text
         minfo = client.get("/api/tools/mobile-info").json()
