@@ -87,7 +87,7 @@ Write-Host "=== Preparing Runfold Release $Tag ($TargetLabel) ===" -ForegroundCo
 
 $versionFiles = New-Object System.Collections.Generic.List[string]
 if ($Target -eq "desktop" -or $Target -eq "all") {
-    $versionFiles.AddRange(@(
+    $versionFiles.AddRange([string[]]@(
         "backend/app/config.py",
         "frontend/src/constants/release.ts",
         "frontend/package.json",
