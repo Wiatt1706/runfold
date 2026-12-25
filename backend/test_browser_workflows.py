@@ -1381,3 +1381,88 @@ class BrowserFlowTests(unittest.TestCase):
         runner_inst._run_steps_list(steps, ctx, WorkflowSettings(default_delay_ms=0, step_coupling=True), None, lambda *a: None)
         self.assertEqual(calls, ["悬停筛选", "点击一天内", "悬停筛选", "点击一天内"])
         self.assertIsNotNone(original_exec)
+
+    def test_loop_list_dedupe_ledger_excludes_both_approved_and_rejected_cards_on_future_runs(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from app import database
+        from app.core.runner import WorkflowRunner
+        from app.core.script_sdk import ExecutionContext
+        from app.models import DataPoolCreate, WorkflowSettings
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            with (
+                patch.object(database, "DB_PATH", tmp / "reviewed_ledger.db"),
+                patch.object(database, "SECRET_KEY_PATH", tmp / "key"),
+            ):
+                test_db = database.Database()
+                try:
+                    test_db.create_pool(DataPoolCreate(name="已审批卡片台账", mode="consume_once", initial_items=[]))
+                    with patch("app.core.script_sdk.db", test_db):
+                        page = Mock(url="https://www.douyin.com/search/demo")
+                        page.is_closed.return_value = False
+                        page.frames = []
+                        page.main_frame = Mock()
+                        w = WebSession(stealth_level="off", human_level="off")
+                        w._page = page
+                        w._context = Mock(pages=[page])
+                        w.park_mouse_neutral = Mock()
+
+                        clicked_ids: list[str] = []
+                        cards = [
+                            {"index": 0, "dom_index": 0, "uid": "u0", "text": "视频A", "href": "", "did": "vid_A", "attrs": {}, "visible": True, "left": 10, "top": 10, "width": 100, "height": 100, "fingerprint": "fp_A"},
+                            {"index": 1, "dom_index": 1, "uid": "u1", "text": "视频B", "href": "", "did": "vid_B", "attrs": {}, "visible": True, "left": 120, "top": 10, "width": 100, "height": 100, "fingerprint": "fp_B"},
+                            {"index": 2, "dom_index": 2, "uid": "u2", "text": "视频C", "href": "", "did": "vid_C", "attrs": {}, "visible": True, "left": 230, "top": 10, "width": 100, "height": 100, "fingerprint": "fp_C"},
+                        ]
+                        w.query_list_items = Mock(side_effect=lambda _s: list(cards))
+                        w.click_nth = Mock(side_effect=lambda _s, idx, **_k: clicked_ids.append(cards[idx]["did"]) or {"index": idx})
+
+                        ll_step = WorkflowStep(
+                            type="loop_list",
+                            params={
+                                "source_mode": "web_cards",
+                                "selector": ".card",
+                                "max_items": 5,
+                                "auto_scroll": False,
+                                "dedupe_pool": "已审批卡片台账",
+                                "dedupe_field": "item_key",
+                                "on_item_error": "continue_item",
+                            },
+                            children=[
+                                WorkflowStep(
+                                    type="human_approval",
+                                    params={
+                                        "title": "审批 {{item_id}}",
+                                        "approval_type": "confirm",
+                                        "on_reject": "skip_item",
+                                        "save_to": "dm_ok",
+                                    },
+                                ),
+                            ],
+                        )
+
+                        # Run 1: vid_A approved, vid_B rejected (skip_item), vid_C errors BEFORE approval completes!
+                        def fake_apr(**kw):
+                            if "vid_A" in kw.get("title", ""):
+                                return {"approved": True, "text": ""}
+                            if "vid_B" in kw.get("title", ""):
+                                return {"approved": False, "text": ""}
+                            raise RuntimeError("transient error before human decision")
+
+                        ctx1 = ExecutionContext("run_rev_1", {}, {}, Mock(), Mock(), Mock(), w, Mock(), lambda *a: None, lambda: None)
+                        ctx1.sleep = Mock()
+                        with patch("app.core.script_sdk.approval_manager.request_approval", side_effect=fake_apr):
+                            WorkflowRunner()._run_steps_list([ll_step], ctx1, WorkflowSettings(default_delay_ms=0), None, lambda *a: None)
+                        self.assertEqual(clicked_ids, ["vid_A", "vid_B", "vid_C"])
+
+                        # Run 2: BOTH vid_A (approved) and vid_B (rejected) are excluded! ONLY unreviewed vid_C runs!
+                        clicked_ids.clear()
+                        ctx2 = ExecutionContext("run_rev_2", {}, {}, Mock(), Mock(), Mock(), w, Mock(), lambda *a: None, lambda: None)
+                        ctx2.sleep = Mock()
+                        with patch("app.core.script_sdk.approval_manager.request_approval", return_value={"approved": True, "text": ""}):
+                            WorkflowRunner()._run_steps_list([ll_step], ctx2, WorkflowSettings(default_delay_ms=0), None, lambda *a: None)
+                        self.assertEqual(clicked_ids, ["vid_C"])
+                finally:
+                    test_db.close_pooled_connections()

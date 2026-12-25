@@ -589,6 +589,31 @@ def execute_list_items(
             pre_win = getattr(ctx, "_last_window_title", "")
 
             break_requested = False
+            ledger_recorded = False
+            ctx.vars["_card_human_reviewed"] = False
+            ctx.vars["_card_human_decision"] = ""
+
+            def _record_ledger(status_label: str) -> None:
+                nonlocal ledger_recorded
+                if ledger_recorded or not dedupe_pool:
+                    return
+                lkey = _card_ledger_key(live)
+                if not lkey:
+                    return
+                ledger_recorded = True
+                try:
+                    ctx.pool.push(
+                        dedupe_pool,
+                        {
+                            dedupe_field: lkey,
+                            "title": card_label,
+                            "href": str(live.get("href") or "")[:180],
+                            "status": status_label,
+                        },
+                    )
+                except Exception as ledger_err:
+                    log_fn(f"⚠ 写入去重台账「{dedupe_pool}」失败：{ledger_err}", "warn", step.id, step.name)
+
             try:
                 if click_before:
                     ctx.web.click_nth(selector, live.get("dom_index", live["index"]), uid=live.get("uid", ""), inner=click_inner)
@@ -621,32 +646,26 @@ def execute_list_items(
                             ctx._card_stack[-1]["region"] = fresh_r
                 _run_card_children(restore_web_page=False)
                 _return_to_list(return_mode, known_pages_before, list_url_before)
-                if dedupe_pool:
-                    lkey = _card_ledger_key(live)
-                    if lkey:
-                        try:
-                            ctx.pool.push(
-                                dedupe_pool,
-                                {
-                                    dedupe_field: lkey,
-                                    "title": card_label,
-                                    "href": str(live.get("href") or "")[:180],
-                                    "status": "已处理",
-                                },
-                            )
-                        except Exception as ledger_err:
-                            log_fn(f"⚠ 写入去重台账「{dedupe_pool}」失败：{ledger_err}", "warn", step.id, step.name)
+                _record_ledger(str(ctx.vars.get("_card_human_decision") or "已处理"))
                 processed += 1
             except _LoopContinueSignal:
+                # 凡在卡片内经过人工审批（如拒绝跳过）或显式跳过，均写入去重台账，后续运行直接排除
+                _record_ledger(str(ctx.vars.get("_card_human_decision") or "已跳过"))
                 processed += 1
                 _return_to_list(return_mode, known_pages_before, list_url_before)
             except _LoopBreakSignal:
+                if ctx.vars.get("_card_human_reviewed"):
+                    _record_ledger(str(ctx.vars.get("_card_human_decision") or "已审批"))
                 processed += 1
                 break_requested = True
                 _return_to_list(return_mode, known_pages_before, list_url_before)
             except (StopRequestedError, SkipRemainingError, TakeoverRecordError, WebAccessRestricted, ValueError):
+                if ctx.vars.get("_card_human_reviewed"):
+                    _record_ledger(str(ctx.vars.get("_card_human_decision") or "已审批"))
                 raise
             except Exception as item_err:
+                if ctx.vars.get("_card_human_reviewed"):
+                    _record_ledger(str(ctx.vars.get("_card_human_decision") or "已审批"))
                 ctx.web.check_access(stop_text=settings.web_stop_text)
                 if on_item_error == "continue_item":
                     failed_items += 1

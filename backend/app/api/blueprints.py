@@ -1120,6 +1120,12 @@ else:
                 "mode": "consume_once",
                 "items": [],
             },
+            {
+                "name": "案例_已审批卡片台账",
+                "description": "卡片级去重台账：凡是经过人工审批（无论批准或拒绝）或已处理的视频卡片均自动记入，后续运行直接跳过不再重复点开与审批",
+                "mode": "consume_once",
+                "items": [],
+            },
         ],
         "workflow": {
             "name": "案例10 · 抖音多车型搜索与今日视频私信（零 AI 双层循环）",
@@ -1140,6 +1146,9 @@ else:
                 "web_action_interval_ms": 1200,
                 "interruption_rules": [
                     {"kind": "web_text", "value": "请完成下列验证后继续", "window": ""},
+                    {"kind": "web_text", "value": "接收短信验证码", "window": ""},
+                    {"kind": "web_text", "value": "为确保是本人操作", "window": ""},
+                    {"kind": "web_text", "value": "请进行安全验证", "window": ""},
                 ],
             },
             "steps": [
@@ -1292,6 +1301,8 @@ else:
                                     ],
                                 },
                                 "dedupe": True,
+                                "dedupe_pool": "案例_已审批卡片台账",
+                                "dedupe_field": "item_key",
                                 "auto_scroll": True,
                                 "scroll_delta_y": 650,
                                 "scroll_wait_ms": 1100,
@@ -1548,6 +1559,37 @@ else:
                                         "timeout_ms": 10000,
                                     },
                                     comment="严格限定右侧评论输入框（排除左下角弹幕框），点击后向焦点富文本编辑器真实键入并完整性自检后回车发送",
+                                ),
+                                _step(
+                                    "bp10_v9b",
+                                    "condition_if",
+                                    "检测评论后是否弹出短信/安全验证（观察 1.8 秒）",
+                                    {
+                                        "cond_type": "web_element",
+                                        "selector": ':text("接收短信验证码"), :text("为确保是本人操作"), :text("请完成下列验证后继续"), input[placeholder*="请输入验证码"]',
+                                        "match_mode": "visible",
+                                        "wait_ms": 1800,
+                                        "within_current_card": False,
+                                        "negate": False,
+                                    },
+                                    comment="评论发送后若触发「接收短信验证码」等安全验证弹窗，立即推送远程接管屏幕供人工完成验证",
+                                    children=[
+                                        _step(
+                                            "bp10_v9b_takeover",
+                                            "human_approval",
+                                            "评论触发短信/安全验证：请人工接管屏幕完成验证",
+                                            {
+                                                "title": "评论触发短信验证码，请接管屏幕完成验证",
+                                                "prompt": "请在手机端点击「立即接管当前屏幕」完成短信验证码或安全验证（确认评论发出后点「完成并继续」）",
+                                                "approval_type": "remote_takeover",
+                                                "capture_mode": "full_screen",
+                                                "allow_takeover": True,
+                                                "timeout_sec": 600,
+                                                "on_reject": "skip_item",
+                                                "save_to": "comment_verify_assist",
+                                            },
+                                        ),
+                                    ],
                                 ),
                                 _step(
                                     "bp10_v10",

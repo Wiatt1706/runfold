@@ -535,8 +535,12 @@ class StepExecutor(ABC):
             )
 
             save_var = str(p.get("save_to") or "captcha_code")
+            approved_flag = bool(apr_res.get("approved", False))
             ctx.vars[save_var] = apr_res.get("text", "")
-            ctx.vars[f"{save_var}_approved"] = bool(apr_res.get("approved", False))
+            ctx.vars[f"{save_var}_approved"] = approved_flag
+            # 标记当前循环项已经过人工审批（无论批准或拒绝），供列表循环去重台账永久排除，防止后续重复审批/重复操作
+            ctx.vars["_card_human_reviewed"] = True
+            ctx.vars["_card_human_decision"] = "已批准" if approved_flag else "已拒绝跳过"
             if apr_res.get("point"):
                 ctx.vars[f"{save_var}_point"] = apr_res["point"]
             if apr_res.get("extra_vars"):
