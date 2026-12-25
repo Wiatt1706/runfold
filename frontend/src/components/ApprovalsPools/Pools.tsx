@@ -12,7 +12,17 @@ import { api } from '../../api/client'
 import type { AIUsageSummary, DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision, ViewSortRule } from '../../types'
 import { hasLockedPoolRows, isPoolRowLocked, poolStates, reviewActions } from '../../utils/poolRows'
 import { Back, Empty, OpsDialog, Pager, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
-import type { Props } from './ApprovalsPoolsView'
+import type { ActiveRunInfo, ApprovalItem } from '../../types'
+
+export interface PoolsProps {
+  approvals: ApprovalItem[]
+  activeRuns: ActiveRunInfo[]
+  pools: DataPool[]
+  onRefresh: () => Promise<void>
+  onOpenMobileModal: () => void
+  onNotify: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void
+}
+type Props = PoolsProps
 import { ImportRecords } from './ImportRecords'
 import type { NewRows } from './PasteRecords'
 import { PoolRecords, RecordDrawer } from './PoolRecords'

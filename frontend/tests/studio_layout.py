@@ -667,6 +667,7 @@ def check():
 
         page.set_viewport_size({"width": 830, "height": 640})
         click("展开导航")
+        click("更多工具")
         click("中控画布")
         page.locator("header h1").get_by_text("中控画布").first.wait_for()
         page.keyboard.press("Control+k")

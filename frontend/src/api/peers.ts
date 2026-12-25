@@ -1,6 +1,16 @@
 import { req } from './client'
 import { drawTiles, type DesktopSample } from './desktopStream'
 import type { ShareStatus } from './remote'
+import {
+  DEFAULT_STUN_SERVERS,
+  bytesToHex,
+  deriveAesGcmKey,
+  importHmacKey,
+  safeCloseDataChannel,
+  safeClosePeerConnection,
+  signHmacParts,
+  waitForIceGathering,
+} from './remoteTransport'
 import type {
   CanvasGroup,
   CanvasPrefs,
@@ -135,30 +145,14 @@ export const peersApi = {
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
-const toHex = (data: Uint8Array) => Array.from(data, n => n.toString(16).padStart(2, '0')).join('')
+const toHex = bytesToHex
 const LOD_ORDER: Array<'micro' | 'thumb' | 'preview' | 'economy' | 'balanced' | 'clear'> = [
   'micro', 'thumb', 'preview', 'economy', 'balanced', 'clear',
 ]
-const RTC_ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-]
-
-async function importHmac(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-}
-
-async function hmacSign(key: CryptoKey, ...parts: string[]): Promise<string> {
-  const bytes = await crypto.subtle.sign('HMAC', key, encoder.encode(parts.join('\n')))
-  return toHex(new Uint8Array(bytes))
-}
-
-async function deriveAes(hmacKey: CryptoKey, nonce: string, label: string, usage: KeyUsage): Promise<CryptoKey> {
-  const hexDigest = await hmacSign(hmacKey, nonce, label)
-  const raw = Uint8Array.from(hexDigest.match(/../g)!, s => parseInt(s, 16))
-  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [usage])
-}
+const RTC_ICE_SERVERS: RTCIceServer[] = DEFAULT_STUN_SERVERS
+const importHmac = importHmacKey
+const hmacSign = signHmacParts
+const deriveAes = deriveAesGcmKey
 
 export interface PeerStreamTelemetry {
   status: 'connecting' | 'live' | 'paused' | 'offline' | 'error'
@@ -629,20 +623,10 @@ export function openPeerStream(options: {
       window.cancelAnimationFrame(rtcRaf)
       rtcRaf = 0
     }
-    if (rtcChannel) {
-      const channel = rtcChannel
-      rtcChannel = null
-      channel.onopen = channel.onclose = channel.onerror = channel.onmessage = null
-      try { channel.close() } catch { /* ignore */ }
-    }
-    if (rtc) {
-      const pc = rtc
-      rtc = null
-      pc.onconnectionstatechange = null
-      pc.ontrack = null
-      pc.onicecandidate = null
-      try { pc.close() } catch { /* ignore */ }
-    }
+    safeCloseDataChannel(rtcChannel)
+    rtcChannel = null
+    safeClosePeerConnection(rtc)
+    rtc = null
     if (rtcStream) {
       rtcStream.getTracks().forEach(track => { try { track.stop() } catch { /* ignore */ } })
       rtcStream = null
@@ -659,22 +643,7 @@ export function openPeerStream(options: {
     rtcDecodedPrev = 0
   }
 
-  function waitIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
-    if (pc.iceGatheringState === 'complete') return Promise.resolve()
-    return new Promise(resolve => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        pc.removeEventListener('icegatheringstatechange', onChange)
-        window.clearTimeout(timer)
-        resolve()
-      }
-      const onChange = () => { if (pc.iceGatheringState === 'complete') finish() }
-      const timer = window.setTimeout(finish, timeoutMs)
-      pc.addEventListener('icegatheringstatechange', onChange)
-    })
-  }
+  const waitIce = waitForIceGathering
 
   function rtcStartRender() {
     if (rtcRaf) return

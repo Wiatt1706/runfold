@@ -1,10 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import {
   Bell,
-  Check,
   CheckCheck,
-  ChevronDown,
-  Clock3,
   Crosshair,
   FlaskConical,
   Link2,
@@ -12,20 +9,14 @@ import {
   RefreshCw,
   ShieldAlert,
   Smartphone,
-  Trash2,
   WifiOff,
   X,
 } from 'lucide-react'
 import { api } from '../../api/client'
 import type { PeerStreamTelemetry } from '../../api/peers'
-import { checkRun } from '../../api/remote'
 import { t } from '../../locale'
 import type { ActiveRunInfo, ApprovalItem, RemotePeer } from '../../types'
-
-type Reply = {
-  text?: string
-  point?: { file: string; x: number; y: number }
-}
+import { ApprovalCard, AssistanceCard, type ApprovalDraft } from '../Approvals/ApprovalCard'
 
 export interface DeviceReminderItem {
   id: string
@@ -37,22 +28,6 @@ export interface DeviceReminderItem {
   detail: string
   timeLabel: string
   actionKind: 'pair' | 'reconnect' | 'locate'
-}
-
-const kinds: Record<string, string> = {
-  remote_takeover: t('远程接管', 'Takeover'),
-  confirm: t('确认请求', 'Confirm'),
-  choice: t('选项审批', 'Choice'),
-  click_point: t('位置标记', 'Mark point'),
-  text_input: t('文本输入', 'Text input'),
-}
-
-const states: Record<string, string> = {
-  pending: t('待处理', 'Pending'),
-  approved: t('已同意', 'Approved'),
-  rejected: t('已拒绝', 'Rejected'),
-  cancelled: t('已取消', 'Cancelled'),
-  timeout: t('已超时', 'Timed out'),
 }
 
 interface Props {
@@ -86,7 +61,7 @@ export const ApprovalsDrawer: React.FC<Props> = ({
   const [showHistory, setShowHistory] = useState(false)
   const [expandedId, setExpandedId] = useState('')
   const [busy, setBusy] = useState(false)
-  const [drafts, setDrafts] = useState<Record<string, Reply>>({})
+  const [drafts, setDrafts] = useState<Record<string, ApprovalDraft>>({})
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(new Set())
 
   const assists = activeRuns.filter(run => run.assistance)
@@ -148,9 +123,8 @@ export const ApprovalsDrawer: React.FC<Props> = ({
     }
   }
 
-  const dismissReminder = (id: string, msg?: string) => {
+  const dismissReminder = (id: string) => {
     setDismissedIds(prev => new Set(prev).add(id))
-    if (msg) onNotify(msg, 'success')
   }
 
   const showDevicesSection = (tab === 'all' || tab === 'devices') && deviceReminders.length > 0
@@ -165,52 +139,35 @@ export const ApprovalsDrawer: React.FC<Props> = ({
       aria-label={t('中控提醒与待办', 'Control Center Reminders & Todos')}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      {/* Single Clean Header Row */}
       <div className="cc-inbox-head">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="size-8 rounded-xl bg-[#0071e3]/10 text-[#0071e3] grid place-items-center shrink-0">
             <Bell size={15} />
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-[14px] font-semibold text-[#0f172a] tracking-[-0.01em]">{t('提醒待办', 'Reminders')}</h2>
-              {totalPending > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-semibold leading-none">
-                  {totalPending}
-                </span>
-              )}
-            </div>
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-[14px] font-semibold text-[#0f172a] tracking-[-0.01em]">{t('提醒待办', 'Reminders')}</h2>
+            {totalPending > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-semibold leading-none">
+                {totalPending}
+              </span>
+            )}
           </div>
         </div>
 
-        {/* Centered Compact Tabs */}
         <div className="cc-inbox-tabs" role="tablist">
           {([
             ['all', t('全部', 'All')],
             ['devices', t('设备', 'Devices')],
             ['approvals', t('审批', 'Approvals')],
           ] as const).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              role="tab"
-              aria-selected={tab === key}
-              onClick={() => setTab(key)}
-            >
+            <button key={key} type="button" role="tab" aria-selected={tab === key} onClick={() => setTab(key)}>
               {label}
             </button>
           ))}
         </div>
 
-        {/* Quiet Utility Actions */}
         <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            disabled={busy}
-            className="cc-inbox-icon-btn"
-            title={t('刷新待办', 'Refresh')}
-            onClick={() => void act(async () => {})}
-          >
+          <button type="button" disabled={busy} className="cc-inbox-icon-btn" title={t('刷新待办', 'Refresh')} onClick={() => void act(async () => {})}>
             <RefreshCw size={13} className={busy ? 'animate-spin' : ''} />
           </button>
           <button
@@ -227,18 +184,12 @@ export const ApprovalsDrawer: React.FC<Props> = ({
           >
             <FlaskConical size={13} />
           </button>
-          <button
-            type="button"
-            aria-label={t('收起待办面板', 'Close reminders panel')}
-            className="cc-inbox-icon-btn"
-            onClick={onClose}
-          >
+          <button type="button" aria-label={t('收起待办面板', 'Close reminders panel')} className="cc-inbox-icon-btn" onClick={onClose}>
             <X size={15} />
           </button>
         </div>
       </div>
 
-      {/* Unified Breathable Feed Body */}
       <div className="cc-inbox-body">
         {isCompletelyEmpty ? (
           <div className="py-12 px-6 text-center space-y-2">
@@ -252,35 +203,17 @@ export const ApprovalsDrawer: React.FC<Props> = ({
           </div>
         ) : (
           <div className="p-3.5 space-y-2.5">
-            {/* 1. Active Run Assistance Cards */}
             {showAssistsSection && assists.map(run => (
-              <div key={run.run_id} className="cc-inbox-card cc-inbox-card-warn">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[11px] font-medium text-amber-700">{run.workflow_name} · {run.current_step_name}</div>
-                  <div className="text-[12.5px] font-semibold text-[#0f172a] mt-0.5">{run.assistance?.message}</div>
-                </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  className="cc-inbox-primary-btn shrink-0"
-                  onClick={() => void act(() => checkRun(run))}
-                >
-                  {run.assistance?.retry ? t('确认重试', 'Retry') : t('处理复查', 'Verify')}
-                </button>
-              </div>
+              <AssistanceCard key={run.run_id} run={run} busy={busy} onAct={fn => void act(fn)} />
             ))}
 
-            {/* 2. Connected Device Reminders */}
             {showDevicesSection && deviceReminders.map(rem => {
               const targetPeer = peers.find(p => p.id === rem.peerId)
               return (
                 <div key={rem.id} className="cc-inbox-card">
                   <div className={`size-8 rounded-xl grid place-items-center shrink-0 mt-0.5 ${
-                    rem.severity === 'action'
-                      ? 'bg-[#0071e3]/10 text-[#0071e3]'
-                      : rem.severity === 'warn'
-                        ? 'bg-amber-50 text-amber-600'
-                        : 'bg-emerald-50 text-emerald-600'
+                    rem.severity === 'action' ? 'bg-[#0071e3]/10 text-[#0071e3]'
+                      : rem.severity === 'warn' ? 'bg-amber-50 text-amber-600' : 'bg-emerald-50 text-emerald-600'
                   }`}>
                     {rem.actionKind === 'reconnect' ? <WifiOff size={14} /> : rem.actionKind === 'pair' ? <Link2 size={14} /> : <ShieldAlert size={14} />}
                   </div>
@@ -319,7 +252,6 @@ export const ApprovalsDrawer: React.FC<Props> = ({
               )
             })}
 
-            {/* 3. Workflow Approvals Section */}
             {showApprovalsSection && (
               <div className="space-y-2 pt-1">
                 {tab === 'approvals' && (
@@ -329,106 +261,24 @@ export const ApprovalsDrawer: React.FC<Props> = ({
                         ? t(`历史记录 (${historyApprovals.length})`, `History (${historyApprovals.length})`)
                         : t(`待处理审批 (${pendingApprovals.length})`, `Pending (${pendingApprovals.length})`)}
                     </span>
-                    <button
-                      type="button"
-                      className="text-[11.5px] font-medium text-[#0071e3] hover:underline"
-                      onClick={() => setShowHistory(v => !v)}
-                    >
+                    <button type="button" className="text-[11.5px] font-medium text-[#0071e3] hover:underline" onClick={() => setShowHistory(v => !v)}>
                       {showHistory ? t('返回待处理', 'Show pending') : t(`查看历史 (${historyApprovals.length})`, `History (${historyApprovals.length})`)}
                     </button>
                   </div>
                 )}
-
-                {visibleApprovals.map(a => {
-                  const isExpanded = expandedId === a.id
-                  const isOpen = a.status === 'pending'
-                  const draft = drafts[a.id] || {}
-                  const text = draft.text || ''
-                  const resolve = (approved: boolean) => {
-                    const data = a.approval_type === 'choice' ? { choice: text }
-                      : a.approval_type === 'remote_takeover' ? { text: 'remote_takeover_done' }
-                        : { text }
-                    void act(() => api.resolveApproval(a.id, { approved, ...(approved ? data : {}) }))
-                  }
-
-                  return (
-                    <div key={a.id} className="cc-inbox-card flex-col !items-stretch">
-                      <button
-                        type="button"
-                        className="flex items-start justify-between gap-2 text-left w-full"
-                        onClick={() => setExpandedId(isExpanded ? '' : a.id)}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                              isOpen ? 'bg-blue-50 text-[#0071e3]' : a.status === 'approved' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'
-                            }`}>
-                              {isOpen ? (kinds[a.approval_type] || a.approval_type) : (states[a.status] || a.status)}
-                            </span>
-                            <span className="text-[11px] text-[#64748b] truncate">{a.workflow_name || a.run_id}</span>
-                          </div>
-                          <div className="text-[13px] font-semibold text-[#0f172a] mt-1">{a.title}</div>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-[10.5px] text-slate-400 shrink-0 mt-0.5">
-                          <Clock3 size={11} />
-                          <span>{(a.resolved_at || a.created_at).slice(11, 16)}</span>
-                          <ChevronDown size={13} className={`transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
-                        </div>
-                      </button>
-
-                      {isExpanded && (
-                        <div className="pt-2.5 mt-2.5 border-t border-slate-100 space-y-2.5">
-                          {a.prompt && <p className="text-[12px] text-[#475569] whitespace-pre-wrap leading-relaxed">{a.prompt}</p>}
-                          {isOpen && a.approval_type === 'text_input' && (
-                            <input
-                              className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] text-[12px] text-[#0f172a] outline-none focus:bg-white focus:ring-2 focus:ring-[#0071e3]/20"
-                              placeholder={t('输入回复内容…', 'Enter response…')}
-                              value={text}
-                              onChange={(e) => setDrafts(prev => ({ ...prev, [a.id]: { ...draft, text: e.target.value } }))}
-                            />
-                          )}
-                          {isOpen && a.approval_type === 'choice' && a.options.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5">
-                              {a.options.map(opt => (
-                                <button
-                                  key={opt}
-                                  type="button"
-                                  onClick={() => setDrafts(prev => ({ ...prev, [a.id]: { ...draft, text: opt } }))}
-                                  className={`h-7 px-3 rounded-full text-[11.5px] font-medium border transition-colors ${
-                                    text === opt ? 'border-[#0071e3] bg-[#0071e3]/10 text-[#0071e3]' : 'border-slate-200 text-slate-600 hover:bg-slate-50'
-                                  }`}
-                                >
-                                  {opt}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          <div className="flex items-center justify-end gap-2">
-                            {isOpen ? (
-                              <>
-                                <button type="button" disabled={busy} className="cc-inbox-ghost-btn text-red-600" onClick={() => resolve(false)}>
-                                  {t('拒绝', 'Reject')}
-                                </button>
-                                <button type="button" disabled={busy} className="cc-inbox-primary-btn" onClick={() => resolve(true)}>
-                                  <Check size={12} />{t('确认提交', 'Approve')}
-                                </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                className="cc-inbox-quiet-btn text-red-500 hover:text-red-700 inline-flex items-center gap-1"
-                                onClick={() => void act(() => api.deleteApproval(a.id))}
-                              >
-                                <Trash2 size={11} />{t('删除记录', 'Delete')}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
+                {visibleApprovals.map(a => (
+                  <ApprovalCard
+                    key={a.id}
+                    item={a}
+                    expanded={expandedId === a.id}
+                    onToggle={() => setExpandedId(expandedId === a.id ? '' : a.id)}
+                    draft={drafts[a.id] || {}}
+                    onDraftChange={next => setDrafts(prev => ({ ...prev, [a.id]: next }))}
+                    busy={busy}
+                    onAct={fn => void act(fn)}
+                    compact
+                  />
+                ))}
               </div>
             )}
           </div>

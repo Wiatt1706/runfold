@@ -4,14 +4,13 @@ import { t } from '../../locale'
 import { api } from '../../api/client'
 import type { DataPool } from '../../types'
 import { OpsDialog } from '../Operations'
-import type { Props } from './ApprovalsPoolsView'
-import type { Act } from './Pools'
+import type { Act, PoolsProps } from './Pools'
 
 export function ImportRecords({ pool, busy, act, notify, done, close }: {
   pool: DataPool
   busy: boolean
   act: Act
-  notify: Props['onNotify']
+  notify: PoolsProps['onNotify']
   done: () => void
   close: () => void
 }) {

@@ -637,7 +637,7 @@ def check_workspace(db):
         click("← 返回模板列表")
         page.keyboard.press("Escape")
         page.set_viewport_size({"width": 1320, "height": 800})
-        click("中控画布 · 2")
+        click("人工审批 · 2")
         page.get_by_placeholder("输入回复").fill("T-001")
         page.locator(".ops-row").filter(has_text="标记位置测试").click()
         page.locator(".review-image img").click()

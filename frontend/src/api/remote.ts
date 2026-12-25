@@ -1,5 +1,6 @@
 import { getStoredPin, isRelayEndpoint, req, resolveApiBase } from './client'
 import { desktopStream } from './desktopStream'
+import { bytesToHex, importHmacKey, signHmacParts } from './remoteTransport'
 import { clientRoute } from '../runtime'
 import type { ActiveRunInfo, ApprovalItem } from '../types'
 
@@ -97,20 +98,15 @@ export function checkRun(run: ActiveRunInfo, signal?:AbortSignal) {
   })
 }
 
-const hex = (data: Uint8Array) => Array.from(data, n => n.toString(16).padStart(2,'0')).join('')
+const hex = bytesToHex
 const sha256Hex = async (data: Uint8Array | string) => {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', copy.buffer)))
 }
-const importSecret = (secret:string) => crypto.subtle.importKey('raw',new TextEncoder().encode(secret),
-  {name:'HMAC',hash:'SHA-256'},false,['sign'])
-
-async function sign(key: CryptoKey, ...parts: string[]) {
-  const bytes = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(parts.join('\n')))
-  return hex(new Uint8Array(bytes))
-}
+const importSecret = importHmacKey
+const sign = signHmacParts
 
 // The native app keeps its origin when a PC switches between LAN and a public URL.
 // IndexedDB can store a non-extractable CryptoKey without serializing it to JS.
