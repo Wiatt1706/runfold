@@ -1,6 +1,6 @@
 {
   "name": "autoforge-mobile-app",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "description": "Runfold Mobile Native Android/iOS App powered by Capacitor",
   "scripts": {
