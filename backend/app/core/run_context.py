@@ -6,7 +6,6 @@ import os
 import re
 from typing import Any, Callable
 
-from app.core.script_sdk import ExecutionContext
 from app.models import WorkflowStep
 
 
@@ -96,7 +95,7 @@ class _LoopFrame:
       内层循环因此可以安全读取外层当前项
     """
 
-    def __init__(self, ctx: ExecutionContext, item_var: str) -> None:
+    def __init__(self, ctx: Any, item_var: str) -> None:
         self.ctx = ctx
         self.keys = tuple(_LOOP_PUBLISHED_FIXED_KEYS) + (item_var, f"{item_var}_id", f"{item_var}_remaining")
         self.values: dict[str, Any] = {}
@@ -143,13 +142,13 @@ class _LoopFrame:
             self.ctx.vars["outer"] = self.prev_outer
 
 
-def _sync_loop_frame(ctx: ExecutionContext) -> None:
+def _sync_loop_frame(ctx: Any) -> None:
     frames = getattr(ctx, "_loop_frames", None)
     if frames:
         frames[-1].sync()
 
 
-def _restore_loop_scope_after_children(ctx: ExecutionContext, pre_page: Any, pre_win: str) -> None:
+def _restore_loop_scope_after_children(ctx: Any, pre_page: Any, pre_win: str) -> None:
     """子步骤（尤其内层循环）可能切走浏览器标签页或目标窗口，跑完后把作用域交还给本层循环。"""
     try:
         if pre_page is not None and not pre_page.is_closed():

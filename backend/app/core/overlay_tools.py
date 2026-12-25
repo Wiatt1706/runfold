@@ -10,29 +10,22 @@ import time
 from typing import Any, Optional
 
 from app.config import BACKEND_DIR, SERVER_PORT, IS_FROZEN
+from app.core import runtime_owner as _runtime_owner
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
-_overlay_pids_lock = threading.Lock()
-_overlay_pids: set[int] = set()
-
 
 def register_overlay_pid(pid: Optional[int]) -> None:
-    if pid:
-        with _overlay_pids_lock:
-            _overlay_pids.add(int(pid))
+    _runtime_owner.register_overlay_pid(pid)
 
 
 def unregister_overlay_pid(pid: Optional[int]) -> None:
-    if pid:
-        with _overlay_pids_lock:
-            _overlay_pids.discard(int(pid))
+    _runtime_owner.unregister_overlay_pid(pid)
 
 
 def get_active_overlay_pids() -> set[int]:
     """Return PIDs of all currently running AutoForge floating overlays (pill, HUD, cropper, picker)."""
-    with _overlay_pids_lock:
-        return set(_overlay_pids)
+    return _runtime_owner.get_active_overlay_pids()
 
 
 def _overlay_cmd(mode: str, *args: str) -> list[str]:

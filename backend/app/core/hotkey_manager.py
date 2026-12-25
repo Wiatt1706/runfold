@@ -44,6 +44,11 @@ class HotkeyManager:
         self._native_guard: Any = None
         self._native_poll_stop = threading.Event()
         self._native_poll_thread: Optional[threading.Thread] = None
+        self._recorder: Any = None
+
+    def set_recorder_controller(self, rec: Any) -> None:
+        """Register the active ActionRecorder without importing recorder back into hotkey_manager."""
+        self._recorder = rec
 
     def start(self) -> None:
         self.reload()
@@ -131,7 +136,6 @@ class HotkeyManager:
                 print(f"[HotkeyManager] 注册全局热键失败: {e}")
 
     def _on_emergency_stop(self, reason: str = "hotkey") -> None:
-        from app.core.recorder import recorder
         from app.core.overlay_tools import toolbox_manager
         from app.engine.action_contract import safety_gate_broker
 
@@ -144,8 +148,9 @@ class HotkeyManager:
             pass
         stopped = runner.stop_all()
         rec_stopped = False
-        if recorder.is_recording:
-            recorder.stop()
+        rec = self._recorder
+        if rec is not None and rec.is_recording:
+            rec.stop()
             toolbox_manager.close_recorder_pill()
             rec_stopped = True
         label = "连按两下 Esc" if reason == "double_esc" else "全局热键 F12"

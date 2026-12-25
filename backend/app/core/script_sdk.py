@@ -425,7 +425,8 @@ class _ApprovalFacade:
         step_id: str = "",
         step_name: str = "",
     ) -> dict[str, Any]:
-        from app.core.runner import runner
+        import importlib
+        runner = importlib.import_module("app.core.runner").runner
 
         handle = runner._get(self._run_id) if self._run_id else None
         takeover = bool(handle and (approval_type == "remote_takeover" or allow_takeover))
@@ -558,7 +559,8 @@ class _AIFacade:
     ) -> dict[str, Any]:
         from app.core.ai_agent import run_bounded_agent
         from app.core.run_context import AgentStepError
-        from app.core.runner import runner
+        import importlib
+        runner = importlib.import_module("app.core.runner").runner
 
         handle = runner._get(self._ctx.run_id) if self._ctx.run_id else None
         namespace = self._ctx._workflow_id or self._ctx.run_id
@@ -733,7 +735,8 @@ class ExecutionContext:
 
     def wait_ready(self, **options: Any) -> dict[str, Any]:
         """Use the same readiness checks in a Python step and in the visual editor."""
-        from app.core.runner import runner
+        import importlib
+        runner = importlib.import_module("app.core.runner").runner
         from app.models import WorkflowSettings
         step = WorkflowStep(type="wait", params={**options, "smart_wait": True})
         return runner._execute_step_core(step, self, WorkflowSettings(), None, 0)

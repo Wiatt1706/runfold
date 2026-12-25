@@ -442,7 +442,7 @@ class StreamingCopilotHub:
             except Exception:
                 pass
         try:
-            from app.core.runner import broadcaster
+            from app.engine.event_bus import broadcaster
 
             broadcaster.emit("copilot_event", payload)
         except Exception:

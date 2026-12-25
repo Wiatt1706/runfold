@@ -77,3 +77,4 @@ class EventBus:
 
 
 EventBroadcaster = EventBus
+broadcaster = EventBus()

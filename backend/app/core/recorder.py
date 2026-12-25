@@ -10,6 +10,14 @@ from typing import Any, Callable, Optional
 from pynput import keyboard, mouse
 
 from app.config import THUMBNAILS_DIR
+from app.core.input_engine import (
+    BROWSER_PROCESSES,
+    _EDITABLE_UIA_TYPES,
+    _STATE_SYSTEM_READONLY,
+    _build_uia_control_id,
+    _get_process_name_by_pid,
+    _read_focused_editable_uia,
+)
 from app.core.window_engine import get_window_at_point
 from app.models import WorkflowStep, new_id
 
@@ -73,18 +81,6 @@ IGNORED_WINDOW_MARKERS = (
     "Runfold 屏幕拾取",
 )
 
-BROWSER_PROCESSES = {
-    "chrome.exe",
-    "msedge.exe",
-    "firefox.exe",
-    "brave.exe",
-    "360chrome.exe",
-    "360se.exe",
-    "qqbrowser.exe",
-    "opera.exe",
-    "vivaldi.exe",
-}
-
 EPHEMERAL_SHELL_PROCESSES = {
     "searchhost.exe",
     "searchapp.exe",
@@ -102,144 +98,8 @@ EPHEMERAL_SHELL_CLASSES = {
 }
 
 
-_EDITABLE_UIA_TYPES = {"EditControl", "ComboBoxControl", "DocumentControl"}
-_STATE_SYSTEM_READONLY = 0x40
-
-
 def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef" for ch in text)
-
-
-def _get_process_name_by_pid(pid: int) -> str:
-    if not pid:
-        return ""
-    try:
-        kernel32 = ctypes.windll.kernel32
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-        if not h:
-            return ""
-        try:
-            buf = ctypes.create_unicode_buffer(512)
-            size = ctypes.c_uint(512)
-            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                path = buf.value
-                return path.rsplit("\\", 1)[-1].lower()
-        finally:
-            kernel32.CloseHandle(h)
-    except Exception:
-        pass
-    return ""
-
-
-def _build_uia_control_id(ctrl: Any, ctype: str) -> str:
-    try:
-        rid = tuple(ctrl.GetRuntimeId() or ())
-    except Exception:
-        rid = ()
-    try:
-        hwnd = int(getattr(ctrl, "NativeWindowHandle", 0) or 0)
-    except Exception:
-        hwnd = 0
-    try:
-        aid = str(getattr(ctrl, "AutomationId", "") or "")
-    except Exception:
-        aid = ""
-    return f"{ctype}:{hwnd}:{rid}:{aid}"
-
-
-def _read_focused_editable_uia() -> Optional[tuple[str, str]]:
-    """
-    Strictly read text ONLY from a genuinely editable focused Windows text input control.
-    Returns `(control_id, text)` or `None` if focus is on a non-editable control (e.g., ButtonControl,
-    HyperlinkControl, browser webpage DocumentControl, read-only field, password box).
-    Prevents ARIA button labels like 'AI 模式按钮，按 Enter ...' from EVER polluting recorded input!
-    """
-    try:
-        import uiautomation as auto
-
-        with auto.UIAutomationInitializerInThread():
-            ctrl = auto.GetFocusedControl()
-            if not ctrl:
-                return None
-
-            ctype = str(getattr(ctrl, "ControlTypeName", "") or "")
-            if ctype not in _EDITABLE_UIA_TYPES:
-                return None
-
-            try:
-                if getattr(ctrl, "IsPassword", False):
-                    return None
-                if hasattr(ctrl, "IsEnabled") and not ctrl.IsEnabled:
-                    return None
-            except Exception:
-                pass
-
-            proc_name = ""
-            try:
-                pid = int(getattr(ctrl, "ProcessId", 0) or 0)
-                proc_name = _get_process_name_by_pid(pid)
-            except Exception:
-                proc_name = ""
-            is_browser = proc_name in BROWSER_PROCESSES
-
-            # Check LegacyIAccessible readonly flag early
-            is_legacy_readonly = False
-            legacy_val: Optional[str] = None
-            try:
-                lp = ctrl.GetLegacyIAccessiblePattern()
-                if lp:
-                    state = int(getattr(lp, "State", 0) or 0)
-                    if state & _STATE_SYSTEM_READONLY:
-                        is_legacy_readonly = True
-                    if lp.Value is not None:
-                        legacy_val = str(lp.Value)
-            except Exception:
-                pass
-
-            cid = _build_uia_control_id(ctrl, ctype)
-
-            # 1) ValuePattern (HTML <input>/<textarea>/combobox, Windows Search, Win32 Edit, WPF TextBox)
-            #    STRICTLY reject IsReadOnly=True (which immediately filters Chrome's webpage DocumentControl!)
-            try:
-                vp = ctrl.GetValuePattern()
-                if vp is not None:
-                    if getattr(vp, "IsReadOnly", False):
-                        return None
-                    if vp.Value is not None:
-                        val = str(vp.Value)
-                        if len(val) <= 3000:
-                            return cid, val
-            except Exception:
-                pass
-
-            if is_legacy_readonly:
-                return None
-
-            # 2) LegacyIAccessiblePattern.Value (NEVER .Name!) for EditControl / ComboBoxControl
-            if ctype in ("EditControl", "ComboBoxControl") and legacy_val is not None and len(legacy_val) <= 3000:
-                return cid, legacy_val
-
-            # 3) TextPattern:
-            #    - NEVER use TextPattern on ComboBoxControl (in Chromium, Google's search combobox subtree
-            #      can contain sibling buttons such as 'AI 模式按钮，按 Enter ...'!)
-            #    - NEVER use TextPattern on a browser webpage DocumentControl (reads the entire webpage!)
-            if ctype == "ComboBoxControl":
-                return None
-            if ctype == "DocumentControl" and is_browser:
-                return None
-
-            try:
-                tp = ctrl.GetTextPattern()
-                if tp:
-                    val = str(tp.DocumentRange.GetText(3000))
-                    if val is not None:
-                        return cid, val.rstrip("\r\n")
-            except Exception:
-                pass
-    except Exception:
-        pass
-    return None
 
 
 def _read_focused_uia_text() -> Optional[str]:
@@ -735,6 +595,7 @@ class ActionRecorder:
 
             try:
                 from app.core.hotkey_manager import hotkey_manager
+                hotkey_manager.set_recorder_controller(self)
                 hotkey_manager.stop()
             except Exception:
                 pass

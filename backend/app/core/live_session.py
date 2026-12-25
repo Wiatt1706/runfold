@@ -554,7 +554,9 @@ def create_live_session(
     key = str(cfg.provider or "").strip().lower()
     if key in ("openai_realtime", "gemini_live") and key not in _REALTIME_ADAPTERS:
         try:
-            import app.core.realtime_adapter  # noqa: F401
+            import importlib
+
+            importlib.import_module("app.core.realtime_adapter")
         except Exception as exc:
             logger.debug("Realtime adapter load failed: %s", exc)
     if key in _REALTIME_ADAPTERS:

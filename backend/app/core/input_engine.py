@@ -128,13 +128,147 @@ def _flush_foreground_window_queue(hwnd: int, timeout_ms: int = 200) -> None:
         pass
 
 
-def _read_focused_editable_uia_fast() -> Optional[tuple[str, str]]:
-    """Reuse recorder's strict editable-only UIA probe (never reads buttons or read-only pages)."""
+BROWSER_PROCESSES = {
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "360chrome.exe",
+    "360se.exe",
+    "qqbrowser.exe",
+    "opera.exe",
+    "vivaldi.exe",
+}
+_EDITABLE_UIA_TYPES = {"EditControl", "ComboBoxControl", "DocumentControl"}
+_STATE_SYSTEM_READONLY = 0x40
+
+
+def _get_process_name_by_pid(pid: int) -> str:
+    if not pid:
+        return ""
     try:
-        from app.core.recorder import _read_focused_editable_uia
-        return _read_focused_editable_uia()
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = ctypes.c_uint(512)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                path = buf.value
+                return path.rsplit("\\", 1)[-1].lower()
+        finally:
+            kernel32.CloseHandle(h)
     except Exception:
-        return None
+        pass
+    return ""
+
+
+def _build_uia_control_id(ctrl: object, ctype: str) -> str:
+    try:
+        rid = tuple(ctrl.GetRuntimeId() or ())  # type: ignore[attr-defined]
+    except Exception:
+        rid = ()
+    try:
+        hwnd = int(getattr(ctrl, "NativeWindowHandle", 0) or 0)
+    except Exception:
+        hwnd = 0
+    try:
+        aid = str(getattr(ctrl, "AutomationId", "") or "")
+    except Exception:
+        aid = ""
+    return f"{ctype}:{hwnd}:{rid}:{aid}"
+
+
+def _read_focused_editable_uia() -> Optional[tuple[str, str]]:
+    """
+    Strictly read text ONLY from a genuinely editable focused Windows text input control.
+    Returns `(control_id, text)` or `None` if focus is on a non-editable control (e.g., ButtonControl,
+    HyperlinkControl, browser webpage DocumentControl, read-only field, password box).
+    Prevents ARIA button labels like 'AI 模式按钮，按 Enter ...' from EVER polluting recorded input!
+    """
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            ctrl = auto.GetFocusedControl()
+            if not ctrl:
+                return None
+
+            ctype = str(getattr(ctrl, "ControlTypeName", "") or "")
+            if ctype not in _EDITABLE_UIA_TYPES:
+                return None
+
+            try:
+                if getattr(ctrl, "IsPassword", False):
+                    return None
+                if hasattr(ctrl, "IsEnabled") and not ctrl.IsEnabled:
+                    return None
+            except Exception:
+                pass
+
+            proc_name = ""
+            try:
+                pid = int(getattr(ctrl, "ProcessId", 0) or 0)
+                proc_name = _get_process_name_by_pid(pid)
+            except Exception:
+                proc_name = ""
+            is_browser = proc_name in BROWSER_PROCESSES
+
+            is_legacy_readonly = False
+            legacy_val: Optional[str] = None
+            try:
+                lp = ctrl.GetLegacyIAccessiblePattern()
+                if lp:
+                    state = int(getattr(lp, "State", 0) or 0)
+                    if state & _STATE_SYSTEM_READONLY:
+                        is_legacy_readonly = True
+                    if lp.Value is not None:
+                        legacy_val = str(lp.Value)
+            except Exception:
+                pass
+
+            cid = _build_uia_control_id(ctrl, ctype)
+
+            try:
+                vp = ctrl.GetValuePattern()
+                if vp is not None:
+                    if getattr(vp, "IsReadOnly", False):
+                        return None
+                    if vp.Value is not None:
+                        val = str(vp.Value)
+                        if len(val) <= 3000:
+                            return cid, val
+            except Exception:
+                pass
+
+            if is_legacy_readonly:
+                return None
+
+            if ctype in ("EditControl", "ComboBoxControl") and legacy_val is not None and len(legacy_val) <= 3000:
+                return cid, legacy_val
+
+            if ctype == "ComboBoxControl":
+                return None
+            if ctype == "DocumentControl" and is_browser:
+                return None
+
+            try:
+                tp = ctrl.GetTextPattern()
+                if tp:
+                    val = str(tp.DocumentRange.GetText(3000))
+                    if val is not None:
+                        return cid, val.rstrip("\r\n")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return None
+
+
+def _read_focused_editable_uia_fast() -> Optional[tuple[str, str]]:
+    """Strict editable-only UIA probe (never reads buttons or read-only pages)."""
+    return _read_focused_editable_uia()
 
 
 def _expected_tail_probe(text: str) -> tuple[str, str]:

@@ -505,10 +505,13 @@ def get_sensory_motor() -> SensoryMotorProvider:
 
 def set_sensory_motor(provider: SensoryMotorProvider, *, backend_name: str = "custom") -> None:
     """Allow Stage 2 Rust PyO3/IPC provider or tests to swap in without touching callers."""
+    from app.core.runtime_owner import set_native_backend
+
     global _active_provider, _native_backend_name, _native_probed
     _active_provider = provider
     _native_backend_name = backend_name
     _native_probed = True
+    set_native_backend(backend_name)
 
 
 def sensory_backend_info() -> dict[str, Any]:

@@ -2,8 +2,43 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Optional
+
+_overlay_pids_lock = threading.Lock()
+_overlay_pids: set[int] = set()
+_native_backend_lock = threading.Lock()
+_native_backend_name: Optional[str] = None
+
+
+def register_overlay_pid(pid: Optional[int]) -> None:
+    if pid:
+        with _overlay_pids_lock:
+            _overlay_pids.add(int(pid))
+
+
+def unregister_overlay_pid(pid: Optional[int]) -> None:
+    if pid:
+        with _overlay_pids_lock:
+            _overlay_pids.discard(int(pid))
+
+
+def get_active_overlay_pids() -> set[int]:
+    """Return PIDs of all currently running AutoForge floating overlays (pill, HUD, cropper, picker)."""
+    with _overlay_pids_lock:
+        return set(_overlay_pids)
+
+
+def get_native_backend() -> Optional[str]:
+    with _native_backend_lock:
+        return _native_backend_name
+
+
+def set_native_backend(name: Optional[str]) -> None:
+    global _native_backend_name
+    with _native_backend_lock:
+        _native_backend_name = name
 
 
 def lock_runtime(database: Path) -> BinaryIO:

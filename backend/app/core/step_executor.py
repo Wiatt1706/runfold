@@ -26,7 +26,7 @@ from app.engine.step_registry import step_registry
 from app.models import WorkflowSettings, WorkflowStep
 
 if TYPE_CHECKING:
-    from app.core.runner import ActiveRunHandle
+    from app.core.run_handle import ActiveRunHandle
 
 
 class StepExecutor(ABC):

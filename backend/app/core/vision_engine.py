@@ -187,8 +187,8 @@ def _load_native_capturer() -> Any | None:
     if os.environ.get("RUNFOLD_DISABLE_NATIVE") == "1" or "mock" in type(mss.mss).__module__.lower():
         return None
     try:
-        from app.core.sensory_motor import sensory_backend_info
-        if not sensory_backend_info().get("native"):
+        from app.core.runtime_owner import get_native_backend
+        if get_native_backend() == "python":
             return None
         import runfold_native
         if hasattr(runfold_native, "capture_raw_bgr"):

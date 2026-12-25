@@ -175,7 +175,7 @@ def find_window(
 
     # Never pick AutoForge's own floating overlays (pill / HUD / cropper)
     try:
-        from app.core.overlay_tools import get_active_overlay_pids
+        from app.core.runtime_owner import get_active_overlay_pids
         overlay_pids = get_active_overlay_pids()
     except Exception:
         overlay_pids = set()
@@ -253,7 +253,7 @@ def minimize_studio_windows() -> list[int]:
     SW_MINIMIZE = 6
     minimized: list[int] = []
     try:
-        from app.core.overlay_tools import get_active_overlay_pids
+        from app.core.runtime_owner import get_active_overlay_pids
         overlay_pids = get_active_overlay_pids()
     except Exception:
         overlay_pids = set()

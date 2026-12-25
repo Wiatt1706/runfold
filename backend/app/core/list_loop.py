@@ -27,8 +27,7 @@ from app.core.web_engine import WebAccessRestricted
 from app.models import WorkflowSettings, WorkflowStep
 
 if TYPE_CHECKING:
-    from app.core.runner import ActiveRunHandle
-    from app.core.step_executor import StepExecutor
+    from app.core.run_handle import ActiveRunHandle
 
 
 def _screen_bounds() -> tuple[int, int]:
@@ -44,7 +43,7 @@ class _ListLoopRunner:
 
     def __init__(
         self,
-        runner: StepExecutor,
+        runner: Any,
         step: WorkflowStep,
         p: dict[str, Any],
         ctx: ExecutionContext,
