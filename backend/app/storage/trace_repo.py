@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 
 _MAX_PERSISTED_TRACES = 50
 

@@ -20,7 +20,7 @@ from app.models import (
     WorkflowUpdate,
     new_id,
 )
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 from app.storage.schedule_schema import workflow_revision
 from app.storage.workflow_versions import VersionConflict
 

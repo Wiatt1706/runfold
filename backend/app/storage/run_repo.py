@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any, Optional
 
 from app.models import new_id
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 
 
 def insert_run(

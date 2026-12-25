@@ -2,56 +2,23 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
 import json
 import secrets
 import sqlite3
 import threading
 from typing import Any, Callable, Iterator
 
-from cryptography.fernet import Fernet
-
-from app.core.data_tables import ensure_table_schema
 from app.models import WorkflowCreate, WorkflowSettings, WorkflowStep, new_id
+from app.storage.base import NETWORK_SECRETS, VaultCipher, ensure_columns, utc_now_iso
+from app.storage.data_tables import ensure_table_schema
 from app.storage.fleet_repo import init_fleet_schema
 from app.storage.pool_claims import init_claim_schema
 from app.storage.schedule_schema import init_schedule_schema
 from app.storage.workflow_versions import init_workflow_version_schema
 
-NETWORK_SECRETS = ("cloudflare_tunnel_token", "cloud_relay_secret")
 _ORIGINAL_SQLITE_CONNECT = sqlite3.connect
 
-
-def utc_now_iso() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-class VaultCipher:
-    def __init__(self, key_path_getter: Callable[[], Any]) -> None:
-        key_path = key_path_getter()
-        if key_path.exists():
-            key = key_path.read_bytes().strip()
-        else:
-            key = Fernet.generate_key()
-            key_path.write_bytes(key)
-        self._fernet = Fernet(key)
-
-    def encrypt(self, text: str) -> str:
-        return self._fernet.encrypt(text.encode("utf-8")).decode("utf-8")
-
-    def decrypt(self, token: str) -> str:
-        try:
-            return self._fernet.decrypt(token.encode("utf-8")).decode("utf-8")
-        except Exception:
-            return ""
-
-
-def ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
-    """Lightweight forward migration: add missing columns to an existing table."""
-    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    for name, ddl in columns.items():
-        if name not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+__all__ = ["NETWORK_SECRETS", "VaultCipher", "ensure_columns", "utc_now_iso", "StorageBackend"]
 
 
 class StorageBackend:
@@ -72,6 +39,7 @@ class StorageBackend:
         self._base_connect_fn = base_connect_fn
         self._pool_local = threading.local()
         self._pooled_conns: list[sqlite3.Connection] = []
+        self._config_cache: tuple[str, int, Any] | None = None
         self._cipher = VaultCipher(key_path_getter)
         self._init_db()
 
@@ -90,40 +58,49 @@ class StorageBackend:
         sqlite_patched = self._sqlite_connect_getter() is not _ORIGINAL_SQLITE_CONNECT
         return inst_has_connect or cls_connect is not self._base_connect_fn or sqlite_patched
 
+    def _get_pooled_conn(self, db_path_str: str) -> sqlite3.Connection:
+        cache: dict[str, sqlite3.Connection] = getattr(self._pool_local, "conns", None)
+        if cache is None:
+            cache = {}
+            self._pool_local.conns = cache
+        conn = cache.get(db_path_str)
+        if conn is not None:
+            return conn
+        conn = self._raw_connect()
+        cache[db_path_str] = conn
+        with self._lock:
+            self._pooled_conns.append(conn)
+        return conn
+
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
-        """Yield a transactional SQLite connection, pooling unpatched connections per thread+path."""
+        """Yield a transactional SQLite connection with true WAL concurrent reads per thread."""
         if self._is_connect_customized():
             with self._lock, self._connect() as conn:  # type: ignore[attr-defined]
                 yield conn
             return
 
         db_path_str = str(self._db_path_getter())
-        with self._lock:
-            cache: dict[str, sqlite3.Connection] = getattr(self._pool_local, "conns", None)
-            if cache is None:
-                cache = {}
-                self._pool_local.conns = cache
-            conn = cache.get(db_path_str)
-            if conn is not None:
-                try:
-                    conn.execute("SELECT 1")
-                except sqlite3.Error:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    conn = None
-            if conn is None:
-                conn = self._raw_connect()
-                cache[db_path_str] = conn
-                self._pooled_conns.append(conn)
+        conn = self._get_pooled_conn(db_path_str)
+        entered = False
+        try:
+            with conn:
+                entered = True
+                yield conn
+        except sqlite3.ProgrammingError:
+            if entered:
+                raise
+            # Handle was closed externally (e.g., reset/restore); drop and reconnect once.
+            cache: dict[str, sqlite3.Connection] = getattr(self._pool_local, "conns", {})
+            cache.pop(db_path_str, None)
+            conn = self._get_pooled_conn(db_path_str)
             with conn:
                 yield conn
 
     def close_pooled_connections(self) -> None:
         """Close all cached SQLite connections held by this instance."""
         with self._lock:
+            self._config_cache = None
             for c in self._pooled_conns:
                 try:
                     c.close()
@@ -134,7 +111,7 @@ class StorageBackend:
                 self._pool_local.conns.clear()
 
     def _init_db(self) -> None:
-        with self._tx() as conn:
+        with self._lock, self._tx() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS workflows (

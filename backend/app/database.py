@@ -59,7 +59,9 @@ class Database(
 
     def reload_cipher(self) -> None:
         """Reload the Fernet key after restoring a backup whose vault key changed."""
-        self._cipher = VaultCipher()
+        with self._lock:
+            self._config_cache = None
+            self._cipher = VaultCipher()
 
     def save_workspace_draft(self, pool: DataPoolCreate | None, workflow: WorkflowCreate | None) -> dict:
         """Commit reviewed objects together, with name checks on the same write snapshot."""

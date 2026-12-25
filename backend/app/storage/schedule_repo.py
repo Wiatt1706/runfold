@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any, Literal, Optional
 
 from app.models import Schedule, ScheduleCreate, ScheduleUpdate, Workflow, new_id
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 from app.storage.run_repo import dispatch_run, insert_run
 from app.storage.schedule_schema import (
     MISFIRE_GRACE_SECONDS,

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.ai_optimizer import build_quantitative_diagnosis
 from app.core.runner import runner
+from app.core.code_sync import steps_to_python
 from app.core.workflow_proposals import CustomScriptError, suggest_with_usage
 from app.database import db
 from app.models import Workflow
@@ -115,7 +116,7 @@ def propose_changes(workflow_id: str, data: ProposalRequest, response: Response)
             raise
         except Exception as exc:
             raise HTTPException(502, "无法生成修改建议，草稿未改变，请检查模型连接") from exc
-        proposal = db.preview_edits(workflow_id, data.expected_revision, edits)
+        proposal = db.preview_edits(workflow_id, data.expected_revision, edits, render_code=steps_to_python)
         return {
             "reply": reply,
             "proposal": proposal,
@@ -127,4 +128,4 @@ def propose_changes(workflow_id: str, data: ProposalRequest, response: Response)
 @router.post("/proposals/apply", response_model=Workflow)
 def apply_changes(workflow_id: str, data: ApplyProposalRequest):
     with version_errors():
-        return db.apply_workflow_proposal(workflow_id, data.expected_revision, data.token)
+        return db.apply_workflow_proposal(workflow_id, data.expected_revision, data.token, render_code=steps_to_python)

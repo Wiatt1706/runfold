@@ -5,7 +5,7 @@ import json
 from typing import Any, Optional
 
 from app.models import GlobalConfig, new_id
-from app.storage.connection import NETWORK_SECRETS, utc_now_iso
+from app.storage.base import NETWORK_SECRETS, utc_now_iso
 
 
 class VaultRepositoryMixin:
@@ -110,15 +110,23 @@ class VaultRepositoryMixin:
         return tpl["filename"]
 
     def get_global_config(self) -> GlobalConfig:
+        use_cache = not self._is_connect_customized()  # type: ignore[attr-defined]
+        cache_key = (str(self._db_path_getter()), id(self._cipher)) if use_cache else None  # type: ignore[attr-defined]
+        if use_cache and self._config_cache is not None and self._config_cache[:2] == cache_key:  # type: ignore[attr-defined]
+            return self._config_cache[2].model_copy(deep=True)  # type: ignore[attr-defined]
         with self._tx() as conn:  # type: ignore[attr-defined]
             row = conn.execute("SELECT value_text FROM global_config WHERE key = 'settings'").fetchone()
             if not row:
-                return GlobalConfig()
-            raw = json.loads(row["value_text"])
-            for name in ("ai_api_key", "audio_asr_api_key", "audio_tts_api_key", *NETWORK_SECRETS):
-                if raw.get(name + "_enc"):
-                    raw[name] = self._cipher.decrypt(raw.pop(name + "_enc"))  # type: ignore[attr-defined]
-            return GlobalConfig(**raw)
+                cfg = GlobalConfig()
+            else:
+                raw = json.loads(row["value_text"])
+                for name in ("ai_api_key", "audio_asr_api_key", "audio_tts_api_key", *NETWORK_SECRETS):
+                    if raw.get(name + "_enc"):
+                        raw[name] = self._cipher.decrypt(raw.pop(name + "_enc"))  # type: ignore[attr-defined]
+                cfg = GlobalConfig(**raw)
+        if use_cache and cache_key is not None:
+            self._config_cache = (cache_key[0], cache_key[1], cfg.model_copy(deep=True))  # type: ignore[attr-defined]
+        return cfg
 
     def save_global_config(self, cfg: GlobalConfig) -> GlobalConfig:
         data = cfg.model_dump()
@@ -135,4 +143,5 @@ class VaultRepositoryMixin:
                 """,
                 (json.dumps(data, ensure_ascii=False),),
             )
+        self._config_cache = None  # type: ignore[attr-defined]
         return self.get_global_config()

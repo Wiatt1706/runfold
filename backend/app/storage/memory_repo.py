@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.models import new_id
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 
 
 class MemoryRepositoryMixin:

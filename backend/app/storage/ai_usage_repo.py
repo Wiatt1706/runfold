@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 
 
 class AiUsageRepositoryMixin:

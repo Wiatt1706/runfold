@@ -7,7 +7,7 @@ import sqlite3
 from itertools import islice
 from typing import Any, Iterable, Iterator, Optional
 
-from app.core.data_tables import (
+from app.storage.data_tables import (
     PoolRowDict,
     _field_by_identifier,
     _item_display_label,
@@ -38,7 +38,7 @@ from app.models import (
     DataViewUpdate,
     new_id,
 )
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 from app.storage.pool_claims import (
     ClaimConflict,
     annotate_claims,

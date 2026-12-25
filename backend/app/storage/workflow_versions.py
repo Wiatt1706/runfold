@@ -5,11 +5,10 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING
 
-from app.core.versioning import capture, compare, definition, revision
+from app.domain.versioning import capture, compare, definition, revision
+from app.domain.workflow_edits import Edits, apply_edits
 from app.models import Workflow, new_id
-
-if TYPE_CHECKING:
-    from app.storage.connection import VaultCipher
+from app.storage.base import VaultCipher, utc_now_iso
 
 
 class VersionConflict(ValueError):
@@ -108,8 +107,6 @@ class WorkflowVersionRepositoryMixin:
                     "versions": [{**dict(r), "matches_draft": bool(r["matches_draft"] and not error)} for r in rows]}
 
     def publish_workflow(self, workflow_id: str, expected_revision: str, note: str = "") -> dict:
-        from app.storage.connection import utc_now_iso
-
         with self._tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             _, definitions, error = self._capture_draft(conn, workflow_id)
@@ -189,16 +186,14 @@ class WorkflowVersionRepositoryMixin:
             ).fetchone()
             return workflow, match["id"] if match else ""
 
-    def preview_edits(self, workflow_id: str, expected_revision: str, edits) -> dict | None:
-        from app.core.workflow_proposals import apply_edits
-
+    def preview_edits(self, workflow_id: str, expected_revision: str, edits, *, render_code=None) -> dict | None:
         # No model call while holding a transaction. Recheck after the model returns.
         with self._tx() as conn:
             conn.execute("BEGIN")
             workflow, before = self._checked_draft(conn, workflow_id, expected_revision)
         if edits is None:
             return None
-        proposed = apply_edits(workflow, edits)
+        proposed = apply_edits(workflow, edits, render_code=render_code)
         after = {**before, workflow_id: definition(proposed)}
         diff = compare(workflow_id, before, after)
         token = self._cipher.encrypt(json.dumps({
@@ -208,9 +203,7 @@ class WorkflowVersionRepositoryMixin:
         diff["draft_revision"] = expected_revision
         return {"steps": after[workflow_id]["steps"], "diff": diff, "token": token}
 
-    def apply_workflow_proposal(self, workflow_id: str, expected_revision: str, token: str) -> Workflow:
-        from app.core.workflow_proposals import Edits, apply_edits
-
+    def apply_workflow_proposal(self, workflow_id: str, expected_revision: str, token: str, *, render_code=None) -> Workflow:
         try:
             signed = json.loads(self._cipher.decrypt(token))
             if signed["workflow_id"] != workflow_id or signed["base"] != expected_revision:
@@ -222,7 +215,7 @@ class WorkflowVersionRepositoryMixin:
         with self._tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             workflow, before = self._checked_draft(conn, workflow_id, expected_revision)
-            updated = apply_edits(workflow, edits)
+            updated = apply_edits(workflow, edits, render_code=render_code)
             if revision({**before, workflow_id: definition(updated)}) != expected_result:
                 raise VersionConflict("修改结果与预览不一致，请重新生成")
             return self._write_workflow(conn, workflow_id, updated.model_dump(mode="json"))

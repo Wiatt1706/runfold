@@ -84,6 +84,7 @@ class ActiveRunHandle:
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self.pause_event.set()  # Set = running; Clear = paused
+        self._state_cond = threading.Condition()
 
         # Live interactive debugger state
         self.step_over_once = False
@@ -160,7 +161,9 @@ class ActiveRunHandle:
                 raise StopRequestedError("任务在暂停期间被停止")
             if self.takeover_record_requested:
                 raise TakeoverRecordError("已切换为接管续录模式")
-            time.sleep(0.06)
+            with self._state_cond:
+                if not self.pause_event.is_set() and not self.stop_event.is_set() and not self.takeover_record_requested:
+                    self._state_cond.wait(timeout=0.15)
 
     def pause_and_wait_debug(self, reason: str, step_id: str, step_name: str, error_msg: str = "", vars_snapshot: Optional[dict[str, Any]] = None) -> str:
         """Suspend execution in-place while keeping live browser & variables intact until user Resume / Step / Retry / Skip / Takeover / Stop."""
@@ -198,7 +201,9 @@ class ActiveRunHandle:
                 raise StopRequestedError("调试已停止")
             if self.takeover_record_requested:
                 raise TakeoverRecordError("已切换为接管续录模式")
-            time.sleep(0.06)
+            with self._state_cond:
+                if not self.pause_event.is_set() and not self.stop_event.is_set() and not self.takeover_record_requested:
+                    self._state_cond.wait(timeout=0.15)
 
         self.paused_reason = ""
         return self.debug_action
@@ -236,6 +241,8 @@ class ActiveRunHandle:
         self.takeover_after_step_id = self.current_step_id or ""
         self.takeover_record_requested = True
         self.pause_event.set()
+        with self._state_cond:
+            self._state_cond.notify_all()
         broadcaster.emit("run_status", {"run_id": self.run_id, "status": "takeover_record"})
         return True
 
@@ -246,6 +253,8 @@ class ActiveRunHandle:
     def pause(self) -> None:
         self.paused_reason = "manual"
         self.pause_event.clear()
+        with self._state_cond:
+            self._state_cond.notify_all()
         self.refresh_hud()
         broadcaster.emit("run_status", {"run_id": self.run_id, "status": "paused"})
 
@@ -256,6 +265,8 @@ class ActiveRunHandle:
         if self.human_guard:
             self.human_guard.arm_grace(0.75)
         self.pause_event.set()
+        with self._state_cond:
+            self._state_cond.notify_all()
         self.refresh_hud()
         broadcaster.emit("run_status", {"run_id": self.run_id, "status": "running"})
 
@@ -266,6 +277,8 @@ class ActiveRunHandle:
         if self.human_guard:
             self.human_guard.arm_grace(0.75)
         self.pause_event.set()
+        with self._state_cond:
+            self._state_cond.notify_all()
         self.refresh_hud()
         broadcaster.emit("run_status", {"run_id": self.run_id, "status": "running"})
 
@@ -275,6 +288,8 @@ class ActiveRunHandle:
         if self.human_guard:
             self.human_guard.arm_grace(0.75)
         self.pause_event.set()
+        with self._state_cond:
+            self._state_cond.notify_all()
         self.refresh_hud()
         broadcaster.emit("run_status", {"run_id": self.run_id, "status": "running"})
 
@@ -284,12 +299,16 @@ class ActiveRunHandle:
         if self.human_guard:
             self.human_guard.arm_grace(0.75)
         self.pause_event.set()
+        with self._state_cond:
+            self._state_cond.notify_all()
         self.refresh_hud()
         broadcaster.emit("run_status", {"run_id": self.run_id, "status": "running"})
 
     def stop(self) -> None:
         self.stop_event.set()
         self.pause_event.set()
+        with self._state_cond:
+            self._state_cond.notify_all()
         broadcaster.emit("run_status", {"run_id": self.run_id, "status": "stopping"})
 
 

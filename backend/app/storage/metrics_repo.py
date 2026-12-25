@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from app.core.metrics import step_summary, version_summary
+from app.domain.metrics import step_summary, version_summary
 from app.models import new_id
-from app.storage.connection import utc_now_iso
+from app.storage.base import utc_now_iso
 from app.storage.workflow_versions import version_number_for
 
 

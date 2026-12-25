@@ -3,26 +3,20 @@ from __future__ import annotations
 
 import json
 from itertools import islice
-from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import ValidationError
 
 from app.core.ai_bridge import AIBridge, MissingModelConfig, empty_usage_summary, safe_usage_summary
 from app.core.code_sync import steps_to_python
+from app.domain.workflow_edits import (  # noqa: F401
+    CustomScriptError,
+    Edit,
+    Edits,
+    apply_edits as _apply_edits,
+    check_custom_script as _check_script_domain,
+    eligible_edits as _eligible,
+)
 from app.models import Workflow
-
-
-class Edit(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    step_id: str
-    action: Literal["smart_wait", "wait_ms", "bind_text"]
-    milliseconds: int | None = Field(default=None, ge=120, le=60_000)
-
-
-class Edits(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    edits: list[Edit] = Field(min_length=1, max_length=40)
-
 
 _TOOL = {
     "type": "function",
@@ -39,72 +33,12 @@ _TOOL = {
 }
 
 
-def _eligible(workflow: Workflow):
-    # Match declared defaults locally. Do not send input text, credentials or variable values to the model.
-    variables: dict[str, str | None] = {}
-    for key, value in workflow.variables.items():
-        if isinstance(value, str) and value and key.isidentifier() and key not in ("secret", "secrets", "env"):
-            # Ambiguous defaults cannot establish the user's intent.
-            variables[value] = None if value in variables else key
-    stack = list(reversed(workflow.steps))
-    while stack:
-        step = stack.pop()
-        if not step.enabled:
-            continue
-        stack.extend(reversed(step.else_children))
-        stack.extend(reversed(step.children))
-        params = step.params
-        if step.type == "wait":
-            ms = params.get("ms")
-            if type(ms) is not int or not 120 <= ms <= 60_000 or params.get("smart_wait"):
-                continue
-            if any(params.get(k) not in (None, "") for k in ("min_ms", "max_ms", "ready_text", "ready_window_title")):
-                continue
-            if ms >= 1500 and "smart_wait" not in params and workflow.settings.smart_pacing:
-                continue  # The runner already treats this legacy wait as smart.
-            actions = ["wait_ms"]
-            if ms >= 1500:
-                actions.append("smart_wait")
-            yield step, actions, None
-        elif step.type in ("text_input", "web_input"):
-            text = params.get("text")
-            if isinstance(text, str) and "{{" not in text and variables.get(text):
-                yield step, ["bind_text"], variables[text]
-
-
-class CustomScriptError(ValueError):
-    pass
-
-
-def _check_script(workflow: Workflow):
-    # Both editor modes can contain custom source. Never regenerate over it silently.
-    if workflow.steps and workflow.script_code.strip() and (
-        workflow.script_code.replace("\r\n", "\n").strip() != steps_to_python(workflow.steps).strip()
-    ):
-        raise CustomScriptError("流程包含自定义脚本，无法安全地自动同步。请先在代码视图核对并手动修改。")
+def _check_script(workflow: Workflow) -> None:
+    _check_script_domain(workflow, steps_to_python)
 
 
 def apply_edits(workflow: Workflow, edits: Edits) -> Workflow:
-    _check_script(workflow)
-    updated = workflow.model_copy(deep=True)
-    by_id = {s.id: (s, allowed, key) for s, allowed, key in _eligible(updated)}
-    for edit in edits.edits:
-        target = by_id.pop(edit.step_id, None)
-        if not target or edit.action not in target[1]:
-            raise ValueError("候选修改包含未授权、重复或已经变化的步骤")
-        step, _, key = target
-        if edit.action == "wait_ms":
-            if edit.milliseconds is None or edit.milliseconds == step.params["ms"]:
-                raise ValueError("请提供变更后的等待时间")
-            step.params["ms"] = edit.milliseconds
-        elif edit.milliseconds is not None:
-            raise ValueError("只有 wait_ms 支持毫秒参数")
-        elif edit.action == "smart_wait":
-            step.params["smart_wait"] = True
-        elif edit.action == "bind_text":
-            step.params["text"] = "{{" + key + "}}"
-    updated.script_code = steps_to_python(updated.steps)
-    return updated
+    return _apply_edits(workflow, edits, render_code=steps_to_python)
 
 
 def suggest_with_usage(workflow: Workflow, kind: str, report: dict | None) -> tuple[str, Edits | None, dict]:
@@ -123,7 +57,6 @@ def suggest_with_usage(workflow: Workflow, kind: str, report: dict | None) -> tu
             local.append(Edit(step_id=step.id, action="smart_wait" if "smart_wait" in allowed else "bind_text"))
     if not candidates:
         return "没有找到可调整的固定等待，或与流程变量值相同的输入文本。草稿未改变。", None, empty_usage_summary()
-    # Only a bounded list of eligible IDs is sent. Omitted steps remain byte-for-byte model fields.
     scope = candidates[:80]
     visible = {item["step_id"] for item in scope}
     accepted = None

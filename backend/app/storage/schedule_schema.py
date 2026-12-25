@@ -14,7 +14,7 @@ OCCURRENCE_RETENTION_DAYS = 7
 
 
 def init_schedule_schema(conn: sqlite3.Connection) -> None:
-    from app.storage.connection import ensure_columns
+    from app.storage.base import ensure_columns
 
     # Run-log retention must not free a trigger key. Keep the association even
     # after a schedule is deleted, so its queued run can be closed on restart.
