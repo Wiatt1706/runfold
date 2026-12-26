@@ -360,7 +360,7 @@ class ScheduleManager:
             raw_dir = os.path.expanduser(os.path.expandvars(str(cfg.get("directory") or "").strip()))
             if not raw_dir or not os.path.isdir(raw_dir):
                 return ""
-            dir_p = os.path.abspath(raw_dir)
+            dir_p = os.path.realpath(raw_dir)
             pattern = str(cfg.get("pattern") or "*").strip() or "*"
             cooldown = max(1.0, float(cfg.get("cooldown_sec", 3) if cfg.get("cooldown_sec") not in (None, "") else 3))
             cur: dict[str, tuple[int, int]] = {}

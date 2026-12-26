@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import inspect
 import json
 import os
@@ -36,7 +37,11 @@ from app.models import (
 from app.storage.schedule_schema import schedule_revision
 
 
+HAS_NATIVE = importlib.util.find_spec("runfold_native") is not None
+
+
 class Phase2NativeUiaTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_NATIVE, "runfold_native Rust extension is not compiled in this environment")
     def test_compiled_extension_exposes_deep_uia_symbols_and_signatures(self):
         import runfold_native
 
