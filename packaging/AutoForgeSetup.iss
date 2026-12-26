@@ -3,7 +3,7 @@
 ; full PE version metadata, and %APPDATA%\AutoForgeStudio\data isolation across upgrades.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.1.2"
+  #define MyAppVersion "3.2.0"
 #endif
 
 #define MyAppName "Runfold"
