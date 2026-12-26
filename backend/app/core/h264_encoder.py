@@ -114,6 +114,30 @@ def _has_sps(annex_b: bytes) -> bool:
     return False
 
 
+def _extract_sps_pps_annexb(annex_b: bytes) -> bytes:
+    """Extract Annex-B SPS (7) and PPS (8) NAL units to prepend before IDR frames if needed."""
+    starts: list[tuple[int, int]] = []
+    n = len(annex_b)
+    i = 0
+    while i < n - 4:
+        if annex_b[i] == 0 and annex_b[i + 1] == 0:
+            if annex_b[i + 2] == 1:
+                starts.append((i, i + 3))
+                i += 3
+                continue
+            if annex_b[i + 2] == 0 and annex_b[i + 3] == 1:
+                starts.append((i, i + 4))
+                i += 4
+                continue
+        i += 1
+    out = bytearray()
+    for idx, (sc_pos, nal_pos) in enumerate(starts):
+        end = starts[idx + 1][0] if idx + 1 < len(starts) else n
+        if nal_pos < end and (annex_b[nal_pos] & 0x1F) in (7, 8):
+            out.extend(annex_b[sc_pos:end])
+    return bytes(out)
+
+
 def _probe_encoder() -> tuple[str, str, str, dict[str, str]] | None:
     global _cached_backend, _probe_done
     with _probe_lock:
@@ -326,11 +350,14 @@ class RealtimeH264Encoder:
             frame = av.VideoFrame.from_ndarray(i420, format="yuv420p")
         else:
             i420 = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
-            y_h = even_h
+            flat = i420.reshape(-1)
+            y_sz = even_h * even_w
             uv_h = even_h // 2
-            y_plane = i420[:y_h, :even_w]
-            u_plane = i420[y_h : y_h + uv_h // 2, :].reshape((uv_h, even_w // 2))
-            v_plane = i420[y_h + uv_h // 2 :, :].reshape((uv_h, even_w // 2))
+            uv_w = even_w // 2
+            uv_sz = uv_h * uv_w
+            y_plane = flat[:y_sz].reshape((even_h, even_w))
+            u_plane = flat[y_sz : y_sz + uv_sz].reshape((uv_h, uv_w))
+            v_plane = flat[y_sz + uv_sz : y_sz + uv_sz * 2].reshape((uv_h, uv_w))
             uv_interleaved = np.empty((uv_h, even_w), dtype=np.uint8)
             uv_interleaved[:, 0::2] = u_plane
             uv_interleaved[:, 1::2] = v_plane
@@ -353,9 +380,16 @@ class RealtimeH264Encoder:
             return None
         if is_key:
             self._last_key_at = now
-            if not _has_sps(raw) and self._sps_pps_prefix:
-                raw = self._sps_pps_prefix + raw
             if _has_sps(raw):
+                self._avc_codec = extract_avc_codec_string(raw)
+                # Cache Annex-B SPS/PPS prefix from the first keyframe for hardware encoders
+                # (QSV/AMF) that may omit parameter sets on subsequent forced IDR frames.
+                if not self._sps_pps_prefix or not _has_sps(self._sps_pps_prefix):
+                    extracted = _extract_sps_pps_annexb(raw)
+                    if extracted:
+                        self._sps_pps_prefix = extracted
+            elif self._sps_pps_prefix and _has_sps(self._sps_pps_prefix):
+                raw = self._sps_pps_prefix + raw
                 self._avc_codec = extract_avc_codec_string(raw)
         return raw, is_key, self._avc_codec, even_w, even_h
 

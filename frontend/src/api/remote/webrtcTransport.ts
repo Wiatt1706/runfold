@@ -146,6 +146,25 @@ export class WebRtcTransport {
       el.autoplay = true
       el.playsInline = true
       el.srcObject = this.stream
+      const markReady = () => {
+        if (this.closed || el.srcObject !== this.stream) return
+        const vw = el.videoWidth || 0
+        const vh = el.videoHeight || 0
+        if (vw > 0 && vh > 0) {
+          this.cb.compositor.width = vw
+          this.cb.compositor.height = vh
+          if (!this.live) {
+            this.live = true
+            window.clearTimeout(this.watchTimer)
+            if (!this.reportedLive) {
+              this.reportedLive = true
+              this.cb.onLive(vw, vh)
+            }
+          }
+        }
+      }
+      el.onloadeddata = markReady
+      el.onplaying = markReady
       void el.play().catch(() => {})
     }
   }
@@ -357,7 +376,7 @@ export class WebRtcTransport {
       }
       this.watchTimer = window.setTimeout(() => {
         if (!this.closed && isCurrent() && this.pc === pc && !this.live) this.cb.onFailed(true)
-      }, 3600)
+      }, 5000)
       this.attachStatsLoop(pc)
       return true
     } catch {

@@ -169,7 +169,7 @@ class DesktopStream:
                 if delay >= .24:
                     self._slow_until = now + 8
                 slow = now < self._slow_until
-                self.session.input_window = 1.35 if slow else .75
+                self.session.input_window = min(2.4, max(1.35, delay + 0.85)) if slow else .75
                 self.session.frame_ms = 850 if slow else 550
             # A slow JPEG can arrive after the input deadline. Honour a
             # request for a smaller next frame even then, without renewing
@@ -207,7 +207,7 @@ class DesktopStream:
                     self.heartbeat(data)
                 else:
                     self.session.receive(data, op in ("move", "hover"))
-                    if op in ("down", "up", "middle", "scroll", "key", "chord", "text", "control_claim"):
+                    if op in ("move", "hover", "down", "up", "middle", "scroll", "key", "chord", "text", "mod_down", "mod_up", "control_claim"):
                         should_wake = True
             except Exception:
                 self.session.end()
@@ -391,6 +391,8 @@ class DesktopStream:
                         if h264_bytes:
                             self._h264_force_key = False
                             self._image = self.sent
+                            # Invalidate JPEG delta base whenever H.264 advances the display state
+                            self._fingerprint = None
                             if is_key:
                                 self._refresh = self.last_frame + 12.0
                         info = {
@@ -409,7 +411,8 @@ class DesktopStream:
                         self._sent_at[self.sent] = time.monotonic()
                         self._sent_at.pop(self.sent - 4, None)
                         max_pace = 0.25 if floor_active else 0.012
-                        self._pacing = min(max_pace, len(packet) / max(1, budget)) if h264_bytes else 0.0
+                        # Pace static unchanged H.264 keepalives to ~5 Hz (wakes instantly on input!)
+                        self._pacing = min(max_pace, len(packet) / max(1, budget)) if h264_bytes else 0.18
                         return packet
                 except DesktopUnavailable:
                     self._h264_force_key = True
@@ -431,6 +434,8 @@ class DesktopStream:
                 except Exception:
                     # Seamless automatic fallback to JPEG tiles if hardware H.264 fails mid-stream
                     self._h264_requested = False
+                    self._fingerprint = None
+                    self._refresh = 0.0
                     self.close()
 
             try:

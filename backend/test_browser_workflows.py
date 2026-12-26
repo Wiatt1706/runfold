@@ -1229,6 +1229,31 @@ class BrowserFlowTests(unittest.TestCase):
         passed2, _ = split_items(cards, {"enabled": True, "logic": "all", "conditions": [{"field": "text", "op": "contains_any", "value": "精品、原版原漆"}]})
         self.assertEqual([c["fingerprint"] for c in passed2], ["c1", "c3"])
 
+        # 2b) Combined global `card_keywords` (contains_any) + Data Pool `row.filter_keywords` (contains_all — ALL words must match!)
+        from app.core.run_context import render_template
+
+        combo_raw = {
+            "enabled": True,
+            "logic": "all",
+            "conditions": [
+                {"field": "text", "op": "contains_any", "value": "{{card_keywords}}"},
+                {"field": "text", "op": "contains_all", "value": "{{row.filter_keywords}}"},
+            ],
+        }
+        # Only c1 has BOTH "思域" AND "22" (plus "精品")
+        rendered_civic = render_template(combo_raw, {"card_keywords": "精品,原版原漆", "row": {"filter_keywords": "思域,22"}}, {})
+        passed_civic, _ = split_items(cards, rendered_civic)
+        self.assertEqual([c["fingerprint"] for c in passed_civic], ["c1"])
+
+        # Missing one required word ("燃动") rejects c1 cleanly!
+        rendered_strict = render_template(combo_raw, {"card_keywords": "精品,原版原漆", "row": {"filter_keywords": "思域,燃动"}}, {})
+        passed_strict, _ = split_items(cards, rendered_strict)
+        self.assertEqual(passed_strict, [])
+
+        rendered_no_pool_kw = render_template(combo_raw, {"card_keywords": "精品,原版原漆", "row": {"car_model": "思域"}}, {})
+        passed_fallback, _ = split_items(cards, rendered_no_pool_kw)
+        self.assertEqual([c["fingerprint"] for c in passed_fallback], ["c1", "c3"])
+
         # 3) `human_approval` with `auto_approve=True` passes immediately without blocking
         ctx = ExecutionContext("run_auto_apr", {}, {}, Mock(), Mock(), Mock(), WebSession(stealth_level="off", human_level="off"), Mock(), lambda *a: None, lambda: None)
         step = WorkflowStep(

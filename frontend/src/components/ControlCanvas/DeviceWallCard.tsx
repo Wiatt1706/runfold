@@ -94,7 +94,30 @@ export const DeviceWallCard: React.FC<Props> = React.memo(({
   const [clickFlash, setClickFlash] = useState<{ x: number; y: number; id: number } | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const draggingRemote = useRef(false)
+  const dragHoldTimer = useRef(0)
   const lastHoverSent = useRef(0)
+  const pendingMoveRef = useRef<{ x: number; y: number; drag: boolean; ctrl: boolean } | null>(null)
+  const moveRafRef = useRef(0)
+
+  const stopDragHold = () => {
+    if (dragHoldTimer.current) {
+      window.clearInterval(dragHoldTimer.current)
+      dragHoldTimer.current = 0
+    }
+  }
+
+  const cancelPendingMove = () => {
+    if (moveRafRef.current) {
+      window.cancelAnimationFrame(moveRafRef.current)
+      moveRafRef.current = 0
+    }
+    pendingMoveRef.current = null
+  }
+
+  useEffect(() => () => {
+    stopDragHold()
+    cancelPendingMove()
+  }, [])
 
   useEffect(() => {
     onRegisterElement(peer.id, cardRef.current)
@@ -122,48 +145,101 @@ export const DeviceWallCard: React.FC<Props> = React.memo(({
   const canControlRemote = isLive && Boolean(streamHandle) && controlAllowed
 
   const normCoords = (e: React.PointerEvent | React.WheelEvent) => {
-    const box = screenRef.current?.getBoundingClientRect()
-    if (!box || box.width <= 0 || box.height <= 0) return null
-    return {
-      x: Math.max(0, Math.min(1, (e.clientX - box.left) / box.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - box.top) / box.height)),
-    }
-  }
-
-  const handleScreenPointerDown = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest('button, input, label, a')) return
-    if (e.button !== 0 && e.button !== 2) return
-    if (!canControlRemote || !streamHandle) {
-      if (e.button === 0 && (e.ctrlKey || e.metaKey || e.shiftKey || selectionMode)) {
-        onToggleSelect(peer.id, true)
+    const el = canvasRef.current || screenRef.current
+    if (!el) return null
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return null
+    const mediaW = canvasRef.current?.width || telemetry?.width || 0
+    const mediaH = canvasRef.current?.height || telemetry?.height || 0
+    let left = rect.left
+    let top = rect.top
+    let width = rect.width
+    let height = rect.height
+    if (mediaW > 0 && mediaH > 0) {
+      const elemRatio = rect.width / rect.height
+      const mediaRatio = mediaW / mediaH
+      if (mediaRatio > elemRatio) {
+        height = rect.width / mediaRatio
+        top = rect.top + (rect.height - height) / 2
+      } else {
+        width = rect.height * mediaRatio
+        left = rect.left + (rect.width - width) / 2
       }
-      return
     }
-    const pt = normCoords(e)
-    if (!pt) return
-    draggingRemote.current = true
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-    streamHandle.sendInput('down', { x: pt.x, y: pt.y, right: e.button === 2 })
-    setClickFlash({ x: pt.x, y: pt.y, id: Date.now() })
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - left) / width)),
+      y: Math.max(0, Math.min(1, (e.clientY - top) / height)),
+    }
   }
 
-  const handleScreenPointerMove = (e: React.PointerEvent) => {
-    if (!isLive || !streamHandle) return
-    const now = performance.now()
-    if (now - lastHoverSent.current < 40) return
-    lastHoverSent.current = now
-    const pt = normCoords(e)
-    if (!pt) return
-    if (draggingRemote.current && controlAllowed) {
+  const dispatchWallMove = (pt: { x: number; y: number }, drag: boolean, ctrl: boolean) => {
+    if (!streamHandle) return
+    if (drag && ctrl) {
       streamHandle.sendInput('move', { x: pt.x, y: pt.y })
-    } else if (controlAllowed) {
+    } else if (ctrl) {
       streamHandle.sendInput('hover', { x: pt.x, y: pt.y })
     } else {
       streamHandle.sendCursor(pt.x, pt.y, false)
     }
   }
 
+  const handleScreenPointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest('button, input, label, a')) return
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return
+    if (!canControlRemote || !streamHandle) {
+      if (e.button === 0 && (e.ctrlKey || e.metaKey || e.shiftKey || selectionMode)) {
+        onToggleSelect(peer.id, true)
+      }
+      return
+    }
+    e.preventDefault()
+    cancelPendingMove()
+    const pt = normCoords(e)
+    if (!pt) return
+    if (e.button === 1) {
+      streamHandle.sendInput('middle', { x: pt.x, y: pt.y })
+      setClickFlash({ x: pt.x, y: pt.y, id: Date.now() })
+      return
+    }
+    draggingRemote.current = true
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId) } catch { /* ignore */ }
+    streamHandle.sendInput('down', { x: pt.x, y: pt.y, right: e.button === 2 })
+    stopDragHold()
+    dragHoldTimer.current = window.setInterval(() => {
+      if (draggingRemote.current) streamHandle.sendInput('hold', {})
+      else stopDragHold()
+    }, 250)
+    setClickFlash({ x: pt.x, y: pt.y, id: Date.now() })
+  }
+
+  const handleScreenPointerMove = (e: React.PointerEvent) => {
+    if (!isLive || !streamHandle) return
+    const pt = normCoords(e)
+    if (!pt) return
+    const now = performance.now()
+    const minInterval = draggingRemote.current ? 16 : 24
+    if (now - lastHoverSent.current >= minInterval && !moveRafRef.current) {
+      lastHoverSent.current = now
+      pendingMoveRef.current = null
+      dispatchWallMove(pt, draggingRemote.current, controlAllowed)
+      return
+    }
+    pendingMoveRef.current = { x: pt.x, y: pt.y, drag: draggingRemote.current, ctrl: controlAllowed }
+    if (!moveRafRef.current) {
+      moveRafRef.current = window.requestAnimationFrame(() => {
+        moveRafRef.current = 0
+        const latest = pendingMoveRef.current
+        pendingMoveRef.current = null
+        if (!latest || !isLive) return
+        lastHoverSent.current = performance.now()
+        dispatchWallMove({ x: latest.x, y: latest.y }, latest.drag, latest.ctrl)
+      })
+    }
+  }
+
   const handleScreenPointerUp = (e: React.PointerEvent) => {
+    stopDragHold()
+    cancelPendingMove()
     if (!draggingRemote.current) return
     draggingRemote.current = false
     try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* ignore */ }
@@ -174,13 +250,14 @@ export const DeviceWallCard: React.FC<Props> = React.memo(({
   }
 
   const handleScreenWheel = (e: React.WheelEvent) => {
-    // Only capture wheel for remote scroll when hovering a live card with Shift or focused;
+    // Only capture wheel for remote scroll when selected or holding Shift;
     // regular wheel scrolls the device wall naturally without trapping the user!
-    if (!canControlRemote || !streamHandle || !selected) return
+    if (!canControlRemote || !streamHandle || (!selected && !e.shiftKey)) return
     e.stopPropagation()
     const pt = normCoords(e)
     if (!pt) return
-    const delta = Math.max(-360, Math.min(360, Math.round(-e.deltaY)))
+    const raw = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY
+    const delta = Math.max(-480, Math.min(480, Math.round(-raw)))
     if (delta !== 0) {
       streamHandle.sendInput('scroll', { x: pt.x, y: pt.y, delta, horizontal: e.shiftKey })
     }

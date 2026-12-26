@@ -589,12 +589,18 @@ async def proxy_peer_stream_ws(websocket: WebSocket, peer_id: str):
     base = peer["base_url"].rstrip("/")
     ws_base = ("wss://" + base[8:]) if base.startswith("https://") else ("ws://" + base[7:])
     upstream_url = f"{ws_base}/api/remote/stream"
+    ws_headers: dict[str, str] = {}
+    if peer.get("pin"):
+        ws_headers["X-AutoForge-Pin"] = peer["pin"]
+    if peer.get("binding"):
+        ws_headers["X-Runfold-Binding"] = peer["binding"]
     await websocket.accept()
     import websockets
     try:
         async with websockets.connect(
             upstream_url,
-            open_timeout=8,
+            additional_headers=ws_headers or None,
+            open_timeout=10,
             ping_interval=20,
             ping_timeout=15,
             compression=None,
@@ -627,8 +633,10 @@ async def proxy_peer_stream_ws(websocket: WebSocket, peer_id: str):
                 for t in (t1, t2):
                     t.cancel()
                 await asyncio.gather(t1, t2, return_exceptions=True)
-    except (WebSocketDisconnect, Exception):
+    except WebSocketDisconnect:
         pass
+    except Exception as exc:
+        log.warning("Peer WS proxy failed for %s (%s): %s", peer_id, upstream_url, exc)
     finally:
         try:
             await websocket.close()

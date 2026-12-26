@@ -1129,7 +1129,7 @@ class Pointer:
                 seq = data.get("seq")
                 if (isinstance(mod, str) and mod in self.held_mods
                         and (type(seq) is not int or seq > self._mod_down_seq.get(mod, -1))):
-                    min_hold = 0.035 if (mod == "win" and isinstance(self.engine, InputEngine)) else 0.0
+                    min_hold = 0.035 if (mod == "win" and isinstance(InputEngine, type) and isinstance(self.engine, InputEngine)) else 0.0
                     self._release_mod(mod, min_hold=min_hold)
                 return
             if op == "cancel":
@@ -1168,7 +1168,7 @@ class Pointer:
                 or (modifiers and len(key) == 1 and key.isascii()
                     and (key.isalnum() or key in "-=[]\\;',./`"))):
             return
-        real_engine = isinstance(self.engine, InputEngine)
+        real_engine = isinstance(InputEngine, type) and isinstance(self.engine, InputEngine)
         with ExitStack() as release:
             def _drop(part: str, is_mod: bool) -> None:
                 if is_mod and part in self.held_mods:
@@ -1226,7 +1226,7 @@ class Pointer:
                 mod = data.get("mod")
                 if isinstance(mod, str) and mod in self.MODIFIERS:
                     self.seq = seq
-                    min_hold = 0.035 if (mod == "win" and isinstance(self.engine, InputEngine)) else 0.0
+                    min_hold = 0.035 if (mod == "win" and isinstance(InputEngine, type) and isinstance(self.engine, InputEngine)) else 0.0
                     self._release_mod(mod, min_hold=min_hold)
                 return
             if op == "chord" and self.shortcuts and not self.held:
@@ -1235,9 +1235,9 @@ class Pointer:
                 return
             if op == "key" and self.keyboard and not self.held:
                 key = data.get("key")
-                if key in ("enter", "tab", "backspace", "esc"):
+                if isinstance(key, str) and key in self.SPECIAL_KEYS:
                     self.engine.key_down(key)
-                    if isinstance(self.engine, InputEngine):
+                    if isinstance(InputEngine, type) and isinstance(self.engine, InputEngine):
                         time.sleep(0.015)
                     self.engine.key_up(key)
                 elif isinstance(key, str) and len(key) == 1 and key.isprintable():

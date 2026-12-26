@@ -331,6 +331,7 @@ export function openRemoteSession(options: {
     sendRtcMotion: (json) => webrtc.sendMotion(json),
     sendRtcControl: (json) => webrtc.sendControl(json),
     isPolling: () => polling,
+    isWsConnecting: () => !polling && ws?.readyState === WebSocket.CONNECTING,
     sendWsPacket: (packet) => {
       if (ws?.readyState === WebSocket.OPEN) {
         ws.send(packet)
@@ -339,7 +340,7 @@ export function openRemoteSession(options: {
       return false
     },
     sendHttpPacket: async (n, packet) => {
-      await remoteFetch('/api/remote/input', new Blob([n, packet]), 'application/octet-stream', 3000)
+      await remoteFetch('/api/remote/input', new Blob([n, packet]), 'application/octet-stream', 3500)
     },
     getLatestAck: () => latestAck,
     onAuthFatal: (msg) => handleFatal(msg, true),
@@ -462,6 +463,23 @@ export function openRemoteSession(options: {
       if (statusChanged || statsUpdated || (Array.isArray(meta.remote_cursors) && meta.remote_cursors.length > 0)) {
         emitTelemetry()
       }
+      // Always refresh latestAck/heartbeatAck on EVERY received frame (including HTTP fallback!)
+      // so HTTP polls & inputs carry a fresh server tick and delta-tile confirmation instead of going stale.
+      if (inlineAck && tick) {
+        const prof = effectiveProfile()
+        const freshAck = {
+          frame: recvFrame,
+          tick,
+          profile: prof,
+          idle: prof === 'micro' || prof === 'thumb',
+          paused: lod === 'paused',
+          partial,
+          atlas,
+          local_pointer: true,
+        }
+        latestAck = freshAck
+        if (polling) heartbeatAck = freshAck
+      }
       if (!polling && lod !== 'paused') {
         sendAlive(false)
       }
@@ -530,6 +548,7 @@ export function openRemoteSession(options: {
     if (webrtc.active) webrtc.teardown()
     heartbeatAck = latestAck
     emitTelemetry()
+    inputPipeline.flushNow()
     void httpPullLoop()
   }
 
@@ -695,7 +714,7 @@ export function openRemoteSession(options: {
 
       aliveTimer = window.setInterval(() => {
         if (isCurrent() && (tick || webrtc.live)) sendAlive(true)
-      }, 1200)
+      }, 450)
 
       if ((ch as { webrtc?: boolean }).webrtc === true && typeof RTCPeerConnection !== 'undefined') {
         const rtcReady = await webrtc.connectMobileHost(nonce, isCurrent, (allowed) => { controlAllowed = allowed })
@@ -727,11 +746,14 @@ export function openRemoteSession(options: {
           return
         }
         socket.send(JSON.stringify({ nonce, proof: sockProof }))
+        inputPipeline.flushNow()
       }
       socket.onmessage = (ev) => {
         if (!isCurrent() || polling) return
         window.clearTimeout(wsTimeout)
-        wsTimeout = window.setTimeout(fallbackToHttp, 3200)
+        if (lod !== 'paused') {
+          wsTimeout = window.setTimeout(fallbackToHttp, 6000)
+        }
         decodeChain = decodeChain
           .then(() => handlePacket(ev.data, true))
           .catch(() => { if (isCurrent()) fallbackToHttp() })
@@ -744,7 +766,7 @@ export function openRemoteSession(options: {
       }
       wsTimeout = window.setTimeout(() => {
         if (isCurrent()) fallbackToHttp()
-      }, 2600)
+      }, 6500)
     } catch (e: any) {
       if (isCurrent()) handleFatal(e?.message || '连接目标设备失败', true)
     }
@@ -774,6 +796,7 @@ export function openRemoteSession(options: {
         lastStatus = 'paused'
         fps = 0
         bytesPerSec = 0
+        window.clearTimeout(wsTimeout)
         if (tick || webrtc.live) sendAlive(false)
         emitTelemetry()
         return
@@ -781,6 +804,10 @@ export function openRemoteSession(options: {
       if (!nonce || lastStatus === 'offline' || lastStatus === 'error') {
         void startSession()
         return
+      }
+      if (wasPaused && !polling && ws?.readyState === WebSocket.OPEN) {
+        window.clearTimeout(wsTimeout)
+        wsTimeout = window.setTimeout(fallbackToHttp, 6000)
       }
       if (wasPaused && polling) {
         window.clearTimeout(httpTimer)

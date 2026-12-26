@@ -4,6 +4,7 @@ export interface InputTransportSink {
   sendRtcMotion: (payloadJson: string) => boolean
   sendRtcControl: (payloadJson: string) => boolean
   isPolling: () => boolean
+  isWsConnecting?: () => boolean
   sendWsPacket: (packet: Blob) => boolean
   sendHttpPacket: (nonce: string, packet: Blob) => Promise<void>
   getLatestAck: () => Record<string, unknown> | undefined
@@ -54,6 +55,13 @@ export class EncryptedInputPipeline {
     this.clear()
   }
 
+  flushNow(): void {
+    if (this.closed || !this.queue.length || this.sending) return
+    window.clearTimeout(this.httpFlushTimer)
+    this.httpFlushTimer = 0
+    void this.flush()
+  }
+
   enqueue(msg: Record<string, unknown>): boolean {
     if (this.closed || this.queue.length >= 96) return false
     const op = String(msg.op || '')
@@ -82,7 +90,7 @@ export class EncryptedInputPipeline {
         this.httpFlushTimer = window.setTimeout(() => {
           this.httpFlushTimer = 0
           void this.flush()
-        }, 40)
+        }, 22)
       }
       return true
     }
@@ -96,11 +104,13 @@ export class EncryptedInputPipeline {
 
   private async flush(): Promise<void> {
     if (this.sending || this.closed || !this.queue.length || !this.inputKey) return
+    const polling = this.sink.isPolling()
+    // Never race HTTP /api/remote/input against a still-connecting WebSocket on the shared AES-GCM seq counter.
+    if (!polling && this.sink.isWsConnecting?.()) return
     this.sending = true
     const batch = this.queue
     this.queue = []
 
-    const polling = this.sink.isPolling()
     const latestAck = this.sink.getLatestAck()
     if (polling && latestAck && batch[0].op !== 'alive') {
       batch.unshift({ op: 'alive', reuse: true, ...latestAck })
@@ -110,6 +120,9 @@ export class EncryptedInputPipeline {
       const packet = await encryptInputBatch(this.inputKey, ++this.sentSeq, batch)
       if (this.closed) return
       if (!polling && this.sink.sendWsPacket(packet)) {
+        return
+      }
+      if (!this.sink.isPolling() && this.sink.isWsConnecting?.()) {
         return
       }
       await this.sink.sendHttpPacket(this.nonce, packet)

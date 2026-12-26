@@ -40,6 +40,7 @@ export class WebCodecsH264Decoder {
   private needKeyframe = true
   private timestampUs = 0
   private errorCount = 0
+  private preferSoftware = false
   private closed = false
   private readonly cb: H264DecoderCallbacks
 
@@ -61,8 +62,11 @@ export class WebCodecsH264Decoder {
         error: () => {
           if (this.closed) return
           this.errorCount++
+          if (!this.preferSoftware) {
+            this.preferSoftware = true
+          }
           this.resetDecoder()
-          if (this.errorCount >= 3) {
+          if (this.errorCount >= 4) {
             this.cb.onFallbackToJpeg?.()
           } else {
             this.cb.onNeedKeyframe()
@@ -115,28 +119,36 @@ export class WebCodecsH264Decoder {
         this.cb.onNeedKeyframe()
         return false
       }
-      if (!this.decoder || this.decoder.state === 'closed') {
-        this.decoder = this.createDecoder()
-        if (!this.decoder) {
-          this.cb.onFallbackToJpeg?.()
+      const tryConfigure = (hw: HardwareAcceleration): boolean => {
+        if (!this.decoder || this.decoder.state === 'closed') {
+          this.decoder = this.createDecoder()
+        }
+        if (!this.decoder) return false
+        try {
+          this.decoder.configure({
+            codec,
+            hardwareAcceleration: hw,
+            optimizeForLatency: true,
+          })
+          return true
+        } catch {
+          this.resetDecoder()
           return false
         }
       }
-      try {
-        this.decoder.configure({
-          codec,
-          hardwareAcceleration: 'prefer-hardware',
-          optimizeForLatency: true,
-        })
-        this.configuredCodec = codec
-        this.configuredW = w
-        this.configuredH = h
-        this.needKeyframe = false
-      } catch {
-        this.resetDecoder()
+
+      const configured = this.preferSoftware
+        ? tryConfigure('no-preference')
+        : (tryConfigure('prefer-hardware') || ((this.preferSoftware = true), tryConfigure('no-preference')))
+
+      if (!configured) {
         this.cb.onFallbackToJpeg?.()
         return false
       }
+      this.configuredCodec = codec
+      this.configuredW = w
+      this.configuredH = h
+      this.needKeyframe = false
     }
 
     if (!this.decoder || this.decoder.state !== 'configured') return false

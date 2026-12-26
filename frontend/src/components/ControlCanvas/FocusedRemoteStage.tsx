@@ -61,6 +61,46 @@ const KEY_MAP: Record<string, string> = {
   ' ': 'space',
 }
 
+const CODE_TO_KEY: Record<string, string> = {
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backquote: '`',
+  Space: 'space',
+}
+
+function resolveChordKey(e: KeyboardEvent): string {
+  const mapped = KEY_MAP[e.key] || (/^F([1-9]|1[0-2])$/.test(e.key) ? e.key.toLowerCase() : '')
+  if (mapped) return mapped
+  if (/^Key([A-Z])$/.test(e.code)) return e.code.slice(3).toLowerCase()
+  if (/^Digit([0-9])$/.test(e.code)) return e.code.slice(5)
+  if (CODE_TO_KEY[e.code]) return CODE_TO_KEY[e.code]
+  if (e.key.length === 1 && /^[a-zA-Z0-9\-=[\]\\;',./`]$/.test(e.key)) {
+    return e.key.toLowerCase()
+  }
+  return ''
+}
+
+function modifierNameForKey(key: string): 'ctrl' | 'alt' | 'shift' | 'win' | null {
+  if (key === 'Control') return 'ctrl'
+  if (key === 'Alt') return 'alt'
+  if (key === 'Shift') return 'shift'
+  if (key === 'Meta') return 'win'
+  return null
+}
+
+function normalizeWheelDelta(e: React.WheelEvent): number {
+  const raw = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY
+  return Math.max(-600, Math.min(600, Math.round(-raw)))
+}
+
 function fmtBitrate(bytesPerSec: number): string {
   if (!bytesPerSec) return '0 KB/s'
   if (bytesPerSec < 1024 * 1024) return `${Math.round(bytesPerSec / 1024)} KB/s`
@@ -84,6 +124,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const stageBoxRef = useRef<HTMLDivElement | null>(null)
+  const imeInputRef = useRef<HTMLInputElement | null>(null)
   const [quality, setQuality] = useState<'clear' | 'balanced' | 'economy'>('clear')
   const [fullscreen, setFullscreen] = useState(false)
   const [fsBarExpanded, setFsBarExpanded] = useState(false)
@@ -98,6 +139,9 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   const lastMoveAt = useRef(0)
   const pendingMoveRef = useRef<{ x: number; y: number; drag: boolean; ctrl: boolean } | null>(null)
   const moveRafRef = useRef(0)
+  const heldModsRef = useRef<Set<'ctrl' | 'alt' | 'shift' | 'win'>>(new Set())
+  const metaUsedInComboRef = useRef(false)
+  const composingRef = useRef(false)
 
   const stopDragHold = () => {
     if (dragHoldTimer.current) {
@@ -171,42 +215,131 @@ export const FocusedRemoteStage: React.FC<Props> = ({
   const isMobile = peer.device_kind === 'mobile'
   const remoteCursors = telemetry?.remoteCursors || []
 
-  // Physical keyboard forwarding while stage is active
+  // Physical keyboard + modifier hold + IME forwarding while stage is active
   useEffect(() => {
     if (!kbCaptured || !isLive || !streamHandle || !controlAllowed) return
+
+    const releaseAllHeld = () => {
+      if (dragging.current) {
+        dragging.current = false
+        stopDragHold()
+        cancelPendingMove()
+        streamHandle.sendInput('cancel', {})
+      }
+      if (heldModsRef.current.size > 0) {
+        const mods = Array.from(heldModsRef.current)
+        heldModsRef.current.clear()
+        for (const mod of mods.reverse()) {
+          streamHandle.sendInput('mod_up', { mod })
+        }
+      }
+      metaUsedInComboRef.current = false
+      composingRef.current = false
+    }
+
+    const isExternalField = (target: HTMLElement | null) => {
+      if (!target || target === imeInputRef.current) return false
+      return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+      if (isExternalField(e.target as HTMLElement | null)) return
+
       if (e.key === 'Escape' && e.shiftKey) {
         e.preventDefault()
+        releaseAllHeld()
         onExit()
         return
       }
-      const mods: string[] = []
-      if (e.ctrlKey) mods.push('ctrl')
-      if (e.altKey) mods.push('alt')
-      if (e.shiftKey) mods.push('shift')
-      if (e.metaKey) mods.push('win')
+
+      const modName = modifierNameForKey(e.key)
+      if (modName) {
+        if (modName === 'win') {
+          e.preventDefault()
+          if (!e.repeat) metaUsedInComboRef.current = false
+        }
+        if (!e.repeat && !heldModsRef.current.has(modName)) {
+          heldModsRef.current.add(modName)
+          streamHandle.sendInput('mod_down', { mod: modName })
+        }
+        return
+      }
+
+      const hasSystemMod = e.ctrlKey || e.altKey || e.metaKey
+      // Let the hidden IME input compose Chinese/CJK cleanly when no Ctrl/Alt/Win shortcut is held.
+      if (!hasSystemMod && (composingRef.current || e.isComposing || e.key === 'Process' || e.keyCode === 229)) {
+        return
+      }
+
+      if (hasSystemMod) {
+        if (e.metaKey) metaUsedInComboRef.current = true
+        const keyStr = resolveChordKey(e)
+        if (!keyStr) return
+        const mods: string[] = []
+        if (e.ctrlKey) mods.push('ctrl')
+        if (e.altKey) mods.push('alt')
+        if (e.shiftKey) mods.push('shift')
+        if (e.metaKey) mods.push('win')
+        e.preventDefault()
+        streamHandle.sendInput('chord', { modifiers: mods, key: keyStr })
+        // Server _chord atomically releases involved modifiers; clear local mirror so subsequent chords re-press cleanly.
+        for (const m of mods) heldModsRef.current.delete(m as 'ctrl' | 'alt' | 'shift' | 'win')
+        return
+      }
 
       const mapped = KEY_MAP[e.key] || (/^F([1-9]|1[0-2])$/.test(e.key) ? e.key.toLowerCase() : '')
-      if (mods.length > 0 && (mapped || /^[\x20-\x7e]$/.test(e.key))) {
-        const keyStr = mapped || e.key.toLowerCase()
-        if (keyStr.length === 1 || mapped) {
-          e.preventDefault()
-          streamHandle.sendInput('chord', { modifiers: mods, key: keyStr })
-          return
-        }
-      }
       if (mapped) {
         e.preventDefault()
-        streamHandle.sendInput('chord', { modifiers: [], key: mapped })
-      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.shiftKey && mapped !== 'space') {
+          streamHandle.sendInput('chord', { modifiers: ['shift'], key: mapped })
+          heldModsRef.current.delete('shift')
+        } else {
+          streamHandle.sendInput('key', { key: mapped })
+        }
+        return
+      }
+
+      // Printable single characters (including uppercase A-Z and ALL shifted symbols !@#$%^&*()_+{}|:"<>?~)
+      if (e.key.length === 1) {
         e.preventDefault()
         streamHandle.sendInput('key', { key: e.key })
       }
     }
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (isExternalField(e.target as HTMLElement | null)) return
+      const modName = modifierNameForKey(e.key)
+      if (!modName) return
+      const wasHeld = heldModsRef.current.delete(modName)
+      if (modName === 'win') {
+        e.preventDefault()
+        if (wasHeld) streamHandle.sendInput('mod_up', { mod: 'win' })
+        if (!metaUsedInComboRef.current) {
+          streamHandle.sendInput('chord', { modifiers: [], key: 'win' })
+        }
+        metaUsedInComboRef.current = false
+        return
+      }
+      if (wasHeld) {
+        streamHandle.sendInput('mod_up', { mod: modName })
+      }
+    }
+
+    const onVisibility = () => {
+      if (document.hidden) releaseAllHeld()
+    }
+
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', releaseAllHeld)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', releaseAllHeld)
+      document.removeEventListener('visibilitychange', onVisibility)
+      releaseAllHeld()
+    }
   }, [kbCaptured, isLive, streamHandle, controlAllowed, onExit])
 
   const normCoords = (e: React.PointerEvent | React.WheelEvent) => {
@@ -245,14 +378,20 @@ export const FocusedRemoteStage: React.FC<Props> = ({
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (!isLive || !streamHandle) return
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return
+    e.preventDefault()
+    cancelPendingMove()
     const pt = normCoords(e)
     if (!pt) return
+    if (kbCaptured && controlAllowed && !clipOpen && !windowsOpen) {
+      try { imeInputRef.current?.focus({ preventScroll: true }) } catch { /* ignore */ }
+    }
     if (controlAllowed) {
-      dragging.current = true
-      ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
       if (e.button === 1) {
         streamHandle.sendInput('middle', { x: pt.x, y: pt.y })
       } else {
+        dragging.current = true
+        try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId) } catch { /* ignore */ }
         streamHandle.sendInput('down', { x: pt.x, y: pt.y, right: e.button === 2 })
         // Keep the server's drag lease alive even when holding the mouse still > 0.8s.
         stopDragHold()
@@ -282,7 +421,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
     const pt = normCoords(e)
     if (!pt) return
     const now = performance.now()
-    const minInterval = isWebRtc ? 12 : (dragging.current ? 16 : 24)
+    const minInterval = isWebRtc ? 10 : (dragging.current ? 12 : 16)
     // Leading-edge immediate send when idle; trailing rAF coalescer during rapid motion
     // so the final resting mouse position is NEVER dropped!
     if (now - lastMoveAt.current >= minInterval && !moveRafRef.current) {
@@ -321,7 +460,7 @@ export const FocusedRemoteStage: React.FC<Props> = ({
     e.preventDefault()
     const pt = normCoords(e)
     if (!pt) return
-    const delta = Math.max(-600, Math.min(600, Math.round(-e.deltaY)))
+    const delta = normalizeWheelDelta(e)
     if (delta !== 0) {
       streamHandle.sendInput('scroll', { x: pt.x, y: pt.y, delta, horizontal: e.shiftKey })
     }
@@ -615,13 +754,62 @@ export const FocusedRemoteStage: React.FC<Props> = ({
           <span>{t('本机操作优先，已暂停远端输入', 'Local input active — remote paused')}</span>
         </div>
         <div className="cc-focus-canvas-wrap" data-mobile={isMobile} data-live={isLive}>
+          {/* Hidden IME catcher for native Chinese / CJK composition directly on the remote stage */}
+          <input
+            ref={imeInputRef}
+            type="text"
+            aria-hidden="true"
+            tabIndex={-1}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            style={{
+              position: 'absolute',
+              left: 0,
+              bottom: 0,
+              width: 1,
+              height: 1,
+              opacity: 0,
+              pointerEvents: 'none',
+              border: 0,
+              padding: 0,
+            }}
+            onCompositionStart={() => {
+              composingRef.current = true
+            }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false
+              const text = (e.data || e.currentTarget.value || '').trim()
+              e.currentTarget.value = ''
+              if (text && kbCaptured && isLive && streamHandle && controlAllowed) {
+                streamHandle.sendInput('text', { text, mode: 'auto' })
+              }
+            }}
+            onInput={(e) => {
+              if (composingRef.current) return
+              const val = e.currentTarget.value
+              if (val) {
+                e.currentTarget.value = ''
+                // Non-ASCII characters inserted outside composition (e.g. voice / emoji picker)
+                if (/[^\x00-\x7f]/.test(val) && kbCaptured && isLive && streamHandle && controlAllowed) {
+                  streamHandle.sendInput('text', { text: val, mode: 'auto' })
+                }
+              }
+            }}
+          />
+          {/* Keep <video> rendered (opacity: 0 instead of display: none) when idle so Chromium never suspends WebRTC decode */}
           <video
             ref={videoRef}
             autoPlay
             playsInline
             muted
             className="cc-focus-canvas"
-            style={{ display: isWebRtc ? 'block' : 'none' }}
+            style={
+              isWebRtc
+                ? { display: 'block', opacity: 1 }
+                : { position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none' }
+            }
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}

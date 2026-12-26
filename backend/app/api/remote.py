@@ -557,9 +557,9 @@ async def stream_socket(ws: WebSocket):
     except (HTTPException, WebSocketDisconnect, ValueError, TypeError, KeyError, asyncio.TimeoutError):
         pass
     finally:
-        # When a WS stream drops, shorten idle orphan lifetime (4s grace for HTTP fallback instead of 18s ghost HUD).
+        # When a WS stream drops, shorten idle orphan lifetime (8s grace for WAN HTTP fallback instead of 18s ghost HUD).
         if stream is not None and not stream.session.closed.is_set() and stream.poll == 0:
-            cutoff = time.monotonic() - 14.0
+            cutoff = time.monotonic() - 10.0
             stream.session.heartbeat = min(stream.session.heartbeat or cutoff, cutoff)
             stream.session.last_alive = min(stream.session.last_alive or cutoff, cutoff)
         try:

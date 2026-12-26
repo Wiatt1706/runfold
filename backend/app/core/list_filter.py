@@ -31,6 +31,7 @@ OP_LABELS: dict[str, str] = {
     "starts_with": "开头是",
     "ends_with": "结尾是",
     "contains_any": "包含任一词 (逗号分隔)",
+    "contains_all": "同时包含全部词 (逗号分隔)",
     "not_contains_any": "均不包含 (逗号分隔)",
     "regex": "匹配正则",
     "not_empty": "非空",
@@ -214,11 +215,13 @@ def eval_condition(item: dict[str, Any], cond: dict[str, Any], fallback_index: i
         return bool(stgt_norm) and sval_norm.startswith(stgt_norm)
     if op == "ends_with":
         return bool(stgt_norm) and sval_norm.endswith(stgt_norm)
-    if op in ("contains_any", "not_contains_any"):
+    if op in ("contains_any", "contains_all", "not_contains_any"):
         words = [w.strip() for w in re.split(r"[,，、;|/\n]+", target) if w.strip()]
         if not words:
             return op == "not_contains_any"
         cmp_words = words if case_sensitive else [w.lower() for w in words]
+        if op == "contains_all":
+            return all(w in sval_norm for w in cmp_words)
         hit = any(w in sval_norm for w in cmp_words)
         return hit if op == "contains_any" else not hit
     if op == "regex":

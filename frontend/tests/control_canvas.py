@@ -160,13 +160,31 @@ def check():
         if preview_dir:
             page.screenshot(path=str(preview_dir / "hub-live-single.png"))
 
-        # Expand into Focused Remote Stage & return
+        # Expand into Focused Remote Stage, verify live video/canvas + mouse click + shifted symbol/key/shortcut forwarding & return
         live_card.locator(".hub-btn-expand").click()
         page.locator(".cc-focus-stage").wait_for()
         page.wait_for_function(
             "() => { const v = document.querySelector('video.cc-focus-canvas'); const c = document.querySelector('canvas.cc-focus-canvas'); return (v && v.videoWidth > 0) || (c && c.width > 0); }",
             timeout=8000,
         )
+        fake_input.reset_mock()
+        stage_box = page.locator(".cc-focus-canvas-wrap").bounding_box()
+        assert stage_box and stage_box["width"] > 300
+        page.mouse.click(stage_box["x"] + stage_box["width"] * 0.5, stage_box["y"] + stage_box["height"] * 0.5)
+        page.keyboard.press("Shift+Digit2")  # '@' shifted symbol
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("Control+KeyC")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            unicode_chars = [c.args[0] for c in fake_input._send_unicode_char.call_args_list]
+            down_keys = [c.args[0] for c in fake_input.key_down.call_args_list]
+            if fake_input.mouse_down.called and "@" in unicode_chars and "right" in down_keys and "c" in down_keys:
+                break
+            time.sleep(0.05)
+        assert fake_input.mouse_down.called, "Focused stage click must inject mouse_down!"
+        assert "@" in [c.args[0] for c in fake_input._send_unicode_char.call_args_list], "Shifted symbol '@' must be forwarded!"
+        assert "right" in [c.args[0] for c in fake_input.key_down.call_args_list], "ArrowRight must be forwarded!"
+        assert "c" in [c.args[0] for c in fake_input.key_down.call_args_list], "Ctrl+C shortcut must be forwarded!"
         page.get_by_role("button", name="返回设备中控", exact=True).click()
         page.locator(".hub-root").wait_for()
 

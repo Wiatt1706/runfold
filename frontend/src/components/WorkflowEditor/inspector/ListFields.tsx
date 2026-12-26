@@ -46,6 +46,7 @@ const LIST_FILTER_OPS = [
   { value: 'starts_with', label: '开头是' },
   { value: 'ends_with', label: '结尾是' },
   { value: 'contains_any', label: '包含任一词 (逗号分隔)' },
+  { value: 'contains_all', label: '同时包含全部词 (逗号分隔)' },
   { value: 'not_contains_any', label: '均不包含 (逗号分隔)' },
   { value: 'regex', label: '匹配正则' },
   { value: 'not_empty', label: '非空' },

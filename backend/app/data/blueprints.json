@@ -1479,21 +1479,23 @@
     "requires_real_network": true,
     "usage_tips": [
       "全程无需配置任何大模型 API Key，100% 依靠确定性 DOM 与状态收敛引擎执行",
-      "在流程顶部「变量」里可直接修改：time_filter（一天内/一周内）、card_keywords（筛选词，逗号分隔，留空则不筛选）、comment_text（评论内容），无需逐个改步骤",
-      "可在「审批与数据池 → 案例_车型配置清单」中自由维护搜索车型与对应车型话术（循环复用模式）",
+      "在流程顶部「变量」里可直接修改：time_filter（一天内/一周内）、card_keywords（全局品质筛选词，如 精品,原版原漆，留空则不限）、comment_text（评论内容），无需逐个改步骤",
+      "可在「审批与数据池 → 案例_车型配置清单」中自由维护：car_model（搜索车型）、filter_keywords（该车型必含标题词，逗号分隔，需全部命中才通过，留空则仅按全局词筛选）、script（专属私信话术）",
       "默认在发送前推送当前视频页截图与文本供审批；后续无需确认时，在审批步骤开启「自动放行」即可全自动运行"
     ],
     "companion_pool": {
       "name": "案例_车型配置清单",
-      "description": "配置型数据池（循环复用）：每行包含搜索车型关键词与该车型对应的私信话术",
+      "description": "配置型数据池（循环复用）：每行包含搜索车型（car_model）、车型专属筛选词（filter_keywords）与对应私信话术（script）",
       "mode": "cycle",
       "items": [
         {
           "car_model": "22年本田思域原版原漆",
+          "filter_keywords": "思域,22",
           "script": "老板您好，看到您今天刚发的22款思域视频，车还在吗？方便发下具体公里数和底价吗？合适我直接过去看车。"
         },
         {
           "car_model": "23年大众迈腾330豪华",
+          "filter_keywords": "迈腾,330",
           "script": "您好，刷到您今天发布的23年迈腾330车源，请问是个人一手原版原漆吗？诚心收/买，方便私聊下车况吗？"
         }
       ]
@@ -1715,7 +1717,7 @@
             },
             {
               "id": "bp10_c7",
-              "name": "内层循环：筛选「精品/原版原漆」并遍历前 5 条视频卡片",
+              "name": "内层循环：双重关键词筛选（全局品质词 + 数据池车型词）并遍历前 5 条",
               "type": "loop_list",
               "params": {
                 "source_mode": "web_cards",
@@ -1732,6 +1734,11 @@
                       "field": "text",
                       "op": "contains_any",
                       "value": "{{card_keywords}}"
+                    },
+                    {
+                      "field": "text",
+                      "op": "contains_all",
+                      "value": "{{row.filter_keywords}}"
                     }
                   ]
                 },
@@ -1745,7 +1752,7 @@
                 "on_item_error": "continue_item",
                 "return_mode": "auto"
               },
-              "comment": "仅命中标题/文本包含「精品」或「原版原漆」的卡片；点开视频弹窗后自动截取视频页画面到 video_snapshot 供审批展示；每条结束后自动关闭弹窗退回搜索网格",
+              "comment": "卡片需同时满足：包含全局品质词（card_keywords）任一词，且同时包含当前数据池行的全部专属词（row.filter_keywords，留空则自动忽略该条件）；点开视频弹窗后自动抓帧供审批展示",
               "children": [
                 {
                   "id": "bp10_v1a",

@@ -500,8 +500,67 @@ class FleetStorageAndRelayResolutionTests(unittest.TestCase):
             _raw3, key3, _avc3, w3, h3 = r3
             self.assertTrue(key3)
             self.assertEqual((w3, h3), (1280, 720))
+
+            # Non-mod-4 even heights (e.g. balanced 1440x810, preview 760x426, micro 240x134)
+            # must NEVER crash NV12 plane slicing on Intel QSV / NVIDIA NVENC / AMD AMF!
+            for (tw, th) in ((760, 426), (1440, 810), (240, 134)):
+                img_odd_uv = np.zeros((th, tw, 3), dtype=np.uint8)
+                img_odd_uv[:, :, 1] = 120
+                r_odd = enc.encode(img_odd_uv, bitrate=900_000, fps=24, force_keyframe=True)
+                self.assertIsNotNone(r_odd, f"H.264 encode failed for {tw}x{th}")
+                raw_o, key_o, _avc_o, wo, ho = r_odd
+                self.assertTrue(key_o)
+                self.assertEqual((wo, ho), (tw, th))
+                self.assertGreater(len(raw_o), 16)
         finally:
             enc.close()
+
+    def test_pointer_special_keys_and_reliable_channel_motion_fallback(self):
+        from app.core import remote_media as media
+        from app.core.remote import Pointer
+
+        # Basic keyboard permission allows ALL navigation/function keys & shifted symbols without shortcuts!
+        engine = Mock()
+        p = Pointer(1920, 1080, engine, keyboard=True, shortcuts=False)
+        p.apply({"op": "key", "key": "left", "seq": 1, "gesture": 0})
+        p.apply({"op": "key", "key": "delete", "seq": 2, "gesture": 0})
+        p.apply({"op": "key", "key": "space", "seq": 3, "gesture": 0})
+        p.apply({"op": "key", "key": "@", "seq": 4, "gesture": 0})
+        self.assertEqual([c.args[0] for c in engine.key_down.call_args_list], ["left", "delete", "space"])
+        self.assertEqual([c.args[0] for c in engine.key_up.call_args_list], ["left", "delete", "space"])
+        engine._send_unicode_char.assert_called_once_with("@")
+
+        # Session.receive accepts hover/move even when delivered over reliable control channel (motion=False)
+        acc = DesktopAccess()
+        req = acc.request_pair("op-fallback", "中控端", device_kind="desktop")
+        acc.approve_pair(req["pending_id"], control=True, keyboard=True, shortcuts=True)
+        dev_key = acc.poll_pair(req["pending_id"])["key"]
+        fake_engine = Mock()
+
+        async def run_check():
+            with (
+                patch.object(media, "access", acc),
+                patch("app.core.remote.InputEngine", lambda **_kw: fake_engine),
+                patch.object(media, "desktop_size", return_value=(1000, 500)),
+                patch.object(media, "interactive_desktop", return_value=True),
+            ):
+                sess = media.Session(dev_key, "", [])
+                sess.session_id = "fb_sess"
+                sess.nonce = "e" * 32
+                acc.add_session(sess.nonce, sess)
+                now_ms = int(time.monotonic() * 1000)
+                sess.receive({"op": "alive", "tick": now_ms, "profile": "clear", "local_pointer": True}, False)
+                # Hover arriving over reliable control channel (motion=False) must still move OS cursor!
+                sess.receive({"op": "hover", "seq": 1, "gesture": 0, "tick": now_ms, "x": 0.5, "y": 0.5}, False)
+                fake_engine.move_to.assert_called_with(500, 250)
+                # Drag move arriving over reliable control channel (motion=False) must also move OS cursor!
+                sess.receive({"op": "down", "seq": 2, "gesture": 1, "tick": now_ms, "x": 0.5, "y": 0.5}, False)
+                sess.receive({"op": "move", "seq": 3, "gesture": 1, "tick": now_ms, "x": 0.7, "y": 0.5}, False)
+                fake_engine.move_to.assert_called_with(699, 250)
+                sess.end()
+                await sess.pc.close()
+
+        asyncio.run(run_check())
 
 
 if __name__ == "__main__":

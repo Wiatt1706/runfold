@@ -29,6 +29,52 @@ _aiortc_vpx.MAX_BITRATE = max(_aiortc_vpx.MAX_BITRATE, 4_800_000)
 _aiortc_h264.DEFAULT_BITRATE = max(_aiortc_h264.DEFAULT_BITRATE, 3_200_000)
 _aiortc_h264.MAX_BITRATE = max(_aiortc_h264.MAX_BITRATE, 5_000_000)
 
+
+def _install_fast_aiortc_h264() -> None:
+    """Configure aiortc's libx264 encoder for ultrafast zerolatency so 1080p never stalls the event loop."""
+    orig = getattr(_aiortc_h264.H264Encoder, "_encode_frame", None)
+    if orig is None or getattr(orig, "_runfold_fast", False):
+        return
+
+    def _fast_encode_frame(self, frame: VideoFrame, force_keyframe: bool):
+        if self.codec and (
+            frame.width != self.codec.width
+            or frame.height != self.codec.height
+            or abs(self.target_bitrate - self.codec.bit_rate) / max(1, self.codec.bit_rate) > 0.1
+        ):
+            self.reset()
+        import av
+        if force_keyframe:
+            frame.pict_type = av.video.frame.PictureType.I
+        else:
+            frame.pict_type = av.video.frame.PictureType.NONE
+        if self.codec is None:
+            self.codec = av.CodecContext.create("libx264", "w")
+            self.codec.width = frame.width
+            self.codec.height = frame.height
+            self.codec.bit_rate = self.target_bitrate
+            self.codec.pix_fmt = "yuv420p"
+            self.codec.framerate = Fraction(_aiortc_h264.MAX_FRAME_RATE, 1)
+            self.codec.time_base = Fraction(1, _aiortc_h264.MAX_FRAME_RATE)
+            self.codec.options = {
+                "preset": "ultrafast",
+                "tune": "zerolatency",
+                "sliced-threads": "1",
+                "level": "42",
+            }
+            self.codec.profile = "Baseline"
+        data_to_send = b""
+        for package in self.codec.encode(frame):
+            data_to_send += bytes(package)
+        if data_to_send:
+            yield from self._split_bitstream(data_to_send)
+
+    _fast_encode_frame._runfold_fast = True  # type: ignore[attr-defined]
+    _aiortc_h264.H264Encoder._encode_frame = _fast_encode_frame  # type: ignore[assignment]
+
+
+_install_fast_aiortc_h264()
+
 from app.core.input_engine import (
     HumanInterventionGuard,
     get_clipboard_image_png,
@@ -719,7 +765,7 @@ class Session:
         # never gives stale commands or a held button a longer lifetime.
         now = time.monotonic()
         tick = float(data.get("tick", 0)) / 1000
-        window = 1.2 if motion or op in ("hold", "up") else max(1.2, self.input_window)
+        window = max(1.2, self.input_window)
         if not (0 <= now - tick <= window):
             if not motion:
                 # Keep the session alive across brief WAN jitter without
@@ -755,7 +801,8 @@ class Session:
                 self.text_stop.set()
             return
         usable = not self.unavailable and tick >= self.local_until and tick >= self.input_after
-        allowed = usable and now - self.heartbeat < 1.5 and self.heartbeat >= self.input_after
+        hb_grace = max(1.5, self.input_window + 0.75)
+        allowed = usable and now - self.heartbeat < hb_grace and self.heartbeat >= self.input_after
         if op == "control_claim" and not motion:
             if allowed and self.control:
                 access.claim_control(self, force=True, lock=data.get("lock"))
@@ -833,7 +880,8 @@ class Session:
                     clicking=owns_hw and (op in ("down", "middle") or bool(self.pointer.held)),
                 )
             if owns_hw:
-                self.pointer.apply(data, motion)
+                # Allow hover/move even if delivered over reliable control channel when motion channel is congested.
+                self.pointer.apply(data, motion or op in ("move", "hover"))
             elif not motion:
                 self.pointer.release_late(data)
         elif not motion:
