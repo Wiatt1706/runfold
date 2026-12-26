@@ -72,7 +72,7 @@ def mobile_snapshot(response: Response, view: Literal["approvals", "workers", "p
         result["recent_runs"] = db.mobile_recent_runs()
     elif view == "schedules":
         fields = {"id", "name", "workflow_id", "workflow_name", "trigger_type", "cron_expr",
-                  "interval_seconds", "run_at", "enabled", "last_run_at", "version_id", "version_number"}
+                  "interval_seconds", "run_at", "event_config", "enabled", "last_run_at", "version_id", "version_number"}
         result["schedules"] = [
             {**schedule.model_dump(include=fields), "next_run_at": schedule_manager.get_next_run_time(schedule.id)}
             for schedule in db.list_schedules()

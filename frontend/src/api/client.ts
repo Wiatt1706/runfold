@@ -95,10 +95,11 @@ export interface ArchitectResult {
     updated_schedules?: Array<Record<string, any>>
     planned_schedules: Array<{
       name: string
-      trigger_type: 'cron' | 'interval' | 'once'
+      trigger_type: 'cron' | 'interval' | 'once' | 'file_watch' | 'window_watch'
       cron_expr?: string | null
       interval_seconds?: number | null
       run_at?: string | null
+      event_config?: Record<string, any>
       enabled: boolean
       workflow_id?: string
       variables?: Record<string, any>
@@ -608,9 +609,14 @@ export const api = {
     req<{ ok: boolean }>(`/api/pools/${encodeURIComponent(poolId)}/rows/${encodeURIComponent(itemId)}/resolve`, {
       method: 'POST', body: JSON.stringify({ review_id, decision }), signal,
     }),
-  getLinkOptions: (poolId: string, query = '') =>
-    req<Array<{ id: string; seq: number; label: string; status: string }>>(
-      `/api/pools/${encodeURIComponent(poolId)}/link-options?` + new URLSearchParams({ query })
+  previewPoolLinks: (poolId: string, links: Record<string, string[]>, signal: AbortSignal) =>
+    req<Record<string, unknown>>(`/api/pools/${encodeURIComponent(poolId)}/preview-links`, {
+      method: 'POST', body: JSON.stringify(links), signal,
+    }),
+  getLinkOptions: (poolId: string, query = '', offset = 0, displayField = '', signal?: AbortSignal) =>
+    req<Array<{ id: string; seq: number; label: string; status: string; display?: unknown }>>(
+      `/api/pools/${encodeURIComponent(poolId)}/link-options?` +
+        new URLSearchParams({ query, offset: String(offset), display_field: displayField }), { signal }
     ),
 
   // Schedules

@@ -1,7 +1,9 @@
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
+import fnmatch
 import os
 import threading
+import time
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 from apscheduler.events import (
@@ -32,6 +34,8 @@ from app.storage.schedule_schema import (
 )
 
 _OCCURRENCE_CLEANUP_JOB = "_runfold_prune_schedule_occurrences"
+_EVENT_TEMP_SUFFIXES = (".crdownload", ".part", ".tmp", ".download")
+_EVENT_POLL_INTERVAL_SEC = 1.0
 
 
 def _schedule_tick(revision: str, version_id: str, version_number: int | None) -> tuple[str, str, int | None]:
@@ -167,10 +171,39 @@ def validate_schedule(sch):
     elif sch.trigger_type == "interval":
         if not sch.interval_seconds or sch.interval_seconds < 5:
             raise ValueError("Minimum interval is 5 seconds")
+    elif sch.trigger_type == "file_watch":
+        cfg = getattr(sch, "event_config", None) or {}
+        raw_dir = os.path.expanduser(os.path.expandvars(str(cfg.get("directory") or "").strip()))
+        if not raw_dir:
+            raise ValueError("请填写要监听的目录路径")
+        if not os.path.isabs(raw_dir):
+            raise ValueError("监听目录必须是绝对路径")
+        pattern = str(cfg.get("pattern") or "*").strip()
+        if not pattern:
+            raise ValueError("请填写文件名匹配规则（如 *.xlsx 或 *）")
+        raw_cd = cfg.get("cooldown_sec", 3)
+        cooldown = float(3 if raw_cd in (None, "") else raw_cd)
+        if not (1 <= cooldown <= 3600):
+            raise ValueError("冷却时间需在 1 到 3600 秒之间")
+    elif sch.trigger_type == "window_watch":
+        cfg = getattr(sch, "event_config", None) or {}
+        title_pat = str(cfg.get("title_pattern") or "").strip()
+        proc_pat = str(cfg.get("process_pattern") or "").strip()
+        if not title_pat and not proc_pat:
+            raise ValueError("请至少填写窗口标题正则或进程名")
+        raw_cd = cfg.get("cooldown_sec", 5)
+        cooldown = float(5 if raw_cd in (None, "") else raw_cd)
+        if not (2 <= cooldown <= 3600):
+            raise ValueError("冷却时间需在 2 到 3600 秒之间")
     else:
         dt = _run_at_datetime(sch, tz)
         if sch.enabled and dt <= datetime.now(dt.tzinfo):
             raise ValueError("Select a future time on the host PC")
+
+
+def _list_windows_for_watch(include_empty_title: bool) -> list[dict[str, Any]]:
+    from app.core.window_engine import list_windows
+    return list_windows(include_empty_title=include_empty_title)
 
 
 class ScheduleManager:
@@ -178,6 +211,10 @@ class ScheduleManager:
         self._scheduler = self._new_scheduler()
         self._started = False
         self._retry_timers: set[threading.Timer] = set()
+        self._event_lock = threading.Lock()
+        self._event_watches: dict[str, dict[str, Any]] = {}
+        self._event_stop = threading.Event()
+        self._event_thread: Optional[threading.Thread] = None
 
     def _new_scheduler(self) -> BackgroundScheduler:
         scheduler = BackgroundScheduler()
@@ -190,6 +227,7 @@ class ScheduleManager:
     def start(self) -> None:
         if self._started:
             return
+        self._event_stop.clear()
         self._scheduler.start()
         self._started = True
         broadcaster.add_hook(self._on_bus_event)
@@ -210,6 +248,13 @@ class ScheduleManager:
     def shutdown(self) -> None:
         if self._started:
             self._started = False
+            self._event_stop.set()
+            with self._event_lock:
+                self._event_watches.clear()
+            thread = self._event_thread
+            self._event_thread = None
+            if thread and thread.is_alive():
+                thread.join(timeout=1.0)
             try:
                 broadcaster.remove_hook(self._on_bus_event)
             except Exception:
@@ -228,6 +273,8 @@ class ScheduleManager:
         if not self._started:
             return
         self._scheduler.remove_all_jobs()
+        with self._event_lock:
+            self._event_watches.clear()
         self._scheduler.add_job(run_retention_hygiene, "interval", days=1, id=_OCCURRENCE_CLEANUP_JOB)
         for sch in db.list_schedules():
             if sch.enabled:
@@ -239,8 +286,266 @@ class ScheduleManager:
         jid = schedule.id if schedule else schedule_id
         if jid and self._scheduler.get_job(jid):
             self._scheduler.remove_job(jid)
+        if jid:
+            self._unregister_event_watch(jid)
         if schedule and schedule.enabled:
             self._add_job(schedule)
+
+    def _ensure_event_thread(self) -> None:
+        with self._event_lock:
+            if self._event_thread and self._event_thread.is_alive():
+                return
+            self._event_stop.clear()
+            t = threading.Thread(target=self._event_watch_loop, name="runfold-event-watch", daemon=True)
+            self._event_thread = t
+            t.start()
+
+    def _register_event_watch(self, sch: Schedule) -> None:
+        state: dict[str, Any] = {
+            "id": sch.id,
+            "name": sch.name,
+            "trigger_type": sch.trigger_type,
+            "revision": schedule_revision(sch),
+            "version_id": sch.version_id,
+            "version_number": sch.version_number,
+            "cfg": dict(sch.event_config or {}),
+            "seeded": False,
+            "baseline": {},
+            "pending": {},
+            "active_hwnds": set(),
+            "last_fire_mono": 0.0,
+        }
+        with self._event_lock:
+            self._event_watches[sch.id] = state
+        # Perform immediate baseline seed when it cannot fire synchronously (file_watch and default window_watch).
+        # Leave `seeded=False` for `window_watch` with `fire_if_present=True` so the background thread fires it asynchronously.
+        if not (sch.trigger_type == "window_watch" and bool((sch.event_config or {}).get("fire_if_present"))):
+            self._poll_single_event_watch(state, time.monotonic())
+        self._ensure_event_thread()
+
+    def _unregister_event_watch(self, schedule_id: str) -> None:
+        with self._event_lock:
+            self._event_watches.pop(schedule_id, None)
+
+    def _event_watch_loop(self) -> None:
+        while not self._event_stop.is_set() and self._started:
+            try:
+                self._poll_event_watches_once()
+            except Exception:
+                pass
+            self._event_stop.wait(_EVENT_POLL_INTERVAL_SEC)
+
+    def _poll_event_watches_once(self) -> list[str]:
+        with self._event_lock:
+            watches = list(self._event_watches.values())
+        if not watches:
+            return []
+        now_mono = time.monotonic()
+        fired: list[str] = []
+        for state in watches:
+            if self._event_stop.is_set():
+                break
+            try:
+                run_id = self._poll_single_event_watch(state, now_mono)
+                if run_id:
+                    fired.append(run_id)
+            except Exception:
+                continue
+        return fired
+
+    def _poll_single_event_watch(self, state: dict[str, Any], now_mono: float) -> str:
+        tt = state["trigger_type"]
+        cfg = state["cfg"]
+        if tt == "file_watch":
+            raw_dir = os.path.expanduser(os.path.expandvars(str(cfg.get("directory") or "").strip()))
+            if not raw_dir or not os.path.isdir(raw_dir):
+                return ""
+            dir_p = os.path.abspath(raw_dir)
+            pattern = str(cfg.get("pattern") or "*").strip() or "*"
+            cooldown = max(1.0, float(cfg.get("cooldown_sec", 3) if cfg.get("cooldown_sec") not in (None, "") else 3))
+            cur: dict[str, tuple[int, int]] = {}
+            try:
+                with os.scandir(dir_p) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("~$") or name.lower().endswith(_EVENT_TEMP_SUFFIXES):
+                            continue
+                        if not fnmatch.fnmatch(name, pattern):
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            cur[name] = (st.st_mtime_ns, st.st_size)
+                        except OSError:
+                            continue
+            except OSError:
+                return ""
+
+            baseline: dict[str, tuple[int, int]] = state["baseline"]
+            pending: dict[str, tuple[int, int]] = state["pending"]
+            if not state["seeded"]:
+                baseline.clear()
+                baseline.update(cur)
+                pending.clear()
+                state["seeded"] = True
+                return ""
+
+            # Prune removed files so re-dropping the same filename triggers cleanly.
+            for gone in [k for k in baseline if k not in cur]:
+                baseline.pop(gone, None)
+            for gone in [k for k in pending if k not in cur]:
+                pending.pop(gone, None)
+
+            ready: list[tuple[int, str, tuple[int, int]]] = []
+            for name, sig in cur.items():
+                if baseline.get(name) == sig:
+                    pending.pop(name, None)
+                    continue
+                if pending.get(name) == sig:
+                    fpath = os.path.join(dir_p, name)
+                    try:
+                        with open(fpath, "rb") as _probe:
+                            _probe.read(1)
+                    except OSError:
+                        continue
+                    ready.append((sig[0], name, sig))
+                else:
+                    pending[name] = sig
+
+            if not ready:
+                return ""
+            ready.sort(reverse=True)
+            _, fname, sig = ready[0]
+            if state["last_fire_mono"] > 0 and (now_mono - state["last_fire_mono"]) < cooldown:
+                return ""
+            # Mark all stable files as observed before firing to prevent duplicate bursts.
+            for _, rname, rsig in ready:
+                baseline[rname] = rsig
+                pending.pop(rname, None)
+            state["last_fire_mono"] = now_mono
+            fpath = os.path.join(dir_p, fname)
+            ev_vars: dict[str, Any] = {
+                "trigger_file": fpath,
+                "trigger_filename": fname,
+                "trigger_dir": dir_p,
+            }
+            custom_var = str(cfg.get("var_name") or "").strip()
+            if custom_var:
+                ev_vars[custom_var] = fpath
+            return self._fire_event_schedule(state["id"], state["revision"], ev_vars, state["version_id"], state["version_number"])
+
+        if tt == "window_watch":
+            from app.core.window_engine import _safe_pattern_match
+            title_pat = str(cfg.get("title_pattern") or "").strip()
+            proc_pat = str(cfg.get("process_pattern") or "").strip()
+            if not title_pat and not proc_pat:
+                return ""
+            cooldown = max(2.0, float(cfg.get("cooldown_sec", 5) if cfg.get("cooldown_sec") not in (None, "") else 5))
+            wins = _list_windows_for_watch(include_empty_title=bool(proc_pat and not title_pat))
+            matched: dict[int, dict[str, Any]] = {}
+            allow_studio = "runfold" in title_pat.lower()
+            for w in wins:
+                t = str(w.get("title") or "")
+                proc = str(w.get("process") or "")
+                if not allow_studio and "Runfold · 工作台" in t:
+                    continue
+                if title_pat and not _safe_pattern_match(title_pat, t):
+                    continue
+                if proc_pat and not _safe_pattern_match(proc_pat, proc):
+                    continue
+                hwnd = int(w.get("hwnd") or 0)
+                if hwnd:
+                    matched[hwnd] = w
+
+            active: set[int] = state["active_hwnds"]
+            if not state["seeded"]:
+                state["seeded"] = True
+                if not cfg.get("fire_if_present", False):
+                    active.clear()
+                    active.update(matched.keys())
+                    return ""
+
+            new_hwnds = [h for h in matched if h not in active]
+            active.clear()
+            active.update(matched.keys())
+            if not new_hwnds:
+                return ""
+            if state["last_fire_mono"] > 0 and (now_mono - state["last_fire_mono"]) < cooldown:
+                return ""
+            state["last_fire_mono"] = now_mono
+            hit = matched[new_hwnds[0]]
+            hit_title = str(hit.get("title") or "")
+            ev_vars = {
+                "trigger_window_title": hit_title,
+                "trigger_window_hwnd": int(hit.get("hwnd") or 0),
+                "trigger_window_process": str(hit.get("process") or ""),
+            }
+            custom_var = str(cfg.get("var_name") or "").strip()
+            if custom_var:
+                ev_vars[custom_var] = hit_title
+            return self._fire_event_schedule(state["id"], state["revision"], ev_vars, state["version_id"], state["version_number"])
+        return ""
+
+    def _fire_event_schedule(
+        self,
+        schedule_id: str,
+        revision: str,
+        event_vars: dict[str, Any],
+        version_id: str | None = None,
+        version_number: int | None = None,
+    ) -> str:
+        instant = scheduled_instant(datetime.now(timezone.utc))
+
+        def record(status: str, reason: str) -> None:
+            db.record_schedule_outcome(
+                schedule_id, instant, status, reason,  # type: ignore[arg-type]
+                expected_version_id=version_id, expected_version_number=version_number,
+            )
+
+        try:
+            sch = db.get_schedule(schedule_id)
+            if not sch:
+                return ""
+            if not sch.enabled or schedule_revision(sch) != revision:
+                record("skipped", "监听计划已停用或变更")
+                return ""
+            bundle = None
+            if sch.version_id:
+                try:
+                    bundle = db.get_workflow_bundle(sch.workflow_id, sch.version_id)
+                except ValueError:
+                    record("failed", "计划绑定的工作流版本无法加载")
+                    self._notify_failure(sch, "计划绑定的工作流版本无法加载")
+                    return ""
+                wf = bundle[sch.workflow_id]
+            else:
+                wf = db.get_workflow(sch.workflow_id)
+            if not wf:
+                record("failed", "关联工作流不存在")
+                self._notify_failure(sch, "关联工作流不存在")
+                return ""
+            merged_vars = {**(sch.variables or {}), **(event_vars or {})}
+            run_id = runner.start_workflow_async(
+                wf,
+                override_vars=merged_vars,
+                trigger_type=f"event:{sch.trigger_type}:{sch.name}",
+                schedule_occurrence=(sch.id, instant, revision, workflow_revision(wf)),
+                version_id=sch.version_id,
+                frozen_workflows=bundle,
+            )
+            if run_id:
+                broadcaster.emit("toast", {"level": "info", "message": f"事件触发任务「{sch.name}」已启动"})
+            return run_id or ""
+        except Exception:
+            record("failed", "事件触发派发失败，请核对运行记录")
+            try:
+                sch = db.get_schedule(schedule_id)
+                if sch:
+                    self._notify_failure(sch, "事件触发派发失败，请核对运行记录")
+            except Exception:
+                pass
+            return ""
 
     def get_next_run_time(self, schedule_id: str) -> Optional[str]:
         if not self._started:
@@ -251,6 +556,13 @@ class ScheduleManager:
         return None
 
     def _add_job(self, sch: Schedule, *, catch_up: bool = False) -> None:
+        if sch.trigger_type in ("file_watch", "window_watch"):
+            try:
+                validate_schedule(sch)
+                self._register_event_watch(sch)
+            except Exception as e:
+                broadcaster.emit("toast", {"level": "error", "message": f"事件监听「{sch.name}」配置无效: {e}"})
+            return
         trigger: Any = None
         try:
             if sch.trigger_type == "cron" and sch.cron_expr:

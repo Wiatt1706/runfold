@@ -7,9 +7,12 @@ from typing import Any, Callable
 
 from app.core.run_context import (
     SkipRemainingError,
+    StopRequestedError,
+    TakeoverRecordError,
     _LoopBreakSignal,
     _LoopContinueSignal,
     _TEMPLATE_RE,
+    render_template,
 )
 from app.core.runtime_display import display_text
 from app.core.web_engine import WebAccessRestricted
@@ -178,6 +181,151 @@ def handle_loop_control(executor: Any, step: Any, p: dict[str, Any], raw_params:
     if handle:
         handle.step_states[step.id] = {"status": "ok", "duration_ms": 0}
     raise _LoopContinueSignal()
+
+
+def _race_spec_for_step(step: Any, ctx: Any) -> dict[str, Any] | None:
+    """Derive a non-blocking readiness probe spec from a `wait_any` child step."""
+    if not getattr(step, "enabled", True):
+        return None
+    target = step
+    if step.type == "step_group":
+        target = next((c for c in (step.children or []) if getattr(c, "enabled", True)), None)
+        if target is None:
+            return None
+    tp = render_template(target.params or {}, ctx.vars, ctx.secrets)
+    t = target.type
+    name = str(step.name or t)
+    if t == "condition_if":
+        return {"kind": "condition", "name": name, **tp}
+    if t.startswith("web_") and tp.get("selector"):
+        return {"kind": "web", "name": name, "selector": tp["selector"], "match_mode": tp.get("state") or "visible"}
+    if t.startswith("uia_") and any((tp.get("control_name"), tp.get("automation_id"), tp.get("control_type"))):
+        return {
+            "kind": "uia",
+            "name": name,
+            "window_title": tp.get("window_title", ""),
+            "process_name": tp.get("process_name", ""),
+            "control_name": tp.get("control_name", ""),
+            "automation_id": tp.get("automation_id", ""),
+            "control_type": tp.get("control_type", ""),
+        }
+    if t == "ocr_click" and tp.get("query"):
+        return {
+            "kind": "ocr",
+            "name": name,
+            "query": tp["query"],
+            "region": tp.get("region"),
+            "window_title": tp.get("window_title", ""),
+            "exact": bool(tp.get("exact", False)),
+            "use_regex": bool(tp.get("use_regex", False)),
+        }
+    if t in ("image_click", "image_wait") and tp.get("template"):
+        return {
+            "kind": "image",
+            "name": name,
+            "template": tp["template"],
+            "confidence": float(tp.get("confidence", 0.82) or 0.82),
+            "region": tp.get("region"),
+            "window_title": tp.get("window_title", ""),
+        }
+    if t in ("window_activate", "window_wait") and (tp.get("title_pattern") or tp.get("process_pattern")):
+        return {
+            "kind": "window",
+            "name": name,
+            "title_pattern": tp.get("title_pattern", ""),
+            "process_pattern": tp.get("process_pattern", ""),
+            "state": tp.get("state", "appear"),
+        }
+    return None
+
+
+@step_registry.register("try_catch")
+def handle_try_catch(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], depth: int = 0, workflow_id: str = "", **_: Any) -> Any:
+    error_var = str(p.get("error_var") or "last_error").strip() or "last_error"
+    rethrow = bool(p.get("rethrow", False))
+    on_claim_error = str(p.get("on_claim_error") or "review").strip().lower()
+    try:
+        if step.children:
+            executor._run_steps_list(step.children, ctx, settings, handle, log_fn, depth + 1, workflow_id=workflow_id)
+        return {"caught": False}
+    except (StopRequestedError, SkipRemainingError, TakeoverRecordError, _LoopBreakSignal, _LoopContinueSignal):
+        raise
+    except Exception as err:
+        err_info = {"message": str(err), "type": type(err).__name__}
+        ctx.vars[error_var] = err_info
+        ctx.vars[f"{error_var}_message"] = str(err)
+        pool = getattr(ctx, "pool", None)
+        if pool and getattr(pool, "has_claim", False) and on_claim_error != "handled":
+            pool.require_review()
+        log_fn(f"⚠ 异常捕获 [{err_info['type']}]：{err_info['message']}，转入补偿分支", "warn", step.id, step.name)
+        if step.else_children:
+            executor._run_steps_list(step.else_children, ctx, settings, handle, log_fn, depth + 1, workflow_id=workflow_id)
+        if rethrow:
+            raise
+        return {"caught": True, "error": err_info}
+
+
+@step_registry.register("wait_any")
+def handle_wait_any(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], depth: int = 0, workflow_id: str = "", **_: Any) -> Any:
+    children = step.children or []
+    specs = [_race_spec_for_step(child, ctx) for child in children]
+    timeout_sec = float(p.get("timeout_sec", 15.0) or 15.0)
+    poll_ms = int(p.get("poll_ms", 250) or 250)
+    on_timeout = str(p.get("on_timeout") or "fail").strip().lower()
+    save_to = str(p.get("save_to") or "race_winner").strip()
+
+    winner = ctx.wait_any(
+        specs,
+        timeout_sec=timeout_sec,
+        poll_ms=poll_ms,
+        on_timeout=on_timeout,
+        save_to=save_to,
+    )
+    if winner <= 0:
+        log_fn(f"⏱ 竞态等待超时（{timeout_sec:g}s），按配置继续后续步骤", "warn", step.id, step.name)
+        return {"index": 0, "name": "", "matched": False}
+
+    child = children[winner - 1]
+    log_fn(f"⚡ 竞态命中第 {winner} 路分支「{child.name}」", "success", step.id, step.name)
+    if handle:
+        handle.entry_path.append(f"命中 {winner} · {display_text(child.name)}")
+    try:
+        run_branch = child.children if child.type == "condition_if" else [child]
+        if run_branch:
+            executor._run_steps_list(run_branch, ctx, settings, handle, log_fn, depth + 1, workflow_id=workflow_id)
+    finally:
+        if handle:
+            handle.entry_path.pop()
+    return {"index": winner, "name": child.name, "matched": True}
+
+
+@step_registry.register("switch_case")
+def handle_switch_case(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], depth: int = 0, workflow_id: str = "", **_: Any) -> Any:
+    children = step.children or []
+    val = render_template(raw_params.get("value", ""), ctx.vars, ctx.secrets)
+    op = str(p.get("op") or "equals").strip().lower()
+    save_to = str(p.get("save_to") or "matched_case").strip()
+    cases: list[str | None] = [
+        (str(render_template((c.params or {}).get("case_value", ""), ctx.vars, ctx.secrets)) if c.enabled else None)
+        for c in children
+    ]
+    winner = ctx.switch_case(val, cases, op=op, save_to=save_to)
+    if winner > 0:
+        child = children[winner - 1]
+        log_fn(f"多路分支命中第 {winner} 项「{child.name}」（值: {str(val)[:40]}）", "info", step.id, step.name)
+        if handle:
+            handle.entry_path.append(f"Case {winner} · {display_text(child.name)}")
+        try:
+            executor._run_steps_list([child], ctx, settings, handle, log_fn, depth + 1, workflow_id=workflow_id)
+        finally:
+            if handle:
+                handle.entry_path.pop()
+        return {"index": winner, "name": child.name, "value": val, "matched": True}
+
+    log_fn(f"多路分支未命中任何 Case（值: {str(val)[:40]}），转入默认兜底分支", "info", step.id, step.name)
+    if step.else_children:
+        executor._run_steps_list(step.else_children, ctx, settings, handle, log_fn, depth + 1, workflow_id=workflow_id)
+    return {"index": 0, "name": "default", "value": val, "matched": False}
 
 
 @step_registry.register("condition_if")

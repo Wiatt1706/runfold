@@ -259,16 +259,21 @@ export function buildStepVisualSummary(
     }
 
     case 'clipboard_set': {
-      chips.push({ kind: 'text', prefix: '写入', value: String(p.text || '').slice(0, 48) || '(空)' })
+      const ct = p.content_type || 'text'
+      if (ct === 'files') chips.push({ kind: 'flag', label: '文件列表 (CF_HDROP)', tone: 'blue' })
+      else if (ct === 'image') chips.push({ kind: 'flag', label: '本地图片 (CF_DIB)', tone: 'amber' })
+      chips.push({ kind: 'text', prefix: ct === 'text' ? '写入' : '路径', value: String(p.text || '').slice(0, 48) || '(空)' })
       plainText = `写入剪贴板 ${p.text || ''}`
       break
     }
 
     case 'clipboard_get': {
       const out = String(p.save_to || 'clip_text')
+      const ct = p.content_type || 'text'
       outputVar = out
-      chips.push({ kind: 'flag', label: '读取系统剪贴板' })
-      if (p.clean_mode && p.clean_mode !== 'trim') chips.push({ kind: 'flag', label: p.clean_mode })
+      const ctLabel: Record<string, string> = { text: '读取文本', files: '读取文件列表', image: '读取图片→PNG', auto: '自动识别' }
+      chips.push({ kind: 'flag', label: ctLabel[ct] || '读取系统剪贴板' })
+      if (ct === 'text' && p.clean_mode && p.clean_mode !== 'trim') chips.push({ kind: 'flag', label: p.clean_mode })
       chips.push({ kind: 'var_out', name: out })
       plainText = `剪贴板 → {{${out}}}`
       break
@@ -279,6 +284,92 @@ export function buildStepVisualSummary(
       chips.push({ kind: 'target', prefix: p.open_result ? '检索并打开' : '检索', label: p.pattern || '未填写文件名' })
       chips.push({ kind: 'var_out', name: outputVar })
       plainText = `检索 ${p.pattern || ''} → {{${outputVar}}}`
+      break
+    }
+    case 'file_ops': {
+      const opLabels: Record<string, string> = {
+        read_text: '读取',
+        write_text: '写入',
+        copy: '复制',
+        move: '移动',
+        delete: '删除',
+        mkdir: '建目录',
+        zip: '压缩 ZIP',
+        unzip: '解压 ZIP',
+        wait_new_file: '等新文件',
+      }
+      const op = String(p.op || 'read_text')
+      chips.push({ kind: 'flag', label: opLabels[op] || op, tone: op === 'delete' ? 'rose' : 'blue' })
+      chips.push({ kind: 'selector', label: String(p.path || '未填路径').slice(0, 42) })
+      if (p.parse_format && p.parse_format !== 'raw' && (op === 'read_text' || op === 'write_text')) {
+        chips.push({ kind: 'flag', label: String(p.parse_format).toUpperCase(), tone: 'emerald' })
+      }
+      if (p.sheet && (p.parse_format === 'xlsx' || p.parse_format === 'auto') && (op === 'read_text' || op === 'write_text')) {
+        chips.push({ kind: 'flag', label: `表:${String(p.sheet)}`, tone: 'blue' })
+      }
+      if (op === 'wait_new_file' && p.pattern) {
+        chips.push({ kind: 'flag', label: String(p.pattern) })
+      }
+      if (p.save_to && ['read_text', 'wait_new_file', 'copy', 'move', 'zip', 'unzip'].includes(op)) {
+        outputVar = String(p.save_to)
+        chips.push({ kind: 'var_out', name: outputVar })
+      }
+      plainText = `${opLabels[op] || op} ${p.path || ''}`
+      break
+    }
+    case 'window_control': {
+      const act = String(p.action || 'file_dialog')
+      const actMap: Record<string, string> = {
+        file_dialog: '填写系统文件框',
+        close: '关闭窗口',
+        minimize: '最小化',
+        restore: '还原窗口',
+        maximize: '最大化',
+        topmost: '置顶窗口',
+        untopmost: '取消置顶',
+      }
+      chips.push({ kind: 'flag', label: actMap[act] || act, tone: act === 'close' ? 'rose' : 'blue' })
+      if (act === 'file_dialog') {
+        chips.push({ kind: 'selector', label: String(p.file_path || '未填文件路径').slice(0, 40) })
+      } else {
+        chips.push({ kind: 'target', label: String(p.title_pattern || p.process_pattern || '未指定窗口').slice(0, 32) })
+      }
+      plainText = act === 'file_dialog' ? `文件框 ${p.file_path || ''}` : `${actMap[act] || act}`
+      break
+    }
+    case 'try_catch': {
+      const catchCount = (step.else_children || []).filter(s => s.enabled).length
+      chips.push({ kind: 'flag', label: `保护 ${(step.children || []).filter(s => s.enabled).length} 步`, tone: 'blue' })
+      chips.push({ kind: 'flag', label: catchCount ? `补偿 ${catchCount} 步` : '忽略/未设补偿', tone: 'rose' })
+      if (p.error_var) chips.push({ kind: 'var_out', name: String(p.error_var) })
+      if (p.rethrow) chips.push({ kind: 'flag', label: '后继续抛错', tone: 'amber' })
+      plainText = `Try/Catch → {{${p.error_var || 'last_error'}}}`
+      break
+    }
+    case 'switch_case': {
+      const opLabels: Record<string, string> = { equals: '精确', contains: '包含', contains_any: '任一词', regex: '正则' }
+      const n = (step.children || []).filter(s => s.enabled).length
+      chips.push({ kind: 'flag', label: String(p.value || '未填值').slice(0, 22), tone: 'blue' })
+      chips.push({ kind: 'flag', label: `${opLabels[String(p.op || 'equals')] || '精确'} · ${n} 路` })
+      if ((step.else_children || []).some(s => s.enabled)) {
+        chips.push({ kind: 'flag', label: '含默认兜底', tone: 'amber' })
+      }
+      if (p.save_to) {
+        outputVar = String(p.save_to)
+        chips.push({ kind: 'var_out', name: outputVar })
+      }
+      plainText = `Switch ${p.value || ''} (${n} cases)`
+      break
+    }
+    case 'wait_any': {
+      const n = (step.children || []).filter(s => s.enabled).length
+      chips.push({ kind: 'flag', label: `${n} 路竞态探测`, tone: 'amber' })
+      chips.push({ kind: 'flag', label: `超时 ${p.timeout_sec ?? 15}s` })
+      if (p.save_to) {
+        outputVar = String(p.save_to)
+        chips.push({ kind: 'var_out', name: outputVar })
+      }
+      plainText = `${n} 路竞态等待`
       break
     }
     case 'random_choice': {
@@ -297,6 +388,11 @@ export function buildStepVisualSummary(
     case 'app_launch': {
       chips.push({ kind: 'selector', prefix: '运行', label: p.target || '未指定程序' })
       if (p.args) chips.push({ kind: 'flag', label: String(p.args).slice(0, 22) })
+      if (p.wait_exit) chips.push({ kind: 'flag', label: '等待退出', tone: 'blue' })
+      if (p.save_to) {
+        outputVar = String(p.save_to)
+        chips.push({ kind: 'var_out', name: outputVar })
+      }
       plainText = `启动 ${p.target || ''}`
       break
     }
@@ -316,6 +412,10 @@ export function buildStepVisualSummary(
       const ctrl = p.control_name || p.automation_id || p.control_type || '未拾取控件'
       chips.push({ kind: 'selector', prefix: 'UIA', label: ctrl })
       if (p.window_title) chips.push({ kind: 'flag', label: String(p.window_title).slice(0, 16) })
+      if (step.type !== 'uia_get_text' && p.silent) chips.push({ kind: 'flag', label: '后台静默', tone: 'emerald' })
+      if (step.type === 'uia_click' && (p.toggle_state === 'check' || p.toggle_state === 'uncheck')) {
+        chips.push({ kind: 'flag', label: p.toggle_state === 'check' ? '幂等勾选' : '取消勾选', tone: 'blue' })
+      }
       if (step.type === 'uia_set_text' && p.text) chips.push({ kind: 'text', value: String(p.text).slice(0, 32) })
       if (step.type === 'uia_get_text') {
         const out = String(p.save_to || 'ctrl_text')

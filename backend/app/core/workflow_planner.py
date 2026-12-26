@@ -19,11 +19,13 @@ ACTIONS = {
     "write": ("uia_set_text", "填写控件", "window_title control_name text"),
     "inspect": ("uia_get_text", "读取控件", "window_title control_name save_to"),
     "type": ("text_input", "输入文本", "text"),
+    "ocr": ("ocr_click", "OCR 找字点击", "query"),
     "log": ("log_message", "输出日志", "message"),
     "set": ("set_var", "设置变量", "key value"),
     "wait": ("wait", "等待", "ms"),
     "repeat": ("loop", "重复执行", "times children"),
     "if": ("condition_if", "条件判断", "var_name op target children else_children"),
+    "try": ("try_catch", "异常捕获", "children else_children"),
 }
 CATALOG = ";".join(f"{op} {fields}" for op, (_, _, fields) in ACTIONS.items())
 SYSTEM = (
@@ -106,11 +108,15 @@ def compile_plan(rows: list) -> list[WorkflowStep]:
                 if params["op"] not in ("equals", "contains", "gt", "lt") or not isinstance(otherwise, list):
                     raise ValueError("条件分支无效")
                 params["cond_type"] = "var_check"
+            if kind == "try_catch":
+                if not isinstance(otherwise, list):
+                    raise ValueError("异常捕获分支无效")
+                params.update(error_var="last_error", rethrow=False)
             if kind == "wait":
                 # Explicit durations must not be shortened by automatic recording pacing.
                 params["smart_wait"] = False
             step = WorkflowStep(type=kind, name=label, params=params)
-            if kind in ("loop", "condition_if"):
+            if kind in ("loop", "condition_if", "try_catch"):
                 step.children = walk(children, depth + 1, multiplier * params.get("times", 1))
             if otherwise:
                 step.else_children = walk(otherwise, depth + 1, multiplier)

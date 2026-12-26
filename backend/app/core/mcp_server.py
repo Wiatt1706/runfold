@@ -61,14 +61,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                                     "required": ["name", "field_key"]}),
               "initial_rows": array_prop(prop("object"))}, ["name", "mode", "fields"]),
     mcp_tool("runfold_list_schedules", "列出所有已配置的定时任务及其状态与下次触发时间。"),
-    mcp_tool("runfold_create_schedule", "为指定工作流创建一个定时任务（cron / interval / once）并同步调度器。",
-             {"workflow_id": prop("string"), "name": prop("string"), "trigger_type": prop("string", enum=["cron", "interval", "once"]),
-              "cron_expr": prop("string"), "interval_seconds": prop("integer"), "run_at": prop("string"),
+    mcp_tool("runfold_create_schedule", "为指定工作流创建一个定时/事件触发任务（cron / interval / once / file_watch / window_watch）并同步调度器。",
+             {"workflow_id": prop("string"), "name": prop("string"), "trigger_type": prop("string", enum=["cron", "interval", "once", "file_watch", "window_watch"]),
+              "cron_expr": prop("string"), "interval_seconds": prop("integer"), "run_at": prop("string"), "event_config": prop("object"),
               "enabled": prop("boolean"), "variables": prop("object")}, ["workflow_id", "name", "trigger_type"]),
-    mcp_tool("runfold_update_schedule", "启停或修改已有定时任务的触发规则并同步调度器。",
+    mcp_tool("runfold_update_schedule", "启停或修改已有定时/事件触发任务的触发规则并同步调度器。",
              {"schedule_id": prop("string"), "name": prop("string"), "enabled": prop("boolean"),
-              "trigger_type": prop("string", enum=["cron", "interval", "once"]),
-              "cron_expr": prop("string"), "interval_seconds": prop("integer"), "run_at": prop("string")}, ["schedule_id"]),
+              "trigger_type": prop("string", enum=["cron", "interval", "once", "file_watch", "window_watch"]),
+              "cron_expr": prop("string"), "interval_seconds": prop("integer"), "run_at": prop("string"), "event_config": prop("object")}, ["schedule_id"]),
 ]
 
 # Delegate identical platform operations directly to ArchitectToolkit to avoid duplicated tool logic.

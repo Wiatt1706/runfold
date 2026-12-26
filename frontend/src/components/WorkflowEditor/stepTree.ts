@@ -487,7 +487,15 @@ export function parseCodeStepRanges(code: string): Map<string, CodeStepRange> {
           }
           break
         }
-        if (trimmed.startsWith('else:') || trimmed.startsWith('elif ')) {
+        if (
+          trimmed.startsWith('else:') ||
+          trimmed.startsWith('elif ') ||
+          trimmed.startsWith('except ') ||
+          trimmed.startsWith('except:') ||
+          trimmed.startsWith('finally:') ||
+          trimmed.startsWith('case ') ||
+          trimmed.startsWith('case _:')
+        ) {
           endIdx = j
           continue
         }
@@ -728,14 +736,29 @@ export function buildFlattenedFlowRows({
       if (isSubWfExpanded && targetSubWf) {
         appendBranch('children', targetSubWf.steps || [], `组件预览 · ${targetSubWf.name}`, '#526bc0', targetSubWf)
       } else if (def?.hasChildren) {
+        const isTry = step.type === 'try_catch'
+        const isSwitch = step.type === 'switch_case'
         const label = step.type === 'random_choice' ? '随机选择'
           : step.type === 'step_group' ? '顺序执行'
+          : step.type === 'wait_any' ? '竞态候选（任一出现即执行）'
+          : isSwitch ? '多路分支 (Cases)'
+          : isTry ? '尝试执行 (Try)'
           : def.hasElse ? '满足条件'
           : step.type === 'loop_list' ? (step.params?.click_before_children === false ? '卡内操作' : '逐项执行')
           : step.params?.loop_mode === 'data_pool' ? '逐条执行'
           : '每轮执行'
-        appendBranch('children', step.children || [], label, def.hasElse ? '#087d67' : isLoop ? '#6752c4' : '#4463a3')
-        if (hasElse) appendBranch('else_children', step.else_children || [], '否则', '#a15b1b')
+        const mainColor = isTry ? '#4463a3'
+          : isSwitch ? '#4338ca'
+          : step.type === 'wait_any' ? '#b45309'
+          : def.hasElse ? '#087d67'
+          : isLoop ? '#6752c4'
+          : '#4463a3'
+        appendBranch('children', step.children || [], label, mainColor)
+        if (hasElse) {
+          const elseLabel = isTry ? '异常补偿 (Catch)' : isSwitch ? '默认兜底 (Default)' : '否则'
+          const elseColor = isTry ? '#be123c' : isSwitch ? '#475569' : '#a15b1b'
+          appendBranch('else_children', step.else_children || [], elseLabel, elseColor)
+        }
       }
     }
   }
@@ -769,7 +792,7 @@ function plainFixedWait(step: WorkflowStep) {
 
 function mergedDelay(step: WorkflowStep, next: WorkflowStep | undefined, defaultDelay: number) {
   if (!plainFixedWait(step) || !next?.enabled || next.breakpoint ||
-      ['wait','loop','loop_list','condition_if','loop_control','random_choice','step_group'].includes(next.type)) return null
+      ['wait','loop','loop_list','condition_if','switch_case','try_catch','wait_any','loop_control','random_choice','step_group'].includes(next.type)) return null
   const times = [step.delay_before_ms, step.params.ms, step.delay_after_ms ?? defaultDelay, next.delay_before_ms]
   if (!times.every(t => Number.isSafeInteger(t) && t >= 0)) return null
   const total = times.reduce((sum, t) => sum + t, 0)

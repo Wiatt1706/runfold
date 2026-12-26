@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react'
 import {
-  Check, Columns3, Eye, Filter, Hash, KeyRound, Link2, ListFilter, Plus, Sigma,
+  Columns3, Eye, Filter, Hash, KeyRound, Link2, ListFilter, Plus, Sigma,
   Tag, ToggleLeft, Trash2, Type, X,
 } from 'lucide-react'
-import { api } from '../../api/client'
+import { SimpleSelect } from '../ui/select'
 import { t } from '../../locale'
 import { isPoolRowLocked, poolStates } from '../../utils/poolRows'
-import type { DataField, DataFieldType, DataPool, DataPoolItem, DataView, SelectOption, VariableItem, ViewFilterRule } from '../../types'
+import type { DataField, DataFieldType, DataPool, DataPoolItem, DataView, SelectOption, ViewFilterRule } from '../../types'
 import { OpsDialog } from '../Operations'
 
 export const FIELD_TYPE_META: Record<DataFieldType, { label: string; icon: typeof Type; hint: string }> = {
@@ -34,6 +34,21 @@ const OPTION_COLORS: Record<string, string> = {
 
 export function optionToneClass(color?: string) {
   return OPTION_COLORS[color || 'blue'] || OPTION_COLORS.blue
+}
+
+const palette = ['blue', 'emerald', 'amber', 'rose', 'violet', 'cyan']
+
+// Older tables and API-created fields may use plain strings instead of option objects.
+export function selectOptions(field?: DataField | null): SelectOption[] {
+  const raw = field?.config?.options
+  if (!Array.isArray(raw)) return []
+  const options = new Map<string, SelectOption>()
+  raw.forEach((entry, i) => {
+    const label = typeof entry === 'string' ? entry : entry?.label
+    if (typeof label !== 'string' || !label.trim() || options.has(label)) return
+    options.set(label, { label, id: entry.id || 'label_' + i, color: entry.color || palette[i % palette.length] })
+  })
+  return Array.from(options.values())
 }
 
 export function FieldDialog({
@@ -65,10 +80,7 @@ export function FieldDialog({
 
   const [name, setName] = useState(field?.name || '')
   const [fieldType, setFieldType] = useState<DataFieldType>(field?.field_type || 'text')
-  const [optionsText, setOptionsText] = useState(() => {
-    const opts = (field?.config?.options || []) as SelectOption[]
-    return opts.map(o => o.label).join('\n')
-  })
+  const [optionsText, setOptionsText] = useState(() => selectOptions(field).map(o => o.label).join('\n'))
   const [targetPoolId, setTargetPoolId] = useState<string>(field?.config?.target_pool_id || otherPools[0]?.id || '')
   const [allowMultiple, setAllowMultiple] = useState<boolean>(!!field?.config?.allow_multiple)
   const [createReverse, setCreateReverse] = useState<boolean>(true)
@@ -97,7 +109,7 @@ export function FieldDialog({
     : needsTarget && selectedLinkField && !linkedPoolFields.length ? t('请先为目标表添加字段。', 'Add fields to the target table first.')
     : ''
   const disabled = busy || !name.trim() || !!issue || (needsOptions && !options.length)
-    || (fieldType === 'link' && !targetPoolId)
+    || (fieldType === 'link' && !otherPools.some(p => p.id === targetPoolId))
     || ((fieldType === 'lookup' || fieldType === 'rollup') && !selectedLinkField)
     || (needsTarget && !linkedPoolFields.some(f => f.id === targetFieldId))
 
@@ -106,8 +118,7 @@ export function FieldDialog({
     if (disabled) return
     let config: Record<string, any> = {}
     if (fieldType === 'select' || fieldType === 'multi_select') {
-      const palette = ['blue', 'emerald', 'amber', 'rose', 'violet', 'cyan']
-      const prevOpts = (field?.config?.options || []) as SelectOption[]
+      const prevOpts = selectOptions(field)
       const ids = new Set(prevOpts.map(o => o.id))
       let serial = 1
       config.options = options.map((label, idx) => {
@@ -159,7 +170,9 @@ export function FieldDialog({
               {(Object.keys(FIELD_TYPE_META) as DataFieldType[]).map(k => {
                 const meta = FIELD_TYPE_META[k]
                 const Icon = meta.icon
-                const disabled = !!field && ['link', 'lookup', 'rollup'].includes(field.field_type) !== ['link', 'lookup', 'rollup'].includes(k)
+                const disabled = !!field && (field.field_type === 'link' || k === 'link'
+                  ? field.field_type !== k
+                  : ['lookup', 'rollup'].includes(field.field_type) !== ['lookup', 'rollup'].includes(k))
                 return (
                   <button
                     key={k}
@@ -167,7 +180,7 @@ export function FieldDialog({
                     disabled={disabled}
                     aria-pressed={fieldType === k}
                     onClick={() => setFieldType(k)}
-                    className="!justify-start !px-2.5 !py-2 text-left"
+                    className="pool-type-button"
                     title={meta.hint}
                   >
                     <Icon />
@@ -177,6 +190,7 @@ export function FieldDialog({
               })}
             </div>
             <small>{FIELD_TYPE_META[fieldType].hint}</small>
+            {field?.field_type === 'link' && <small>{t('已有的关联列固定使用原目标表。如需更换，请新建关联列。', 'To link a different table, add a new link field.')}</small>}
           </div>
 
           {(fieldType === 'select' || fieldType === 'multi_select') && (
@@ -195,14 +209,9 @@ export function FieldDialog({
             <div className="stack">
               <label className="field">
                 {t('关联目标数据表', 'Target table')}
-                <select value={targetPoolId} onChange={e => setTargetPoolId(e.target.value)} disabled={!!field}>
-                  <option value="">{t('-- 请选择目标表 --', '-- Select table --')}</option>
-                  {otherPools.map(p => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.total_count})
-                    </option>
-                  ))}
-                </select>
+                <SimpleSelect className="pool-select" ariaLabel={t('关联目标数据表', 'Target table')} value={targetPoolId}
+                  onValueChange={setTargetPoolId} disabled={!!field} placeholder={t('选择目标表', 'Select table')}
+                  options={otherPools.map(p => ({ value: p.id, label: p.name + ' (' + p.total_count + ')' }))} />
               </label>
               <label className="tools">
                 <input type="checkbox" checked={allowMultiple} onChange={e => setAllowMultiple(e.target.checked)} />
@@ -225,35 +234,32 @@ export function FieldDialog({
                 <>
                   <label className="field">
                     {t('通过哪个关联字段', 'Via link field')}
-                    <select value={linkFieldId} onChange={e => setLinkFieldId(e.target.value)}>
-                      {linkFields.map(lf => (
-                        <option key={lf.id} value={lf.id}>{lf.name}</option>
-                      ))}
-                    </select>
+                    <SimpleSelect className="pool-select" ariaLabel={t('通过哪个关联字段', 'Via link field')} value={linkFieldId}
+                      onValueChange={setLinkFieldId}
+                      options={linkFields.map(f => ({ value: f.id, label: f.name }))} />
                   </label>
                   {fieldType === 'rollup' && (
                     <label className="field">
                       {t('聚合方式', 'Aggregation')}
-                      <select value={agg} onChange={e => setAgg(e.target.value)}>
-                        <option value="count">{t('计数（关联总行数）', 'Count linked rows')}</option>
-                        <option value="count_non_empty">{t('非空计数', 'Count non-empty')}</option>
-                        <option value="sum">{t('求和 (Sum)', 'Sum')}</option>
-                        <option value="avg">{t('平均值 (Avg)', 'Average')}</option>
-                        <option value="min">{t('最小值 (Min)', 'Min')}</option>
-                        <option value="max">{t('最大值 (Max)', 'Max')}</option>
-                        <option value="join">{t('文本拼接', 'Join text')}</option>
-                      </select>
+                      <SimpleSelect className="pool-select" ariaLabel={t('聚合方式', 'Aggregation')} value={agg}
+                        onValueChange={setAgg}
+                        options={[
+                        { value: 'count', label: t('计数（关联总行数）', 'Count linked rows') },
+                        { value: 'count_non_empty', label: t('非空计数', 'Count non-empty') },
+                        { value: 'sum', label: t('求和', 'Sum') },
+                        { value: 'avg', label: t('平均值', 'Average') },
+                        { value: 'min', label: t('最小值', 'Min') },
+                        { value: 'max', label: t('最大值', 'Max') },
+                        { value: 'join', label: t('文本拼接', 'Join text') },
+                      ]} />
                     </label>
                   )}
                   {(fieldType === 'lookup' || agg !== 'count') && (
                     <label className="field">
                       {t('读取目标表字段', 'Target field')}
-                      <select value={targetFieldId} onChange={e => setTargetFieldId(e.target.value)}>
-                        <option value="">{t('-- 选择字段 --', '-- Select field --')}</option>
-                        {linkedPoolFields.map(tf => (
-                          <option key={tf.id} value={tf.id}>{tf.name}</option>
-                        ))}
-                      </select>
+                      <SimpleSelect className="pool-select" ariaLabel={t('读取目标表字段', 'Target field')} value={targetFieldId}
+                        onValueChange={setTargetFieldId} placeholder={t('选择字段', 'Select field')}
+                        options={linkedPoolFields.map(f => ({ value: f.id, label: f.name }))} />
                     </label>
                   )}
                 </>
@@ -279,105 +285,6 @@ export function FieldDialog({
         </div>
       </form>
     </OpsDialog>
-  )
-}
-
-export function LinkCellPicker({
-  targetPoolId,
-  allowMultiple,
-  valueIds,
-  onChange,
-}: {
-  targetPoolId: string
-  allowMultiple: boolean
-  valueIds: string[]
-  onChange: (nextIds: string[]) => void
-}) {
-  const [query, setQuery] = useState('')
-  const [options, setOptions] = useState<Array<{ id: string; seq: number; label: string; status: string }>>([])
-  const [loading, setLoading] = useState(false)
-
-  useEffect(() => {
-    if (!targetPoolId) return
-    let cancelled = false
-    setLoading(true)
-    const timer = setTimeout(async () => {
-      try {
-        const list = await api.getLinkOptions(targetPoolId, query)
-        if (!cancelled) setOptions(list)
-      } catch {
-        if (!cancelled) setOptions([])
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
-    }, 120)
-    return () => {
-      cancelled = true
-      clearTimeout(timer)
-    }
-  }, [targetPoolId, query])
-
-  const toggle = (id: string) => {
-    if (allowMultiple) {
-      onChange(valueIds.includes(id) ? valueIds.filter(x => x !== id) : [...valueIds, id])
-    } else {
-      onChange(valueIds.includes(id) ? [] : [id])
-    }
-  }
-
-  return (
-    <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-      <input
-        value={query}
-        onChange={e => setQuery(e.target.value)}
-        placeholder={t('搜索关联表的记录...', 'Search linked table rows...')}
-        className="w-full"
-      />
-      <div className="max-h-36 overflow-y-auto space-y-1">
-        {loading && !options.length ? (
-          <small className="block py-2 text-center">{t('加载中…', 'Loading…')}</small>
-        ) : !options.length ? (
-          <small className="block py-2 text-center">{t('目标表暂无可选记录', 'No rows in target table')}</small>
-        ) : (
-          options.map(opt => {
-            const active = valueIds.includes(opt.id)
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => toggle(opt.id)}
-                className="w-full !justify-between text-left"
-              >
-                <span className="truncate">#{opt.seq} · {opt.label}</span>
-                {active && <Check className="text-blue-600" />}
-              </button>
-            )
-          })
-        )}
-      </div>
-    </div>
-  )
-}
-
-export function SecretPicker({
-  value,
-  onChange,
-}: {
-  value: string
-  onChange: (key: string) => void
-}) {
-  const [secrets, setSecrets] = useState<VariableItem[]>([])
-  useEffect(() => {
-    api.listVariables().then(list => setSecrets(list.filter(v => v.is_secret))).catch(() => {})
-  }, [])
-  return (
-    <select value={value || ''} onChange={e => onChange(e.target.value)}>
-      <option value="">{t('-- 未绑定凭据 --', '-- None --')}</option>
-      {secrets.map(s => (
-        <option key={s.key} value={s.key}>🔑 {s.key}</option>
-      ))}
-    </select>
   )
 }
 
@@ -408,6 +315,9 @@ export function ViewDialog({
   const [groupBy, setGroupBy] = useState<string>(view?.group_by_field_id || selectFields[0]?.id || 'status')
   const [filters, setFilters] = useState<ViewFilterRule[]>(view?.filters || [])
 
+  function updateFilter(index: number, patch: Partial<ViewFilterRule>) {
+    setFilters(current => current.map((rule, i) => i === index ? { ...rule, ...patch } : rule))
+  }
   const addFilter = () => {
     setFilters([...filters, { field: fields[0]?.field_key || 'status', op: 'eq', value: '' }])
   }
@@ -436,12 +346,10 @@ export function ViewDialog({
           {viewType === 'kanban' && (
             <label className="field">
               {t('看板分组字段', 'Group by')}
-              <select value={groupBy} onChange={e => setGroupBy(e.target.value)}>
-                <option value="status">{t('队列状态', 'Queue status')}</option>
-                {selectFields.map(f => (
-                  <option key={f.id} value={f.id}>{f.name}</option>
-                ))}
-              </select>
+              <SimpleSelect className="pool-select" ariaLabel={t('看板分组字段', 'Group by')} value={groupBy}
+                onValueChange={setGroupBy}
+                options={[{ value: 'status', label: t('队列状态', 'Queue status') },
+                  ...selectFields.map(f => ({ value: f.id, label: f.name }))]} />
             </label>
           )}
           <div className="field">
@@ -450,41 +358,39 @@ export function ViewDialog({
               <button type="button" onClick={addFilter}><Plus />{t('添加条件', 'Add rule')}</button>
             </div>
             {!filters.length && <small>{t('无筛选条件，显示全部记录', 'No filters; shows all rows.')}</small>}
-            {filters.map((rule, idx) => (
-              <div key={idx} className="flex items-center gap-1.5">
-                <select
-                  value={rule.field}
-                  onChange={e => setFilters(filters.map((r, i) => (i === idx ? { ...r, field: e.target.value } : r)))}
-                >
-                  <option value="status">{t('队列状态', 'Queue status')}</option>
-                  {fields.map(f => (
-                    <option key={f.id} value={f.field_key}>{f.name}</option>
-                  ))}
-                </select>
-                <select
-                  value={rule.op}
-                  onChange={e => setFilters(filters.map((r, i) => (i === idx ? { ...r, op: e.target.value as ViewFilterRule['op'] } : r)))}
-                >
-                  <option value="eq">=</option>
-                  <option value="neq">!=</option>
-                  <option value="contains">{t('包含', 'contains')}</option>
-                  <option value="not_contains">{t('不包含', 'not contains')}</option>
-                  <option value="is_empty">{t('为空', 'empty')}</option>
-                  <option value="is_not_empty">{t('非空', 'not empty')}</option>
-                </select>
-                {!['is_empty', 'is_not_empty'].includes(rule.op) && (
-                  <input
-                    value={String(rule.value ?? '')}
-                    onChange={e => setFilters(filters.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r)))}
-                    placeholder={t('匹配值', 'Value')}
-                    className="flex-1"
-                  />
-                )}
-                <button type="button" className="icon-btn danger" onClick={() => setFilters(filters.filter((_, i) => i !== idx))}>
-                  <X />
-                </button>
+            {filters.map((rule, idx) => {
+              const field = fields.find(f => f.field_key === rule.field)
+              const options = rule.field === 'status'
+                ? Object.entries(poolStates).map(([value, label]) => ({ value, label }))
+                : field?.field_type === 'select'
+                  ? selectOptions(field).map(o => ({ value: o.label, label: o.label }))
+                  : []
+              return <div key={idx} className="pool-filter-row">
+                <SimpleSelect className="pool-select" ariaLabel={t('筛选字段', 'Filter field')} value={rule.field}
+                  onValueChange={field => updateFilter(idx, { field, value: '' })}
+                  options={[{ value: 'status', label: t('队列状态', 'Queue status') },
+                    ...fields.filter(f => f.field_key !== 'status').map(f => ({ value: f.field_key, label: f.name }))]} />
+                <SimpleSelect className="pool-select" ariaLabel={t('条件', 'Operator')} value={rule.op}
+                  onValueChange={op => updateFilter(idx, { op: op as ViewFilterRule['op'] })}
+                  options={[
+                    { value: 'eq', label: t('等于', 'Equals') },
+                    { value: 'neq', label: t('不等于', 'Not equal') },
+                    { value: 'contains', label: t('包含', 'Contains') },
+                    { value: 'not_contains', label: t('不包含', 'Excludes') },
+                    { value: 'is_empty', label: t('为空', 'Empty') },
+                    { value: 'is_not_empty', label: t('非空', 'Not empty') },
+                  ]} />
+                {['is_empty', 'is_not_empty'].includes(rule.op) ? <span />
+                  : options.length && ['eq', 'neq'].includes(rule.op)
+                    ? <SimpleSelect className="pool-select" ariaLabel={t('匹配值', 'Value')} value={String(rule.value ?? '')}
+                        placeholder={t('匹配值', 'Value')} onValueChange={value => updateFilter(idx, { value })}
+                        options={options} />
+                    : <input value={String(rule.value ?? '')} onChange={e => updateFilter(idx, { value: e.target.value })}
+                        placeholder={t('匹配值', 'Value')} />}
+                <button type="button" className="icon-btn danger" aria-label={t('移除条件', 'Remove rule')}
+                  onClick={() => setFilters(filters.filter((_, i) => i !== idx))}><X /></button>
               </div>
-            ))}
+            })}
           </div>
         </div>
         <div className="ops-bottom bar">
@@ -530,7 +436,7 @@ export function KanbanBoard({
         { key: 'consumed', label: t('已使用', 'Consumed'), color: 'slate' },
       ]
     : [
-        ...((groupField?.config?.options || []) as SelectOption[]).map(o => ({ key: o.label, label: o.label, color: o.color })),
+        ...selectOptions(groupField).map(o => ({ key: o.label, label: o.label, color: o.color })),
         { key: '', label: t('未分类', 'Uncategorized'), color: 'slate' },
       ]
 
@@ -547,7 +453,8 @@ export function KanbanBoard({
         const colRows = rows.filter(it => {
           if (isQueueGroup) return it.status === col.key
           const val = typeof it.value === 'object' && it.value ? it.value[groupField!.field_key] : ''
-          return String(val ?? '') === col.key
+          const label = String(val ?? '')
+          return col.key ? label === col.key : !choices.some(choice => choice.key && choice.key === label)
         })
         return (
           <div key={col.key || '_empty'} className="w-64 shrink-0 rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 space-y-2">
@@ -589,22 +496,15 @@ export function KanbanBoard({
                           disabled={busy} onClick={() => onInspect(item)}>
                           <Eye />{poolStates[item.status]}
                         </button>
-                      ) : <select
-                        disabled={busy}
-                        value={col.key}
-                        onChange={e => {
+                      ) : <SimpleSelect className="pool-select pool-kanban-select" ariaLabel={t('移动到', 'Move to')}
+                        disabled={busy} value={col.key} options={choices.map(c => ({ value: c.key, label: c.label }))}
+                        onValueChange={value => {
                           if (isQueueGroup) {
-                            onPatchRow(item.id, { status: e.target.value as 'available' | 'consumed' })
+                            onPatchRow(item.id, { status: value as 'available' | 'consumed' })
                           } else if (groupField) {
-                            onPatchRow(item.id, { cells: { [groupField.field_key]: e.target.value } })
+                            onPatchRow(item.id, { cells: { [groupField.field_key]: value } })
                           }
-                        }}
-                        className="!min-h-6 !py-0.5 !px-1.5 !text-[11px]"
-                      >
-                        {choices.map(c => (
-                          <option key={c.key || '_empty'} value={c.key}>{c.label}</option>
-                        ))}
-                      </select>}
+                        }} />}
                     </div>
                   </div>
                 )

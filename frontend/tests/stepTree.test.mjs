@@ -144,6 +144,49 @@ test('batch merge preserves nested branch timing, selection and untouched refere
   assert.equal(tree.optimizeWaitSteps(plan.steps, 120, 'merge').steps, plan.steps)
 })
 
+test('try_catch and wait_any rows, code ranges and wait guards work consistently', () => {
+  const tryStep = {
+    ...step('tc', 'try_catch'),
+    enabled: true,
+    children: [{ ...step('t1', 'log_message'), enabled: true }],
+    else_children: [{ ...step('c1', 'log_message'), enabled: true }],
+  }
+  const waitAny = {
+    ...step('wa', 'wait_any'),
+    enabled: true,
+    children: [{ ...step('cand1', 'ocr_click'), enabled: true }],
+  }
+  const rows = tree.buildFlattenedFlowRows({
+    steps: [tryStep, waitAny],
+    collapsedIds: new Set(),
+    expandedSubWfStepIds: new Set(),
+    allWorkflows: [],
+    currentWorkflowId: 'local',
+  }).rows
+  assert.ok(rows.some(r => r.kind === 'branch_header' && r.label === '尝试执行 (Try)'))
+  assert.ok(rows.some(r => r.kind === 'branch_header' && r.label === '异常补偿 (Catch)'))
+  assert.ok(rows.some(r => r.kind === 'branch_header' && r.label.includes('竞态候选')))
+
+  const code = [
+    '# [1] 异常捕获  @af:tc',
+    'try:',
+    '    # [2] 日志  @af:t1',
+    '    ctx.log("a")',
+    'except Exception as _af_err:',
+    '    ctx.vars["last_error"] = {"message": str(_af_err)}',
+    '    # [3] 补偿  @af:c1',
+    '    ctx.log("b")',
+  ].join('\n')
+  const ranges = tree.parseCodeStepRanges(code)
+  assert.equal(ranges.get('tc').startLine, 1)
+  assert.equal(ranges.get('tc').endLine, 8)
+  assert.equal(tree.findStepAtCodeLine(ranges, 5)?.stepId, 'tc')
+
+  const leadWait = { ...step('w0', 'wait'), enabled: true, params: { ms: 500, smart_wait: false }, delay_before_ms: 0 }
+  assert.equal(tree.stepLinks([leadWait, tryStep], leadWait, 0).length, 0)
+  assert.equal(tree.stepLinks([leadWait, waitAny], leadWait, 0).length, 0)
+})
+
 test('random alternatives stay independent while sequential steps inside them can be merged', () => {
   const wait = { ...step('w'), enabled: true, params: { ms: 900, smart_wait: false }, delay_before_ms: 0 }
   const click = { ...step('click', 'uia_click'), enabled: true, delay_before_ms: 10 }
@@ -199,4 +242,48 @@ test('pool references follow the correct nested pool and ignore other branches',
   const pop = {...step('pop','pool_pop'),enabled:true,params:{pool_name:'orders',save_to:'order'}}
   assert.equal(tree.poolBinding([{...branch, children:[pop],else_children:[fill]}], 'fill', {name:'orders'}), '')
   assert.equal(tree.poolBinding([pop,fill], 'fill', {name:'orders'}), 'order')
+})
+
+test('switch_case renders dual lanes, parses match/case ranges, and blocks wait merge', () => {
+  const c1 = { ...step('c1', 'log_message'), enabled: true, name: '分支一', params: { message: 'ok', case_value: 'OK' } }
+  const d1 = { ...step('d1', 'log_message'), enabled: true, name: '兜底', params: { message: 'fallback' } }
+  const sw = {
+    ...step('sw1', 'switch_case'),
+    enabled: true,
+    name: '状态分流',
+    params: { value: '{{status}}', op: 'equals', save_to: 'sw_hit' },
+    children: [c1],
+    else_children: [d1],
+  }
+  const { rows } = tree.buildFlattenedFlowRows({
+    steps: [sw],
+    collapsedIds: new Set(),
+    expandedSubWfStepIds: new Set(),
+    allWorkflows: [],
+    currentWorkflowId: 'local',
+  })
+  const headers = rows.filter(r => r.kind === 'branch_header').map(r => r.label)
+  assert.ok(headers.includes('多路分支 (Cases)'))
+  assert.ok(headers.includes('默认兜底 (Default)'))
+
+  const code = [
+    '# [1] 状态分流  @af:sw1',
+    "match ctx.switch_case('{{status}}', ['OK'], op='equals', save_to='sw_hit'):",
+    '    case 1:',
+    '        # [2] 分支一  @af:c1',
+    "        ctx.log('ok')",
+    '    case _:',
+    '        # [3] 兜底  @af:d1',
+    "        ctx.log('fallback')",
+  ].join('\n')
+  const ranges = tree.parseCodeStepRanges(code)
+  assert.equal(ranges.get('sw1')?.startLine, 1)
+  assert.equal(ranges.get('sw1')?.endLine, 8)
+  assert.equal(ranges.get('c1')?.startLine, 4)
+  assert.equal(ranges.get('d1')?.startLine, 7)
+
+  const fixedWait = { ...step('fw', 'wait'), enabled: true, params: { ms: 500, smart_wait: false }, delay_before_ms: 0 }
+  assert.equal(tree.stepLinks([fixedWait, sw], fixedWait, 0).length, 0)
+  const merged = tree.optimizeWaitSteps([fixedWait, sw], 100, 'merge')
+  assert.equal(merged.count, 0)
 })

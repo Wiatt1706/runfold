@@ -62,6 +62,7 @@ class ScheduleRepositoryMixin:
             cron_expr=row["cron_expr"],
             interval_seconds=row["interval_seconds"],
             run_at=row["run_at"],
+            event_config=(json.loads(row["event_config_json"] or "{}") if "event_config_json" in row.keys() else {}),
             variables=json.loads(row["variables_json"] or "{}"),
             prevent_overlap=bool(row["prevent_overlap"]),
             max_retries=row["max_retries"] or 0,
@@ -109,9 +110,9 @@ class ScheduleRepositoryMixin:
                 """
                 INSERT INTO schedules (
                     id, workflow_id, name, enabled, trigger_type, cron_expr,
-                    interval_seconds, run_at, variables_json, prevent_overlap,
+                    interval_seconds, run_at, event_config_json, variables_json, prevent_overlap,
                     max_retries, timezone, catch_up_missed, created_at, updated_at, version_id, version_number
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -122,6 +123,7 @@ class ScheduleRepositoryMixin:
                     data.cron_expr,
                     data.interval_seconds,
                     data.run_at,
+                    json.dumps(data.event_config or {}, ensure_ascii=False),
                     json.dumps(data.variables, ensure_ascii=False),
                     1 if data.prevent_overlap else 0,
                     data.max_retries,
@@ -159,7 +161,7 @@ class ScheduleRepositoryMixin:
                 """
                 UPDATE schedules SET
                     name = ?, enabled = ?, trigger_type = ?, cron_expr = ?,
-                    interval_seconds = ?, run_at = ?, variables_json = ?,
+                    interval_seconds = ?, run_at = ?, event_config_json = ?, variables_json = ?,
                     prevent_overlap = ?, max_retries = ?, timezone = ?, catch_up_missed = ?, updated_at = ?, version_id = ?, version_number = ?
                 WHERE id = ?
                 """,
@@ -170,6 +172,7 @@ class ScheduleRepositoryMixin:
                     merged["cron_expr"],
                     merged["interval_seconds"],
                     merged["run_at"],
+                    json.dumps(merged.get("event_config") or {}, ensure_ascii=False),
                     json.dumps(merged["variables"], ensure_ascii=False),
                     1 if merged["prevent_overlap"] else 0,
                     merged["max_retries"],
@@ -392,7 +395,18 @@ class ScheduleRepositoryMixin:
             plain = conn.execute("SELECT key, value_json FROM variables WHERE is_secret = 0")
             global_vars = {v["key"]: json.loads(v["value_json"]) for v in plain}
             merged_vars = {**global_vars, **workflow.variables, **sch.variables}
-            if json.dumps(merged_vars, sort_keys=True) != json.dumps(json.loads(entry["variables_json"]), sort_keys=True):
+            entry_vars = json.loads(entry["variables_json"])
+            if sch.trigger_type in ("file_watch", "window_watch"):
+                dynamic_keys = {
+                    "trigger_file", "trigger_filename", "trigger_dir",
+                    "trigger_window_title", "trigger_window_hwnd", "trigger_window_process",
+                }
+                custom_var = str((sch.event_config or {}).get("var_name") or "").strip()
+                if custom_var:
+                    dynamic_keys.add(custom_var)
+                entry_vars = {k: v for k, v in entry_vars.items() if k not in dynamic_keys}
+                merged_vars = {k: v for k, v in merged_vars.items() if k not in dynamic_keys}
+            if json.dumps(merged_vars, sort_keys=True) != json.dumps(entry_vars, sort_keys=True):
                 return "运行变量已变更，取消恢复"
             return ""
         except (ValueError, TypeError, KeyError, OverflowError):

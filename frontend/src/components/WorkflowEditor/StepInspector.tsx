@@ -128,7 +128,13 @@ export function StepInspector(props: InspectorProps) {
             ))}
             <ChevronRight className="w-3 h-3 text-[#cbd5e1]" />
             <span className="font-medium text-[#1d4ed8]">
-              {breadcrumb[breadcrumb.length - 1].branchFromParent === 'else_children' ? 'ELSE 分支' : '嵌套步骤'}
+              {breadcrumb[breadcrumb.length - 1].branchFromParent === 'else_children'
+                ? (breadcrumb[breadcrumb.length - 2]?.step.type === 'try_catch'
+                    ? 'CATCH 补偿分支'
+                    : breadcrumb[breadcrumb.length - 2]?.step.type === 'switch_case'
+                    ? 'DEFAULT 默认分支'
+                    : 'ELSE 分支')
+                : (breadcrumb[breadcrumb.length - 2]?.step.type === 'switch_case' ? 'CASE 分支' : '嵌套步骤')}
             </span>
           </div>
         )}
@@ -227,6 +233,19 @@ export function StepInspector(props: InspectorProps) {
         )}
 
         <AssistanceFields {...fields} />
+        {breadcrumb && breadcrumb.length > 1
+          && breadcrumb[breadcrumb.length - 1].branchFromParent === 'children'
+          && breadcrumb[breadcrumb.length - 2]?.step.type === 'switch_case' && (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-2.5 space-y-1.5">
+            <label className="af-label text-indigo-900">Case 匹配值（匹配父级 Switch 的值时执行本分支）</label>
+            <input
+              className="af-input font-mono text-xs bg-white"
+              placeholder="例如：已完成 或 已付款,待发货"
+              value={p.case_value ?? ''}
+              onChange={(e) => updateParam('case_value', e.target.value)}
+            />
+          </div>
+        )}
         <DesktopFields {...fields} boundText={boundText} />
         <WebFields {...fields} boundText={boundText} />
         {step.type === 'condition_if' && <ConditionFields {...fields} />}

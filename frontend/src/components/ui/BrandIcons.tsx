@@ -26,6 +26,8 @@ import {
   Move,
   ArrowDownUp,
   Blocks,
+  ShieldAlert,
+  Zap,
 } from 'lucide-react'
 
 export const RunfoldIcon: React.FC<{ className?: string }> = ({ className = 'w-9 h-9' }) => (
@@ -51,6 +53,13 @@ export interface StepVisualMeta {
   tagLabel: string
 }
 
+function stepTagWindow(type: string): string {
+  if (type === 'window_control') return '窗口/文件框'
+  if (type === 'file_search') return '检索'
+  if (type === 'app_launch') return '启动'
+  return '窗口'
+}
+
 export function getStepVisualMeta(type: string): StepVisualMeta {
   switch (type) {
     case 'mouse_click':
@@ -74,9 +83,18 @@ export function getStepVisualMeta(type: string): StepVisualMeta {
       return { icon: Clock, iconBg: 'bg-[#fafafa]', iconColor: 'text-[#52525b]', accentBorder: 'border-[#e4e4e7]', tagLabel: '等待' }
     case 'window_activate':
     case 'window_wait':
+    case 'window_control':
     case 'file_search':
     case 'app_launch':
-      return { icon: AppWindow, iconBg: 'bg-[#f4f4f5]', iconColor: 'text-[#3f3f46]', accentBorder: 'border-[#e4e4e7]', tagLabel: '窗口' }
+      return { icon: AppWindow, iconBg: 'bg-[#f4f4f5]', iconColor: 'text-[#3f3f46]', accentBorder: 'border-[#e4e4e7]', tagLabel: stepTagWindow(type) }
+    case 'file_ops':
+      return { icon: FileText, iconBg: 'bg-[#ecfeff]', iconColor: 'text-[#0e7490]', accentBorder: 'border-[#a5f3fc]', tagLabel: '文件' }
+    case 'try_catch':
+      return { icon: ShieldAlert, iconBg: 'bg-[#fff1f2]', iconColor: 'text-[#be123c]', accentBorder: 'border-[#fecdd3]', tagLabel: '容错' }
+    case 'switch_case':
+      return { icon: GitBranch, iconBg: 'bg-[#eef2ff]', iconColor: 'text-[#4338ca]', accentBorder: 'border-[#c7d2fe]', tagLabel: '多路' }
+    case 'wait_any':
+      return { icon: Zap, iconBg: 'bg-[#fffbeb]', iconColor: 'text-[#b45309]', accentBorder: 'border-[#fde68a]', tagLabel: '竞态' }
     case 'uia_click':
     case 'uia_set_text':
     case 'uia_get_text':

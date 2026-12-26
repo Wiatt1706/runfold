@@ -171,10 +171,11 @@ class ScheduleCreate(BaseModel):
     version_id: str = Field(default="", max_length=128)
     name: str
     enabled: bool = True
-    trigger_type: Literal["cron", "interval", "once"] = "cron"
+    trigger_type: Literal["cron", "interval", "once", "file_watch", "window_watch"] = "cron"
     cron_expr: Optional[str] = "0 9 * * 1-5"
     interval_seconds: Optional[int] = None
     run_at: Optional[str] = None
+    event_config: dict[str, Any] = Field(default_factory=dict)
     variables: dict[str, Any] = Field(default_factory=dict)
     prevent_overlap: bool = True
     max_retries: int = 0
@@ -187,10 +188,11 @@ class ScheduleUpdate(BaseModel):
     version_id: str = Field(default="", max_length=128)
     name: Optional[str] = None
     enabled: Optional[bool] = None
-    trigger_type: Optional[Literal["cron", "interval", "once"]] = None
+    trigger_type: Optional[Literal["cron", "interval", "once", "file_watch", "window_watch"]] = None
     cron_expr: Optional[str] = None
     interval_seconds: Optional[int] = None
     run_at: Optional[str] = None
+    event_config: Optional[dict[str, Any]] = None
     variables: Optional[dict[str, Any]] = None
     prevent_overlap: Optional[bool] = None
     max_retries: Optional[int] = None

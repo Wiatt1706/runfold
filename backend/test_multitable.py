@@ -264,3 +264,20 @@ class MultiTableTests(unittest.TestCase):
 
             opts = client.get(f"/api/pools/{data['created'][0]}/link-options").json()
             self.assertEqual(len(opts), 2)
+            preview_url = f"/api/pools/{data['primary_id']}/preview-links"
+            preview = client.post(preview_url, json={"绑定代理": [opts[1]["id"]]}).json()
+            self.assertEqual(preview["代理IP"], "203.0.113.22")
+            self.assertEqual(preview["绑定代理"][0]["label"], opts[1]["label"])
+            invalid = client.post(preview_url, json={"绑定代理": [acc["items"][0]["id"]]}).json()
+            self.assertEqual(invalid["绑定代理"], [])
+            self.assertIsNone(invalid["代理IP"])
+            self.assertEqual(client.get(f"/api/pools/{data['primary_id']}").json()["items"], acc["items"])
+
+    def test_link_options_paginate_and_search_beyond_first_300(self):
+        pid = self.db.create_pool(DataPoolCreate(name="Targets", initial_items=[
+            f"Customer {n}" for n in range(1, 351)
+        ]))["id"]
+        page = self.db.get_link_options(pid, offset=40)
+        self.assertEqual([r["seq"] for r in page], list(range(41, 81)))
+        self.assertEqual(self.db.get_link_options(pid, "customer 345")[0]["seq"], 345)
+        self.assertEqual(self.db.get_link_options(pid, "#345")[0]["seq"], 345)

@@ -7,7 +7,9 @@ from typing import Any, Callable, Optional
 from app.core.assistance import observe as _default_observe
 from app.core.run_context import SkipRemainingError, StopRequestedError, TakeoverRecordError, render_template
 from app.core.run_handle import ActiveRunHandle
+from app.core.vision_engine import VisionEngine
 from app.core.web_engine import WebAccessRestricted, WebSession
+from app.core.window_engine import UIAEngine, find_window
 from app.models import ScreenCondition, WorkflowSettings, WorkflowStep
 
 
@@ -85,10 +87,89 @@ class _StepCouplingMixin:
     @staticmethod
     def _probe_implicit_target_ready(step: WorkflowStep, ctx: Any) -> Optional[bool]:
         """
-        Zero-config implicit readiness probe for web-targeted steps.
+        Zero-config implicit readiness probe for web-targeted and desktop-targeted steps.
         Returns True if the step's own target element is already visible, False if not yet visible,
-        or None if this step has no implicit web target (or WebSession is not live).
+        or None if this step has no implicit target (or live engine is absent / mocked).
         """
+        p = render_template(step.params or {}, ctx.vars, ctx.secrets)
+
+        # Desktop zero-config readiness probe (strictly gated on real engine instances)
+        if step.type in ("uia_click", "uia_set_text", "uia_get_text"):
+            uia = getattr(ctx, "uia", None)
+            if not (isinstance(UIAEngine, type) and isinstance(uia, UIAEngine)):
+                return None
+            if not any((p.get("control_name"), p.get("automation_id"), p.get("control_type"), p.get("class_name"))):
+                return None
+            wt = str(p.get("window_title") or getattr(ctx, "_last_window_title", "") or "")
+            return uia.probe_control_exists(
+                window_title=wt,
+                process_name=str(p.get("process_name") or ""),
+                control_name=str(p.get("control_name") or ""),
+                automation_id=str(p.get("automation_id") or ""),
+                control_type=str(p.get("control_type") or ""),
+                class_name=str(p.get("class_name") or ""),
+                index=int(p.get("index", 0) or 0),
+            )
+
+        if step.type in ("image_click", "image_wait"):
+            if step.type == "image_wait" and str(p.get("state") or "appear").lower() != "appear":
+                return None
+            vision = getattr(ctx, "vision", None)
+            if not (isinstance(VisionEngine, type) and isinstance(vision, VisionEngine)):
+                return None
+            tpl = str(p.get("template") or "").strip()
+            if not tpl:
+                return None
+            try:
+                hit = vision.find_image(
+                    template=tpl,
+                    confidence=float(p.get("confidence", 0.82) or 0.82),
+                    region=p.get("region") if isinstance(p.get("region"), dict) else None,
+                    window_title=str(p.get("window_title") or ""),
+                    grayscale=bool(p.get("grayscale", False)),
+                    multi_scale=bool(p.get("multi_scale", False)),
+                    find_all=False,
+                )
+                return bool(hit)
+            except FileNotFoundError:
+                return None
+            except Exception:
+                return None
+
+        if step.type == "ocr_click":
+            vision = getattr(ctx, "vision", None)
+            if not (isinstance(VisionEngine, type) and isinstance(vision, VisionEngine)):
+                return None
+            query = str(p.get("query") or "").strip()
+            if not query:
+                return None
+            try:
+                hits = vision.find_all_texts(
+                    query=query,
+                    region=p.get("region") if isinstance(p.get("region"), dict) else None,
+                    window_title=str(p.get("window_title") or ""),
+                    exact=bool(p.get("exact", False)),
+                    use_regex=bool(p.get("use_regex", False)),
+                )
+                return bool(hits)
+            except Exception:
+                return None
+
+        if step.type in ("window_activate", "window_wait"):
+            if step.type == "window_wait" and str(p.get("state") or "appear").lower() != "appear":
+                return None
+            uia = getattr(ctx, "uia", None)
+            if not (isinstance(UIAEngine, type) and isinstance(uia, UIAEngine)):
+                return None
+            tp = str(p.get("title_pattern") or "").strip()
+            pp = str(p.get("process_pattern") or "").strip()
+            if not (tp or pp):
+                return None
+            try:
+                return bool(find_window(title_pattern=tp, process_pattern=pp))
+            except Exception:
+                return None
+
         web = getattr(ctx, "web", None)
         if not (isinstance(WebSession, type) and isinstance(web, WebSession)):
             return None
@@ -107,7 +188,6 @@ class _StepCouplingMixin:
         except Exception:
             return None
 
-        p = render_template(step.params or {}, ctx.vars, ctx.secrets)
         if step.type == "loop_list":
             if str(p.get("source_mode") or "web_cards").strip() != "web_cards":
                 return None

@@ -351,9 +351,17 @@ def patch_row(pool_id: str, item_id: str, data: DataRowPatch):
     return row
 
 
+@router.post("/{pool_id}/preview-links")
+def preview_links(pool_id: str, links: dict[str, list[str]]):
+    try:
+        return db.preview_pool_links(pool_id, links)
+    except KeyError as exc:
+        raise HTTPException(404, "数据池不存在") from exc
+
+
 @router.get("/{pool_id}/link-options")
-def get_link_options(pool_id: str, query: str = "", limit: int = 40):
-    return db.get_link_options(pool_id, query=query, limit=limit)
+def get_link_options(pool_id: str, query: str = "", limit: int = 40, offset: int = 0, display_field: str = ""):
+    return db.get_link_options(pool_id, query=query, limit=limit, offset=offset, display_field=display_field)
 
 
 class PoolAIGenerateReq(BaseModel):

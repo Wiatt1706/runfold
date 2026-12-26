@@ -1,10 +1,13 @@
 from __future__ import annotations
+from pathlib import Path
 import ast
 import re
 from typing import Any
 
 from app.config import TEMPLATES_DIR
+from app.core.input_engine import is_running_as_admin
 from app.core.runner import classify_workflow_concurrency
+from app.core.window_engine import find_window
 from app.core.workflow_contract import parse_args, resolve_inputs
 from app.database import db
 from app.models import Workflow, WorkflowCreate, WorkflowStep
@@ -143,6 +146,53 @@ def diagnose_workflow(
                         add("error", "FILE_SEARCH_MISSING", "文件检索缺少目录或文件名", "填写检索目录和文件名", s.id, s.name)
                     if p.get("mode") == "all" and p.get("open_result"):
                         add("error", "FILE_SEARCH_OPEN_ALL", "不能一次打开全部结果", "选择唯一匹配或最新文件", s.id, s.name)
+                elif t == "file_ops":
+                    fop = str(p.get("op") or "read_text").strip().lower()
+                    fpath = str(p.get("path") or "").strip()
+                    if not fpath:
+                        add("error", "FILE_OPS_MISSING_PATH", "文件操作缺少源路径", "请填写文件或目录路径", s.id, s.name)
+                    elif fop == "delete" and "{{" not in fpath:
+                        try:
+                            rp = Path(fpath).resolve()
+                            if rp == rp.parent or rp == Path.home().resolve():
+                                add("error", "FILE_OPS_DANGEROUS_DELETE", "禁止删除盘符根目录或用户主目录", "请指定具体的子目录或文件路径", s.id, s.name)
+                        except Exception:
+                            pass
+                    if fop in ("copy", "move", "zip", "unzip") and not str(p.get("target_path") or "").strip():
+                        add("error", "FILE_OPS_MISSING_TARGET", f"文件操作「{fop}」缺少目标路径", "请填写目标路径", s.id, s.name)
+                elif t == "window_control":
+                    wact = str(p.get("action") or "file_dialog").strip().lower()
+                    if wact == "file_dialog" and not str(p.get("file_path") or "").strip():
+                        add("error", "FILE_DIALOG_MISSING_PATH", "系统文件对话框缺少要填入的文件路径", "请填写本地文件完整路径或 {{变量}}", s.id, s.name)
+                    elif wact != "file_dialog" and not str(p.get("title_pattern") or "").strip() and not str(p.get("process_pattern") or "").strip():
+                        add("error", "WIN_CTRL_MISSING_TARGET", "窗口控制未指定窗口标题或进程名", "请填写窗口标题正则或进程名", s.id, s.name)
+                elif t == "clipboard_set":
+                    if str(p.get("content_type") or "text").lower() in ("files", "image") and not str(p.get("text") or "").strip():
+                        add("error", "CLIPBOARD_MISSING_PATH", "富剪贴板模式未填写本地路径", "请填写图片或文件路径（支持多行）", s.id, s.name)
+                elif t == "switch_case":
+                    if not str(p.get("value") or "").strip():
+                        add("warning", "SWITCH_EMPTY_VALUE", "多路条件分支未填写待匹配的值或 {{变量}}", "请填写要判断的值，如 {{status}}", s.id, s.name)
+                    enabled_cases = [c for c in s.children if c.enabled]
+                    if not enabled_cases:
+                        add("warning", "SWITCH_EMPTY_CASES", "多路条件分支没有已启用的 Case 分支", "请向多路分支内添加子步骤或步骤组并填写匹配值", s.id, s.name)
+                elif t == "try_catch":
+                    if not any(child.enabled for child in s.children):
+                        add("warning", "EMPTY_TRY_BRANCH", "异常捕获块 (Try) 内没有已启用的步骤", "请向 Try 分支添加要保护的步骤", s.id, s.name)
+                elif t == "wait_any":
+                    enabled_races = [c for c in s.children if c.enabled]
+                    if not enabled_races:
+                        add("error", "EMPTY_WAIT_ANY", "多画面竞态等待没有可用候选分支", "请添加至少一个带探测目标的子步骤或条件分支", s.id, s.name)
+                    else:
+                        probeable_types = {"condition_if", "ocr_click", "image_click", "image_wait", "window_activate", "window_wait"}
+                        for rc in enabled_races:
+                            tgt_rc = next((c for c in (rc.children or []) if c.enabled), rc) if rc.type == "step_group" else rc
+                            is_ok = (
+                                tgt_rc.type in probeable_types
+                                or tgt_rc.type.startswith("web_")
+                                or tgt_rc.type.startswith("uia_")
+                            )
+                            if not is_ok:
+                                add("warning", "WAIT_ANY_UNPROBEABLE", f"竞态候选「{rc.name}」不含可探测目标", "建议改用条件分支、网页元素、UIA 控件、OCR/找图或窗口操作", s.id, s.name)
                 elif t == "random_choice":
                     count = sum(child.enabled for child in s.children)
                     if not count:
@@ -342,8 +392,35 @@ def diagnose_workflow(
                             s.name,
                         )
 
-                # Track newly produced variables for downstream checks
-                for var_key_field in ("save_to", "key", "item_var"):
+                # UIPI elevation check for currently open desktop target windows
+                if t in ("window_activate", "uia_click", "uia_set_text", "uia_get_text") and not is_running_as_admin():
+                    wt_check = str(p.get("title_pattern") or p.get("window_title") or "").strip()
+                    pp_check = str(p.get("process_pattern") or p.get("process_name") or "").strip()
+                    if (wt_check or pp_check) and "{{" not in (wt_check + pp_check):
+                        try:
+                            open_win = find_window(title_pattern=wt_check, process_pattern=pp_check)
+                            if open_win and open_win.get("elevated"):
+                                add(
+                                    "warning",
+                                    "UIPI_ELEVATION_WARN",
+                                    f"目标窗口「{open_win.get('title') or open_win.get('process')}」当前以管理员权限运行（UIPI 隔离）",
+                                    "普通权限无法向管理员窗口注入键鼠，建议以管理员身份重启 Runfold",
+                                    s.id,
+                                    s.name,
+                                )
+                        except Exception:
+                            pass
+
+                # Track newly produced variables for downstream checks (including sub-workflow output contracts!)
+                if t == "call_workflow":
+                    sub_id_out = str(p.get("workflow_id") or "").strip()
+                    if sub_id_out and sub_id_out in wf_ids:
+                        sub_out_obj = store.get_workflow(sub_id_out)
+                        for spec in (getattr(sub_out_obj, "outputs", None) or []):
+                            ok_key = str(getattr(spec, "key", "") or "").strip()
+                            if ok_key:
+                                defined_vars.add(ok_key)
+                for var_key_field in ("save_to", "key", "item_var", "error_var"):
                     if p.get(var_key_field):
                         defined_vars.add(str(p[var_key_field]))
 

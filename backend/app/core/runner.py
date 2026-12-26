@@ -1661,7 +1661,7 @@ class WorkflowRunner(_StepCouplingMixin, StepExecutor):
                             stop_text=settings.web_stop_text,
                         )
                         self._check_screen(live_step, ctx, settings, handle)
-                        if live_step.type in ("condition_if", "loop", "loop_list", "call_workflow", "human_approval", "web_goto", "web_switch_tab"):
+                        if live_step.type in ("condition_if", "switch_case", "try_catch", "wait_any", "loop", "loop_list", "call_workflow", "human_approval", "web_goto", "web_switch_tab"):
                             last_trigger = None
                         elif live_step.type not in ("wait", "log_message", "set_var"):
                             last_trigger = {

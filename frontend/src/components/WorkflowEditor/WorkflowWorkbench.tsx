@@ -870,7 +870,7 @@ export const WorkflowWorkbench: React.FC<Props> = ({
   }
 
   /** Batch wrap selected steps into a Loop List / Generic Loop / IF Condition container (works inside any nesting level) */
-  const handlePackSelectedIntoContainer = (containerType: 'loop_list' | 'loop' | 'condition_if' | 'random_choice' | 'step_group') => {
+  const handlePackSelectedIntoContainer = (containerType: 'loop_list' | 'loop' | 'condition_if' | 'switch_case' | 'try_catch' | 'wait_any' | 'random_choice' | 'step_group') => {
     if (!draft || packIds.length === 0) return
     // 支持嵌套层级：只要所选步骤同属一个父级/分支即可在原地打包
     const common = findCommonSelectionList(draft.steps, new Set(packIds))
@@ -897,6 +897,12 @@ export const WorkflowWorkbench: React.FC<Props> = ({
       container.name = `遍历列表卡片（含 ${opCount} 个操作${carriedWaits ? ` · ${carriedWaits} 个等待` : ''}）`
     } else if (containerType === 'loop') {
       container.name = `循环执行（含 ${opCount} 个操作）`
+    } else if (containerType === 'switch_case') {
+      container.name = `多路条件分支（${opCount} 路）`
+    } else if (containerType === 'try_catch') {
+      container.name = `异常捕获与补偿（保护 ${opCount} 个操作）`
+    } else if (containerType === 'wait_any') {
+      container.name = `多画面竞态等待（${opCount} 路候选）`
     } else {
       container.name = `条件分支（含 ${opCount} 个操作）`
     }

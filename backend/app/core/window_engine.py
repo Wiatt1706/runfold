@@ -1,26 +1,72 @@
 from __future__ import annotations
 import ctypes
 from ctypes import wintypes
+import os
 import re
 import time
 from collections import deque
 from typing import Any, Callable, Optional
 import psutil
 
-from app.core.input_engine import InputEngine, ensure_dpi_aware
+from app.core.input_engine import InputEngine, ensure_dpi_aware, is_running_as_admin
 
 ensure_dpi_aware()
 
 user32 = ctypes.windll.user32
 dwmapi = ctypes.windll.dwmapi
 kernel32 = ctypes.windll.kernel32
+advapi32 = ctypes.windll.advapi32
 
 SW_RESTORE = 9
 SW_SHOW = 5
 SW_MAXIMIZE = 3
 SW_MINIMIZE = 6
+WM_CLOSE = 0x0010
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
+
+
+class _TOKEN_ELEVATION(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+
+
+def is_process_elevated(pid: int) -> bool:
+    """Detect whether target PID runs elevated (UIPI blocks SendInput from non-elevated processes)."""
+    if os.name != "nt" or not pid or int(pid) <= 0:
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TOKEN_QUERY = 0x0008
+    TOKEN_ELEVATION = 20
+    try:
+        ctypes.set_last_error(0)
+        h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h_proc:
+            err = ctypes.get_last_error()
+            if err == 5 and not is_running_as_admin():
+                return True
+            return False
+        try:
+            h_tok = wintypes.HANDLE()
+            if not advapi32.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(h_tok)):
+                return False
+            try:
+                elev = _TOKEN_ELEVATION()
+                ret_len = wintypes.DWORD(0)
+                if advapi32.GetTokenInformation(
+                    h_tok, TOKEN_ELEVATION, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)
+                ):
+                    return bool(elev.TokenIsElevated)
+            finally:
+                kernel32.CloseHandle(h_tok)
+        finally:
+            kernel32.CloseHandle(h_proc)
+    except Exception:
+        return False
+    return False
 
 
 class RECT(ctypes.Structure):
@@ -115,6 +161,7 @@ def list_windows(include_empty_title: bool = False) -> list[dict[str, Any]]:
                 "rect": rect,
                 "minimized": bool(user32.IsIconic(wintypes.HWND(hwnd))),
                 "foreground": int(hwnd) == int(user32.GetForegroundWindow()),
+                "elevated": is_process_elevated(pid),
             }
         )
         return True
@@ -431,6 +478,198 @@ def resolve_coords(
     return int(r["left"] + x), int(r["top"] + y)
 
 
+def control_window(
+    title_pattern: str = "",
+    process_pattern: str = "",
+    hwnd: Optional[int] = None,
+    action: str = "close",
+    timeout_sec: float = 5.0,
+    force_kill: bool = False,
+) -> dict[str, Any]:
+    """Lifecycle control for desktop windows: close / minimize / restore / maximize / topmost / untopmost."""
+    act = (action or "close").strip().lower()
+    if act not in ("close", "minimize", "restore", "maximize", "topmost", "untopmost"):
+        raise ValueError(f"不支持的窗口控制动作: {action}")
+    deadline = time.time() + max(0.2, float(timeout_sec or 5.0))
+    target = None
+    while time.time() <= deadline:
+        target = find_window(title_pattern=title_pattern, process_pattern=process_pattern, hwnd=hwnd)
+        if target:
+            break
+        time.sleep(0.15)
+    if not target:
+        raise RuntimeError(f"未找到目标窗口 (title='{title_pattern}', process='{process_pattern}')")
+
+    h = wintypes.HWND(int(target["hwnd"]))
+    pid = int(target.get("pid") or 0)
+    killed = False
+    if act == "close":
+        user32.PostMessageW(h, WM_CLOSE, 0, 0)
+        if force_kill:
+            kill_deadline = time.time() + 2.5
+            while time.time() < kill_deadline:
+                if not user32.IsWindow(h):
+                    break
+                time.sleep(0.12)
+            if user32.IsWindow(h) and pid > 0:
+                try:
+                    psutil.Process(pid).terminate()
+                    killed = True
+                except Exception:
+                    pass
+    elif act == "minimize":
+        user32.ShowWindow(h, SW_MINIMIZE)
+    elif act == "restore":
+        user32.ShowWindow(h, SW_RESTORE)
+    elif act == "maximize":
+        user32.ShowWindow(h, SW_MAXIMIZE)
+    elif act == "topmost":
+        user32.SetWindowPos(h, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+    elif act == "untopmost":
+        user32.SetWindowPos(h, wintypes.HWND(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+
+    return {
+        "hwnd": int(target["hwnd"]),
+        "title": target.get("title", ""),
+        "process": target.get("process", ""),
+        "action": act,
+        "force_killed": killed,
+    }
+
+
+def _find_native_file_dialog(dialog_title: str = "") -> Optional[dict[str, Any]]:
+    wins = list_windows(include_empty_title=False)
+    if dialog_title.strip():
+        return find_window(title_pattern=dialog_title.strip())
+    title_re = re.compile(r"打开|另存为|保存|选择文件|上传|Open|Save(?:\s+As)?|Choose\s+File", re.IGNORECASE)
+    dialogs = [w for w in wins if w.get("class_name") == "#32770" and title_re.search(w.get("title") or "")]
+    if not dialogs:
+        dialogs = [w for w in wins if w.get("class_name") == "#32770"]
+    if not dialogs:
+        dialogs = [w for w in wins if title_re.search(w.get("title") or "") and "Runfold" not in (w.get("title") or "")]
+    if not dialogs:
+        return None
+    dialogs.sort(key=_win_rank_key, reverse=True)
+    return dialogs[0]
+
+
+def fill_file_dialog(
+    file_path: str,
+    dialog_title: str = "",
+    timeout_sec: float = 10.0,
+    input_engine: Optional[InputEngine] = None,
+) -> dict[str, Any]:
+    """Locate a Windows native Open/Save file dialog (#32770), fill `file_path`, and confirm."""
+    raw = (file_path or "").strip()
+    if not raw:
+        raise ValueError("请填写要填入文件对话框的本地路径")
+    abs_path = os.path.abspath(os.path.expanduser(os.path.expandvars(raw)))
+    parent_dir = os.path.dirname(abs_path)
+    if not os.path.exists(abs_path) and not os.path.isdir(parent_dir):
+        raise FileNotFoundError(f"文件路径或其父目录不存在: {abs_path}")
+
+    deadline = time.time() + max(0.5, float(timeout_sec or 10.0))
+    dlg = None
+    while time.time() <= deadline:
+        dlg = _find_native_file_dialog(dialog_title)
+        if dlg:
+            break
+        time.sleep(0.18)
+    if not dlg:
+        raise TimeoutError(f"等待系统文件对话框超时（title='{dialog_title}'）")
+
+    activate_window(hwnd=dlg["hwnd"], timeout_sec=2.0)
+    eng = input_engine or InputEngine()
+    filled_via = "clipboard_fallback"
+
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(int(dlg["hwnd"]))
+            if root:
+                edit_ctrl = None
+                confirm_btn = None
+                queue = deque([(root, 0)])
+                visited = 0
+                edit_candidates: list[Any] = []
+                while queue and visited < 600:
+                    curr, depth = queue.popleft()
+                    visited += 1
+                    try:
+                        ctype = str(curr.ControlTypeName or "")
+                        aid = str(curr.AutomationId or "")
+                        cname = str(curr.Name or "")
+                        if ctype == "EditControl" and curr.IsEnabled and not curr.IsOffscreen:
+                            if aid == "1148" or re.search(r"文件名|File\s*name", cname, re.IGNORECASE):
+                                edit_ctrl = curr
+                            else:
+                                edit_candidates.append(curr)
+                        elif ctype == "ButtonControl" and curr.IsEnabled and not curr.IsOffscreen:
+                            if aid == "1" or re.search(r"^(打开|保存|确定|Open|Save)(\(\&[OS]\))?$", cname.strip(), re.IGNORECASE):
+                                confirm_btn = curr
+                        if depth < 8:
+                            for ch in curr.GetChildren():
+                                queue.append((ch, depth + 1))
+                    except Exception:
+                        pass
+
+                if edit_ctrl is None and edit_candidates:
+                    edit_ctrl = edit_candidates[-1]
+
+                if edit_ctrl is not None:
+                    try:
+                        edit_ctrl.SetFocus()
+                    except Exception:
+                        pass
+                    set_ok = False
+                    try:
+                        vp = edit_ctrl.GetValuePattern()
+                        if vp and not getattr(vp, "IsReadOnly", False):
+                            vp.SetValue(abs_path)
+                            set_ok = True
+                            filled_via = "uia_value_pattern"
+                    except Exception:
+                        pass
+                    if not set_ok:
+                        rect = edit_ctrl.BoundingRectangle
+                        if rect:
+                            eng.smart_input(
+                                abs_path,
+                                mode="clipboard",
+                                click_x=int((rect.left + rect.right) // 2),
+                                click_y=int((rect.top + rect.bottom) // 2),
+                                clear_before=True,
+                                press_enter=False,
+                            )
+                            filled_via = "uia_clipboard"
+                            set_ok = True
+                    if set_ok:
+                        time.sleep(0.12)
+                        if confirm_btn is not None:
+                            try:
+                                inv = confirm_btn.GetInvokePattern()
+                                if inv:
+                                    inv.Invoke()
+                                else:
+                                    br = confirm_btn.BoundingRectangle
+                                    if br:
+                                        eng.click(int((br.left + br.right) // 2), int((br.top + br.bottom) // 2))
+                                    else:
+                                        eng.key_press("enter")
+                            except Exception:
+                                eng.key_press("enter")
+                        else:
+                            eng.key_press("enter")
+                        return {"ok": True, "path": abs_path, "dialog_title": dlg.get("title", ""), "via": filled_via}
+    except Exception:
+        pass
+
+    # Fallback: type/paste path into focused filename box and press Enter
+    eng.smart_input(abs_path, mode="clipboard", clear_before=True, press_enter=True)
+    return {"ok": True, "path": abs_path, "dialog_title": dlg.get("title", ""), "via": filled_via}
+
+
 # ---- Windows UI Automation (UIA) Engine ----
 class UIAEngine:
     def __init__(self, stop_checker: Optional[Callable[[], None]] = None) -> None:
@@ -530,6 +769,8 @@ class UIAEngine:
         index: int = 0,
         timeout_sec: float = 5.0,
         actionable: bool = False,
+        max_depth: int = 18,
+        max_nodes: int = 4500,
     ) -> Any:
         deadline = time.monotonic() + max(0.1, timeout_sec)
         while time.monotonic() < deadline:
@@ -547,7 +788,7 @@ class UIAEngine:
             matched = []
             queue = deque([(root, 0)])
             visited = 0
-            while queue and visited < 1200 and time.monotonic() < deadline:
+            while queue and visited < max_nodes and time.monotonic() < deadline:
                 if self._stop_checker and visited % 32 == 0:
                     self._stop_checker()
                 curr, depth = queue.popleft()
@@ -572,7 +813,7 @@ class UIAEngine:
                             if actionable and not self._actionable(matched[index]):
                                 break
                             return matched[index]
-                if depth < 8:
+                if depth < max_depth:
                     try:
                         for ch in curr.GetChildren():
                             queue.append((ch, depth + 1))
@@ -583,6 +824,86 @@ class UIAEngine:
         raise RuntimeError(
             f"未找到就绪的 UIA 控件 (window='{window_title}', name='{control_name}', id='{automation_id}', type='{control_type}')"
         )
+
+    @staticmethod
+    def _is_plain_uia_filter(pattern: str) -> bool:
+        if not pattern:
+            return True
+        return not any(ch in pattern for ch in "^$*+?{}[]\\|()")
+
+    @staticmethod
+    def _load_native_uia() -> Any:
+        if os.environ.get("RUNFOLD_DISABLE_NATIVE") == "1":
+            return None
+        try:
+            import sys
+            from unittest.mock import NonCallableMock
+            if isinstance(sys.modules.get("uiautomation"), NonCallableMock):
+                return None
+            from app.core.sensory_motor import get_native_backend
+            if get_native_backend() == "python":
+                return None
+            import runfold_native
+            return runfold_native if hasattr(runfold_native, "uia_probe_control") else None
+        except Exception:
+            return None
+
+    def probe_control_exists(
+        self,
+        window_title: str = "",
+        process_name: str = "",
+        control_name: str = "",
+        automation_id: str = "",
+        control_type: str = "",
+        class_name: str = "",
+        index: int = 0,
+    ) -> Optional[bool]:
+        """Single fast non-activating UIA readiness probe for step coupling and wait_any."""
+        if not any((control_name, automation_id, control_type, class_name)):
+            return None
+        if (window_title or process_name) and all(
+            self._is_plain_uia_filter(v)
+            for v in (window_title, process_name, control_name, class_name)
+        ):
+            native = self._load_native_uia()
+            if native is not None:
+                try:
+                    return bool(
+                        native.uia_probe_control(
+                            window_title=window_title,
+                            process_name=process_name,
+                            control_name=control_name,
+                            automation_id=automation_id,
+                            control_type=control_type,
+                            class_name=class_name,
+                            index=max(0, int(index)),
+                        )
+                    )
+                except Exception:
+                    pass
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread():
+                if window_title or process_name:
+                    win = find_window(title_pattern=window_title, process_pattern=process_name)
+                    if not win:
+                        return False
+                self._find_control_in_thread(
+                    auto,
+                    window_title=window_title,
+                    process_name=process_name,
+                    control_name=control_name,
+                    automation_id=automation_id,
+                    control_type=control_type,
+                    class_name=class_name,
+                    index=index,
+                    timeout_sec=0.2,
+                    actionable=True,
+                )
+                return True
+        except Exception:
+            return False
 
     @staticmethod
     def _try_silent_click(ctrl: Any) -> bool:
@@ -614,6 +935,8 @@ class UIAEngine:
         timeout_sec: float = 5.0,
         use_invoke: bool = False,
         silent: bool = False,
+        fallback_foreground: bool = False,
+        toggle_state: str = "click",
         button: str = "left",
         clicks: int = 1,
         input_engine: Optional[InputEngine] = None,
@@ -623,18 +946,46 @@ class UIAEngine:
         if not silent and (window_title or process_name):
             activate_window(title_pattern=window_title, process_pattern=process_name, timeout_sec=timeout_sec)
 
+        tstate = (toggle_state or "click").strip().lower()
         with auto.UIAutomationInitializerInThread():
             ctrl = self._find_control_in_thread(
                 auto, window_title, process_name, control_name, automation_id, control_type, class_name, index, timeout_sec,
                 actionable=True,
             )
             info = self._serialize_control(ctrl)
+
+            # Idempotent checkbox/toggle handling
+            if tstate in ("check", "uncheck"):
+                want = 1 if tstate == "check" else 0
+                try:
+                    tpat = ctrl.GetTogglePattern()
+                    if tpat is not None:
+                        cur_state = getattr(tpat, "CurrentToggleState", None)
+                        if cur_state is None:
+                            cur_state = getattr(tpat, "ToggleState", None)
+                        if cur_state is not None and int(cur_state) == want:
+                            info["already_in_state"] = True
+                            info["toggle_state"] = tstate
+                            info["silent"] = bool(silent)
+                            return info
+                        tpat.Toggle()
+                        info["toggle_state"] = tstate
+                        info["silent"] = True
+                        return info
+                except Exception:
+                    pass
+
             if (silent or use_invoke) and button == "left" and clicks == 1:
                 if self._try_silent_click(ctrl):
                     info["silent"] = True
                     return info
             if silent:
-                raise RuntimeError("目标控件不支持后台静默点击（缺少 Invoke/Toggle/SelectionItem Pattern）")
+                if not fallback_foreground:
+                    raise RuntimeError("目标控件不支持后台静默点击（缺少 Invoke/Toggle/SelectionItem Pattern）")
+                if window_title or process_name:
+                    activate_window(title_pattern=window_title, process_pattern=process_name, timeout_sec=timeout_sec)
+                info["silent"] = False
+                info["fallback_foreground"] = True
             eng = input_engine or InputEngine()
             eng.click(info["cx"], info["cy"], button=button, clicks=clicks)
             return info
@@ -654,6 +1005,7 @@ class UIAEngine:
         clear_before: bool = True,
         press_enter: bool = False,
         silent: bool = False,
+        fallback_foreground: bool = False,
         input_engine: Optional[InputEngine] = None,
     ) -> dict[str, Any]:
         import uiautomation as auto
@@ -677,21 +1029,30 @@ class UIAEngine:
                             ctrl.SetFocus()
                         vp.SetValue(text)
                         if press_enter:
-                            if silent:
+                            if silent and not fallback_foreground:
                                 raise RuntimeError("后台静默写入不支持同时发送回车按键")
+                            if silent and fallback_foreground:
+                                if window_title or process_name:
+                                    activate_window(title_pattern=window_title, process_pattern=process_name, timeout_sec=timeout_sec)
+                                info["fallback_foreground"] = True
                             time.sleep(0.05)
                             eng.key_press("enter")
-                        if silent:
+                        if silent and not info.get("fallback_foreground"):
                             info["silent"] = True
                         return info
                 except Exception as exc:
-                    if silent:
+                    if silent and not fallback_foreground:
                         raise RuntimeError(f"目标控件不支持后台静默写入：{exc}") from exc
-                    if method == "value_pattern":
+                    if method == "value_pattern" and not (silent and fallback_foreground):
                         raise
 
             if silent:
-                raise RuntimeError("目标控件不支持后台静默写入（缺少可写 ValuePattern）")
+                if not fallback_foreground:
+                    raise RuntimeError("目标控件不支持后台静默写入（缺少可写 ValuePattern）")
+                if window_title or process_name:
+                    activate_window(title_pattern=window_title, process_pattern=process_name, timeout_sec=timeout_sec)
+                info["silent"] = False
+                info["fallback_foreground"] = True
 
             # Fallback to realistic focus + IME-proof input
             try:
@@ -878,7 +1239,7 @@ class UIAEngine:
         control_type: str = "ListItemControl",
         control_name: str = "",
         region: Optional[dict[str, int]] = None,
-        max_nodes: int = 900,
+        max_nodes: int = 3600,
         class_name: str = "",
         automation_id: str = "",
         container: Optional[dict[str, Any]] = None,
@@ -1016,7 +1377,7 @@ class UIAEngine:
                                                 is_match = True
                             except Exception:
                                 pass
-                if not is_match and depth < 8:
+                if not is_match and depth < 16:
                     try:
                         for ch in curr.GetChildren():
                             queue.append((ch, depth + 1))

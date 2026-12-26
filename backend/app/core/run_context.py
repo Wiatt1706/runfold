@@ -1,10 +1,12 @@
 """Run control signals, template values and the variable scope of nested loops."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 import re
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Optional
 
 from app.models import WorkflowStep
 
@@ -47,12 +49,12 @@ def render_template(value: Any, variables: dict[str, Any], secrets_map: dict[str
             return value
         m_full = _TEMPLATE_RE.fullmatch(value.strip())
         if m_full:
-            resolved = _lookup_path(m_full.group(1), variables, secrets_map)
+            resolved = _eval_template_expr(m_full.group(1), variables, secrets_map)
             if resolved is not None:
                 return resolved
 
         def _repl(m: re.Match) -> str:
-            res = _lookup_path(m.group(1), variables, secrets_map)
+            res = _eval_template_expr(m.group(1), variables, secrets_map)
             return "" if res is None else str(res)
 
         return _TEMPLATE_RE.sub(_repl, value)
@@ -169,12 +171,188 @@ def _maybe_parse_json_container(obj: Any) -> Any:
     return obj
 
 
+def _split_top_level(text: str, sep: str) -> list[str]:
+    """Split `text` by `sep` outside single/double quotes and parentheses."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    escaped = False
+    depth = 0
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _parse_filter_arg(raw: str) -> Any:
+    s = raw.strip()
+    if not s:
+        return ""
+    if (len(s) >= 2) and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1].replace("\\'", "'").replace('\\"', '"').replace("\\\\", "\\")
+    if s.lower() == "none":
+        return None
+    if s.lower() == "true":
+        return True
+    if s.lower() == "false":
+        return False
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def _apply_template_filter(val: Any, raw_filter: str) -> Any:
+    spec = raw_filter.strip()
+    if not spec:
+        return val
+    args: list[Any] = []
+    if "(" in spec and spec.endswith(")"):
+        name, arg_str = spec.split("(", 1)
+        fname = name.strip().lower()
+        inner = arg_str[:-1].strip()
+        if inner:
+            args = [_parse_filter_arg(a) for a in _split_top_level(inner, ",")]
+    else:
+        fname = spec.lower()
+
+    if fname == "trim":
+        return "" if val is None else str(val).strip()
+    if fname == "lower":
+        return "" if val is None else str(val).lower()
+    if fname == "upper":
+        return "" if val is None else str(val).upper()
+    if fname == "single_line":
+        return "" if val is None else re.sub(r"\s+", " ", str(val)).strip()
+    if fname == "default":
+        fallback = args[0] if args else ""
+        if val is None or (isinstance(val, str) and val == "") or val == []:
+            return fallback
+        return val
+    if fname in ("number", "float", "int"):
+        default_num: Any = 0 if fname != "float" else 0.0
+        if isinstance(val, bool):
+            return int(val) if fname != "float" else float(val)
+        if isinstance(val, (int, float)):
+            num = float(val)
+        else:
+            m = re.search(r"[-+]?\d+(?:\.\d+)?", str(val or "").replace(",", ""))
+            if not m:
+                return default_num
+            num = float(m.group(0))
+        if fname == "int":
+            return int(round(num))
+        if fname == "float":
+            return float(num)
+        return int(num) if num.is_integer() else float(num)
+    if fname == "len":
+        if val is None:
+            return 0
+        try:
+            return len(val)
+        except TypeError:
+            return 0
+    if fname == "json":
+        if isinstance(val, str):
+            try:
+                return json.loads(val)
+            except Exception:
+                return val
+        if isinstance(val, (dict, list)):
+            return json.dumps(val, ensure_ascii=False)
+        return val
+    if fname == "replace":
+        if len(args) >= 1:
+            old = str(args[0])
+            new = str(args[1]) if len(args) >= 2 else ""
+            return "" if val is None else str(val).replace(old, new)
+        return val
+    if fname == "slice":
+        start = int(args[0]) if len(args) >= 1 and args[0] is not None else 0
+        end = int(args[1]) if len(args) >= 2 and args[1] is not None else None
+        if isinstance(val, (list, tuple, str)):
+            return val[start:end]
+        return "" if val is None else str(val)[start:end]
+    if fname == "regex":
+        if not args:
+            return ""
+        pattern = str(args[0])
+        group_idx: Optional[int] = None
+        if len(args) >= 2 and args[1] is not None:
+            try:
+                group_idx = int(args[1])
+            except (TypeError, ValueError):
+                group_idx = None
+        try:
+            m = re.search(pattern, "" if val is None else str(val))
+        except re.error:
+            return ""
+        if not m:
+            return ""
+        if group_idx is not None:
+            try:
+                return m.group(group_idx)
+            except IndexError:
+                return ""
+        return m.group(1) if m.lastindex else m.group(0)
+    return val
+
+
+def _eval_template_expr(expr: str, variables: dict[str, Any], secrets_map: dict[str, str]) -> Any:
+    if "|" not in expr:
+        return _lookup_path(expr, variables, secrets_map)
+    segments = _split_top_level(expr, "|")
+    head = segments[0].strip()
+    if len(head) >= 2 and head[0] == head[-1] and head[0] in ("'", '"'):
+        val: Any = _parse_filter_arg(head)
+    else:
+        val = _lookup_path(head, variables, secrets_map)
+    for seg in segments[1:]:
+        val = _apply_template_filter(val, seg)
+    return val
+
+
 def _lookup_path(path: str, variables: dict[str, Any], secrets_map: dict[str, str]) -> Any:
     clean = path.strip()
     if clean.startswith("secret."):
         return secrets_map.get(clean[7:].strip(), "")
     if clean.startswith("env."):
         return os.environ.get(clean[4:].strip(), "")
+    if clean not in variables:
+        if clean == "$today":
+            return datetime.now().strftime("%Y-%m-%d")
+        if clean == "$now":
+            return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if clean == "$timestamp":
+            return int(time.time())
     parts = [pt.strip() for pt in clean.split(".") if pt.strip()]
     cur: Any = variables
     visited: set[tuple[str, str]] = set()

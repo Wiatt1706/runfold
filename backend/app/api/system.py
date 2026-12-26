@@ -242,7 +242,8 @@ def export_diagnostics():
                     {
                         "id": s.id, "name": s.name, "workflow_name": s.workflow_name,
                         "trigger_type": s.trigger_type, "cron_expr": s.cron_expr,
-                        "interval_seconds": s.interval_seconds, "timezone": s.timezone,
+                        "interval_seconds": s.interval_seconds, "event_config": s.event_config,
+                        "timezone": s.timezone,
                         "enabled": s.enabled, "max_retries": s.max_retries,
                         "catch_up_missed": s.catch_up_missed,
                         "last_run_at": s.last_run_at, "version_number": s.version_number,

@@ -569,6 +569,19 @@ def _mutate_target_json_link(
     )
 
 
+def valid_link_ids(conn: sqlite3.Connection, config: dict[str, Any], value: Any) -> list[str]:
+    ids = _normalize_link_ids(value, allow_multiple=bool(config.get("allow_multiple")))
+    target = config.get("target_pool_id")
+    if not ids or not target:
+        return []
+    marks = ",".join("?" for _ in ids)
+    found = {r["id"] for r in conn.execute(
+        f"SELECT id FROM data_pool_items WHERE pool_id = ? AND id IN ({marks})",
+        [target, *ids],
+    )}
+    return [rid for rid in ids if rid in found]
+
+
 def sync_item_links(
     conn: sqlite3.Connection,
     pool_id: str,
@@ -592,20 +605,7 @@ def sync_item_links(
             continue
         raw_val = val_obj.get(fkey, val_obj.get(fname))
         dst_pool_id = str(f["config"].get("target_pool_id") or "")
-        allow_multiple = bool(f["config"].get("allow_multiple", False))
-        candidate_ids = _normalize_link_ids(raw_val, allow_multiple=allow_multiple)
-
-        valid_ids: list[str] = []
-        if candidate_ids and dst_pool_id:
-            marks = ",".join("?" for _ in candidate_ids)
-            found = {
-                r["id"]
-                for r in conn.execute(
-                    f"SELECT id FROM data_pool_items WHERE pool_id = ? AND id IN ({marks})",
-                    [dst_pool_id, *candidate_ids],
-                ).fetchall()
-            }
-            valid_ids = [cid for cid in candidate_ids if cid in found]
+        valid_ids = valid_link_ids(conn, f["config"], raw_val)
 
         old_rows = conn.execute(
             "SELECT dst_item_id FROM data_links WHERE src_item_id = ? AND src_field_id = ? ORDER BY seq ASC",

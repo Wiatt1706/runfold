@@ -536,7 +536,21 @@ class StepExecutor(ABC):
             reason = "next_step_wait"
         else:
             guard = min(raw_ms, max(idle, 2400) if remote else idle)
-            wait_for_screen(ctx, deadline, start + guard / 1000, remote, not_before=start + floor / 1000)
+            watch_region = None
+            watch_title = title or str(getattr(ctx, "_last_window_title", "") or "")
+            if watch_title or proc:
+                try:
+                    w = find_window(title_pattern=watch_title, process_pattern=proc)
+                    if w and not w.get("minimized"):
+                        wr = w.get("rect") or {}
+                        if int(wr.get("width") or 0) > 20 and int(wr.get("height") or 0) > 20:
+                            watch_region = wr
+                except Exception:
+                    watch_region = None
+            wait_for_screen(
+                ctx, deadline, start + guard / 1000, remote,
+                not_before=start + floor / 1000, region=watch_region,
+            )
             reason = "screen_tiles_stable"
 
         elapsed = int((time.perf_counter() - start) * 1000)

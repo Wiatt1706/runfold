@@ -19,7 +19,8 @@ use runfold_win32::hooks::{
 };
 use runfold_win32::uia::{
     background_click_point, background_scroll_window, background_send_key, click_control,
-    set_control_text, snapshot_actionable_controls, ControlTarget,
+    get_control_text, probe_control_exists, set_control_text, snapshot_actionable_controls,
+    ControlTarget,
 };
 use runfold_win32::window::{
     active_non_studio_window, find_parallel_target_window, find_window, list_windows, WindowInfo,
@@ -310,7 +311,7 @@ impl NativeSensoryMotor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (silent=false, window_title="", process_name="", control_name="", automation_id="", control_type="", use_invoke=true))]
+    #[pyo3(signature = (silent=false, window_title="", process_name="", control_name="", automation_id="", control_type="", use_invoke=true, class_name="", index=0, toggle_state="click"))]
     fn click_control(
         &self,
         py: Python<'_>,
@@ -321,6 +322,9 @@ impl NativeSensoryMotor {
         automation_id: &str,
         control_type: &str,
         use_invoke: bool,
+        class_name: &str,
+        index: usize,
+        toggle_state: &str,
     ) -> PyResult<Py<PyDict>> {
         let res = click_control(
             ControlTarget {
@@ -329,9 +333,12 @@ impl NativeSensoryMotor {
                 control_name,
                 automation_id,
                 control_type,
+                class_name,
+                index,
             },
             silent,
             use_invoke,
+            toggle_state,
         )
         .map_err(to_py_err)?;
         let d = PyDict::new(py);
@@ -346,7 +353,7 @@ impl NativeSensoryMotor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (text, silent=false, window_title="", process_name="", control_name="", automation_id="", control_type="", press_enter=false))]
+    #[pyo3(signature = (text, silent=false, window_title="", process_name="", control_name="", automation_id="", control_type="", press_enter=false, class_name="", index=0))]
     fn set_control_text(
         &self,
         py: Python<'_>,
@@ -358,6 +365,8 @@ impl NativeSensoryMotor {
         automation_id: &str,
         control_type: &str,
         press_enter: bool,
+        class_name: &str,
+        index: usize,
     ) -> PyResult<Py<PyDict>> {
         if press_enter && silent {
             return Err(PyRuntimeError::new_err(
@@ -372,6 +381,8 @@ impl NativeSensoryMotor {
                 control_name,
                 automation_id,
                 control_type,
+                class_name,
+                index,
             },
             silent,
             press_enter,
@@ -753,6 +764,57 @@ fn capture_stats(py: Python<'_>) -> PyResult<Py<PyDict>> {
     Ok(d.unbind())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (window_title="", process_name="", control_name="", automation_id="", control_type="", class_name="", index=0))]
+fn uia_probe_control(
+    py: Python<'_>,
+    window_title: &str,
+    process_name: &str,
+    control_name: &str,
+    automation_id: &str,
+    control_type: &str,
+    class_name: &str,
+    index: usize,
+) -> bool {
+    let target = ControlTarget {
+        window_title,
+        process_name,
+        control_name,
+        automation_id,
+        control_type,
+        class_name,
+        index,
+    };
+    py.allow_threads(move || probe_control_exists(target))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (window_title="", process_name="", control_name="", automation_id="", control_type="", class_name="", index=0))]
+fn uia_get_text(
+    py: Python<'_>,
+    window_title: &str,
+    process_name: &str,
+    control_name: &str,
+    automation_id: &str,
+    control_type: &str,
+    class_name: &str,
+    index: usize,
+) -> PyResult<String> {
+    let target = ControlTarget {
+        window_title,
+        process_name,
+        control_name,
+        automation_id,
+        control_type,
+        class_name,
+        index,
+    };
+    py.allow_threads(move || get_control_text(target))
+        .map_err(to_py_err)
+}
+
 #[pyfunction]
 fn audio_probe(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let d = PyDict::new(py);
@@ -783,5 +845,7 @@ fn runfold_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(capture_stats, m)?)?;
     m.add_function(wrap_pyfunction!(encode_pcm16_wav_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(audio_probe, m)?)?;
+    m.add_function(wrap_pyfunction!(uia_probe_control, m)?)?;
+    m.add_function(wrap_pyfunction!(uia_get_text, m)?)?;
     Ok(())
 }

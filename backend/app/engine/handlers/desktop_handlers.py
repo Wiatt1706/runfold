@@ -164,12 +164,26 @@ def handle_text_input(executor: Any, step: Any, p: dict[str, Any], raw_params: d
 
 @step_registry.register("clipboard_set")
 def handle_clipboard_set(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], **_: Any) -> Any:
+    ctype = str(p.get("content_type") or "text").strip().lower()
+    if ctype != "text":
+        ok = ctx.input.set_clipboard(p.get("text", ""), content_type=ctype)
+        if not ok:
+            raise RuntimeError(f"写入剪贴板失败（模式：{ctype}）")
+        return True
     set_clipboard_text(str(p.get("text", "")))
     return True
 
 
 @step_registry.register("clipboard_get")
 def handle_clipboard_get(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], **_: Any) -> Any:
+    ctype = str(p.get("content_type") or "text").strip().lower()
+    if ctype != "text":
+        val = ctx.input.get_clipboard(content_type=ctype)
+        if isinstance(val, str):
+            val = clean_extracted_text(val, str(p.get("clean_mode", "trim")))
+        if p.get("save_to"):
+            ctx.vars[str(p["save_to"])] = val
+        return val
     txt = clean_extracted_text(get_clipboard_text(), str(p.get("clean_mode", "trim")))
     if p.get("save_to"):
         ctx.vars[str(p["save_to"])] = txt

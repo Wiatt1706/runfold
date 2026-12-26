@@ -115,10 +115,11 @@ export interface Schedule extends WorkflowVersionRef {
   workflow_name: string
   name: string
   enabled: boolean
-  trigger_type: 'cron' | 'interval' | 'once'
+  trigger_type: 'cron' | 'interval' | 'once' | 'file_watch' | 'window_watch'
   cron_expr?: string | null
   interval_seconds?: number | null
   run_at?: string | null
+  event_config?: Record<string, any>
   variables: Record<string, any>
   prevent_overlap: boolean
   max_retries: number

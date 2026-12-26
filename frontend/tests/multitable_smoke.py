@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 def check():
     os.environ["AUTOFORGE_DATA_DIR"] = tempfile.mkdtemp(prefix="runfold-mt-")
     from app.api import approvals, blueprints, pools, runs, schedules
-    from app.models import DataPoolCreate
+    from app.models import DataFieldCreate, DataPoolCreate
     from app.database import db
     app = FastAPI()
     for module in (approvals, blueprints, pools, runs, schedules):
@@ -43,6 +43,8 @@ def check():
             if res.status_code >= 400:
                 errors.append((u.path, res.status_code, res.text))
             return r.fulfill(status=res.status_code, body=res.content, content_type="application/json")
+        if u.path == "/api/vault/variables":
+            return r.fulfill(json=[{"key": "demo_secret", "is_secret": True}, {"key": "plain", "is_secret": False}])
         if u.path.startswith("/api/"):
             return r.fulfill(json={"/api/runs/stats": {}, "/api/vault/config": {}}.get(u.path, []))
         file = (DIST / (u.path.lstrip("/") or "index.html")).resolve()
@@ -76,12 +78,20 @@ def check():
         page.get_by_placeholder("待处理\n进行中\n已完成\n失败").fill("Prod\nStaging")
         page.get_by_role("button", name="Save", exact=True).click()
         page.locator(".pool-table thead").get_by_text("EnvTag", exact=True).wait_for()
+        click("Add field")
+        page.get_by_placeholder("e.g. Proxy / Stage / Password").fill("Regions")
+        click("Multi select")
+        page.get_by_placeholder("待处理\n进行中\n已完成\n失败").fill("East\nWest\nNorth")
+        click("Save")
+        page.locator(".pool-table thead").get_by_text("Regions", exact=True).wait_for()
 
         # 3. Add a Kanban view grouped by EnvTag
         click("All rows")
         click("New view")
         page.get_by_placeholder("e.g. Pending / Failed").fill("ByEnv")
         page.get_by_role("button", name="Kanban", exact=True).click()
+        page.get_by_role("combobox", name="Group by").click()
+        page.get_by_role("option", name="EnvTag").click()
         page.get_by_role("button", name="Save", exact=True).click()
         page.locator("span", has_text="Uncategorized").first.wait_for()
 
@@ -90,8 +100,98 @@ def check():
         click("All rows")
         draft = page.get_by_role("textbox", name="账号名称", exact=True)
         draft.fill("gamma_shop_03")
+        footer = page.locator(".pool-draft-row")
+        picker = page.locator(".pool-choice-popup")
+
+        def choose(scope, field, option):
+            scope.get_by_role("button", name=field, exact=True).click()
+            picker.get_by_text(option, exact=True).click()
+
+        choose(footer, "分组标签", "主力号")
+        choose(footer, "登录密码", "demo_secret")
+        footer.get_by_role("button", name="绑定代理").click()
+        picker.get_by_role("textbox").fill("203.0.113")
+        picker.get_by_text("东京节点-02").click()
+        expect(footer).to_contain_text("203.0.113.22")
+        choose(footer, "代理IP(引用)", "198.51.100.11")
+        expect(footer).to_contain_text("美西节点-01")
+        expect(footer).to_contain_text("198.51.100.11")
+        choose(footer, "代理IP(引用)", "203.0.113.22")
+        choose(footer, "Regions", "East")
+        picker.get_by_text("West").click()
+        picker.get_by_role("button", name="Done · 2").click()
         draft.press("Enter")
-        page.locator(".pool-table .record-fields").get_by_text("gamma_shop_03", exact=True).wait_for()
+        row = page.locator(".pool-table tbody tr").filter(has_text="gamma_shop_03")
+        expect(row).to_contain_text("203.0.113.22")
+        expect(row).to_contain_text("demo_secret")
+        expect(row).to_contain_text("主力号")
+        choose(row, "Regions", "East")
+        picker.get_by_text("North").click()
+        picker.get_by_role("button", name="Done · 2").click()
+        expect(row).to_contain_text("West")
+        choose(row, "代理IP(引用)", "198.51.100.11")
+        expect(row).to_contain_text("美西节点-01")
+        expect(row).to_contain_text("198.51.100.11")
+        choose(row, "分组标签", "测试号")
+        expect(row).to_contain_text("测试号")
+        row.locator(".seq-btn").click()
+        drawer = page.locator(".pool-drawer")
+        expect(drawer).to_contain_text("North")
+        expect(drawer).to_contain_text("West")
+        choose(drawer, "代理IP(引用)", "203.0.113.22")
+        expect(drawer).to_contain_text("东京节点-02")
+        expect(drawer).to_contain_text("203.0.113.22")
+        drawer.get_by_role("button", name="Save").click()
+        expect(row).to_contain_text("203.0.113.22")
+
+        click("Add row")
+        drawer.get_by_role("button", name="登录密码").click()
+        picker.get_by_text("demo_secret").wait_for()
+        expect(picker.get_by_text("plain")).to_have_count(0)
+        page.keyboard.press("Escape")
+        expect(drawer).to_be_visible()
+        db.push_pool_items("示例_代理节点库", [{"节点名称": f"Option {i}"} for i in range(55)])
+        drawer.get_by_role("button", name="绑定代理").click()
+        choices = picker.locator(".pool-choice-list")
+        choices.get_by_text("Option 1", exact=True).wait_for()
+        choices.hover()
+        page.mouse.wheel(0, 400)
+        page.wait_for_function("document.querySelector('.pool-choice-list').scrollTop > 0")
+        choices.get_by_text("Load more").click()
+        choices.get_by_text("Option 54", exact=True).wait_for()
+        picker.get_by_role("textbox").fill("#1")
+        choices.get_by_text("Option 54", exact=True).wait_for(state="hidden")
+        choices.get_by_text("美西节点-01").click()
+        expect(drawer).to_contain_text("198.51.100.11")
+        choose(drawer, "分组标签", "测试号")
+        drawer.get_by_role("button", name="Add", exact=True).click()
+        expect(page.locator(".pool-table tbody tr")).to_have_count(4)
+
+        # Plain-string options from older tables, multi-row links, and a live rollup.
+        target = db.get_pool("示例_代理节点库")
+        legacy = db.create_pool(DataPoolCreate(name="Shipments", fields=[
+            DataFieldCreate(name="Batch", field_type="select", config={"options": ["Red", "Green"]}),
+            DataFieldCreate(name="Nodes", field_type="link", config={"target_pool_id": target["id"], "allow_multiple": True}),
+        ]))
+        db.create_pool_field(legacy["id"], DataFieldCreate(name="Count", field_type="rollup", config={
+            "agg": "count", "link_field_id": legacy["fields"][1]["id"],
+        }))
+        click("Refresh")
+        page.locator(".pool-row").filter(has_text="Shipments").click()
+        choose(footer, "Batch", "Green")
+        choose(footer, "Nodes", "美西节点-01")
+        picker.get_by_text("东京节点-02").click()
+        picker.get_by_role("button", name="Done · 2").click()
+        expect(footer.locator('[data-type=rollup]')).to_have_text("2")
+        footer.get_by_role("button", name="Save").click()
+        shipment = page.locator(".pool-table tbody tr").filter(has_text="Green")
+        expect(shipment.locator('[data-type=rollup]')).to_have_text("2")
+        choose(shipment, "Nodes", "美西节点-01")
+        page.keyboard.press("Escape")
+        expect(shipment.locator('[data-type=rollup]')).to_have_text("2")
+        choose(shipment, "Nodes", "Clear")
+        picker.get_by_role("button", name="Done · 0").click()
+        expect(shipment.locator('[data-type=rollup]')).to_have_text("0")
 
         # Adding a field must not reset the row or hide the new heading behind frozen cells.
         db.create_pool(DataPoolCreate(name="Wide grid", initial_items=[

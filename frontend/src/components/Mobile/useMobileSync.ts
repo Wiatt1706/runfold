@@ -17,7 +17,7 @@ type View = DeviceTab | 'summary'
 type Query = { view: View; poolId?: string; poolPage?: number; suspended?: boolean }
 export type DeviceAlert = (host: SavedPCHost, type: string, data: { id?: string; title?: string; prompt?: string; message?: string }) => void
 export type Task = Pick<Schedule, 'id' | 'name' | 'workflow_id' | 'workflow_name' | 'trigger_type' | 'version_id' | 'version_number'
-  | 'cron_expr' | 'interval_seconds' | 'run_at' | 'enabled' | 'next_run_at' | 'last_run_at'>
+  | 'cron_expr' | 'interval_seconds' | 'run_at' | 'event_config' | 'enabled' | 'next_run_at' | 'last_run_at'>
 export type Launcher = Pick<Workflow,'id'|'name'|'description'> & {step_count:number}
 export type PoolPreview = Omit<DataPool,'items'> & {
   page?:number; pages?:number

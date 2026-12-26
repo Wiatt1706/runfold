@@ -77,7 +77,7 @@ def _effects(step: WorkflowStep, workflow: WorkflowCreate) -> set[str]:
         effects.add("browser")
     if t in ("python_script", "web_eval_js", "app_launch") or (t == "set_var" and p.get("is_expression")):
         effects.add("script")
-    if t == "file_search":
+    if t in ("file_search", "file_ops"):
         effects.add("files")
     if t == "http_request":
         effects.add("network")
@@ -108,8 +108,8 @@ def _effects(step: WorkflowStep, workflow: WorkflowCreate) -> set[str]:
         elif p.get("cond_type") != "var_check" and p.get("expression"):
             effects.add("script")
     if not effects and t not in (
-        "set_var", "wait", "condition_if", "random_choice", "step_group", "loop",
-        "loop_control", "log_message",
+        "set_var", "wait", "condition_if", "switch_case", "try_catch", "wait_any",
+        "random_choice", "step_group", "loop", "loop_control", "log_message",
     ):
         effects.add("unknown")
     return effects

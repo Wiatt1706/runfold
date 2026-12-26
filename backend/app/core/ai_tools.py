@@ -475,11 +475,12 @@ class ArchitectToolkit(_TableToolsMixin):
     def _tool_plan_schedule(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args.get("name") or "定时自动执行").strip()[:60]
         trigger_type = str(args.get("trigger_type") or "cron").strip()
-        if trigger_type not in ("cron", "interval", "once"):
-            return {"ok": False, "error": "trigger_type 仅支持 cron / interval / once"}
+        if trigger_type not in ("cron", "interval", "once", "file_watch", "window_watch"):
+            return {"ok": False, "error": "trigger_type 仅支持 cron / interval / once / file_watch / window_watch"}
         cron_expr = str(args.get("cron_expr") or "").strip() or None
         interval_seconds = args.get("interval_seconds")
         run_at = str(args.get("run_at") or "").strip() or None
+        event_config = args.get("event_config") if isinstance(args.get("event_config"), dict) else {}
         enabled = bool(args.get("enabled", False))
         raw_wf_ref = str(args.get("workflow_id") or "").strip()
         create_now = bool(args.get("create_now", False))
@@ -502,6 +503,7 @@ class ArchitectToolkit(_TableToolsMixin):
             cron_expr=cron_expr,
             interval_seconds=int(interval_seconds) if interval_seconds is not None else None,
             run_at=run_at,
+            event_config=event_config,
             variables=variables,
             prevent_overlap=prevent_overlap,
             max_retries=max_retries,
@@ -526,6 +528,7 @@ class ArchitectToolkit(_TableToolsMixin):
             "cron_expr": cron_expr,
             "interval_seconds": probe.interval_seconds,
             "run_at": run_at,
+            "event_config": event_config,
             "enabled": enabled,
             "workflow_id": workflow_id,
             "variables": variables,
@@ -555,7 +558,7 @@ class ArchitectToolkit(_TableToolsMixin):
         if not existing:
             return {"ok": False, "error": f"未找到定时任务: {ident}"}
         patch_data: dict[str, Any] = {}
-        for key in ("name", "enabled", "trigger_type", "cron_expr", "interval_seconds", "run_at", "variables", "prevent_overlap", "max_retries", "timezone", "catch_up_missed"):
+        for key in ("name", "enabled", "trigger_type", "cron_expr", "interval_seconds", "run_at", "event_config", "variables", "prevent_overlap", "max_retries", "timezone", "catch_up_missed"):
             if key in args and args[key] is not None:
                 patch_data[key] = args[key]
         if not patch_data:

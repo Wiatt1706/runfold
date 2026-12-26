@@ -8,7 +8,7 @@ import type { StepFields } from './useStepFields'
 import { ConditionFields } from './ConditionFields'
 
 export function FlowFields(fields: StepFields) {
-  const { step, p, form, updateParam, updateParams, readinessFields, pools } = fields
+  const { step, p, onChange, form, updateParam, updateParams, readinessFields, pools } = fields
   const [showWaitTune, setShowWaitTune] = useState(false)
   return (
     <>
@@ -113,6 +113,94 @@ export function FlowFields(fields: StepFields) {
           {form.text('key', '变量名', '', { className: "af-input font-mono" })}
           {form.text('value', '变量值 / 表达式')}
           <label className="flex items-center gap-2 text-xs text-[#3c4043]">{form.checkbox('is_expression')} Python 表达式</label>
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            免写代码可用管道过滤：<code className="text-blue-700">{'{{raw | trim}}'}</code>、<code className="text-blue-700">{'{{price | number}}'}</code>、<code className="text-blue-700">{'{{$today}}'}</code>、<code className="text-blue-700">{'{{x | default("无")}}'}</code>
+          </p>
+        </div>
+      )}
+
+      {step.type === 'switch_case' && (
+        <div className="space-y-3">
+          <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 p-3 text-xs text-slate-700 leading-relaxed">
+            按从上到下顺序匹配直接子步骤的「Case 匹配值」；命中第一条后执行对应分支（如需多步请先组成「步骤组」）。均未命中时走「默认兜底 (Default)」分支。
+          </div>
+          {form.text('value', '待匹配的值 / {{变量}}', '', {
+            className: 'af-input font-mono text-xs',
+            placeholder: '例如：{{status}}',
+          })}
+          <div className="grid grid-cols-2 gap-2">
+            {form.select('op', '匹配方式', 'equals', [
+              { value: 'equals', label: '精确相等（忽略大小写）' },
+              { value: 'contains', label: '包含关键词' },
+              { value: 'contains_any', label: '包含任一词（逗号/竖线分隔）' },
+              { value: 'regex', label: '正则表达式' },
+            ])}
+            {form.text('save_to', '命中结果存入变量', 'matched_case', { className: 'af-input font-mono text-xs' })}
+          </div>
+          <div className="space-y-2 rounded-xl border border-[#eceef2] bg-[#fafafa] p-2.5">
+            <div className="text-[11px] font-medium text-slate-600">各分支匹配值（Case #i）</div>
+            {step.children.length === 0 ? (
+              <p className="text-[11px] text-slate-400">请先在左侧画布「多路分支 (Cases)」内添加子步骤或步骤组。</p>
+            ) : (
+              step.children.map((child, idx) => (
+                <div key={child.id} className="grid grid-cols-[1fr_1.1fr] gap-2 items-center">
+                  <span className={cn('text-xs truncate', !child.enabled && 'text-slate-400 line-through')} title={child.name}>
+                    #{idx + 1} {child.name}
+                  </span>
+                  <input
+                    className="af-input font-mono text-xs py-1"
+                    placeholder={`Case #${idx + 1} 匹配值`}
+                    value={child.params?.case_value ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      const nextChildren = step.children.map((c, i) =>
+                        i === idx ? { ...c, params: { ...(c.params || {}), case_value: val } } : c
+                      )
+                      onChange({ ...step, children: nextChildren })
+                    }}
+                  />
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {step.type === 'try_catch' && (
+        <div className="space-y-3">
+          <div className="rounded-xl border border-rose-100 bg-rose-50/60 p-3 text-xs text-slate-700 leading-relaxed">
+            先执行「尝试执行 (Try)」分支；任一步出错时自动写入错误变量并转入「异常补偿 (Catch)」分支，适合关闭遮挡弹窗或记录失败原因。
+          </div>
+          {form.text('error_var', '异常信息存入变量', 'last_error', { className: 'af-input font-mono text-xs' })}
+          <label className="flex items-center justify-between text-xs">
+            <span>执行补偿后继续向上抛错</span>
+            <Switch checked={!!p.rethrow} onCheckedChange={(v) => updateParam('rethrow', v)} />
+          </label>
+          {form.select('on_claim_error', '处于可靠数据池消费时', 'review', [
+            { value: 'review', label: '仍将当前行标为待核对（推荐）' },
+            { value: 'handled', label: '视为已补偿处理，继续消费' },
+          ])}
+        </div>
+      )}
+
+      {step.type === 'wait_any' && (
+        <div className="space-y-3">
+          <div className="rounded-xl border border-amber-100 bg-amber-50/60 p-3 text-xs text-slate-700">
+            <strong>同时探测多个结果画面</strong>
+            <p className="mt-1 leading-relaxed">支持将条件分支、网页元素、UIA 控件、OCR 找字、找图或窗口步骤作为候选，谁先出现就立即执行哪一路。</p>
+            <ol className="mt-2 space-y-1">
+              {step.children.map((child, i) => <li key={child.id} className={cn('truncate', !child.enabled && 'text-slate-400 line-through')}>{i + 1}. {child.name}</li>)}
+            </ol>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {form.number('timeout_sec', '总超时（秒）', 15, { min: 1, className: 'af-input font-mono text-xs' })}
+            {form.number('poll_ms', '轮询间隔 (ms)', 250, { min: 50, max: 2000, className: 'af-input font-mono text-xs' })}
+          </div>
+          {form.select('on_timeout', '超时未命中时', 'fail', [
+            { value: 'fail', label: '抛出超时错误' },
+            { value: 'continue', label: '跳过并继续后续步骤' },
+          ])}
+          {form.text('save_to', '命中分支存入变量', 'race_winner', { className: 'af-input font-mono text-xs' })}
         </div>
       )}
 

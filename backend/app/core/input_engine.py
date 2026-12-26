@@ -717,6 +717,98 @@ def set_clipboard_files(paths: list[str]) -> bool:
         user32.DestroyWindow(wintypes.HWND(owner))
 
 
+def set_clipboard_image(image_path: str) -> bool:
+    """Load a local image file onto the Windows clipboard as CF_DIB (+ PNG) for instant Ctrl+V."""
+    import struct
+    import cv2
+    import numpy as np
+
+    clean = os.path.abspath(os.path.expanduser(os.path.expandvars((image_path or "").strip())))
+    if not clean or not os.path.isfile(clean):
+        raise FileNotFoundError(f"剪贴板图片文件不存在: {image_path}")
+    data = np.fromfile(clean, dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise ValueError(f"无法解码图片文件: {image_path}")
+
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        img_dib = img
+    elif img.ndim == 3 and img.shape[2] == 4:
+        # Convert BGRA to 24-bit BGR composited on white for widest IM compatibility in CF_DIB
+        bgr_src = img[:, :, :3].astype(np.float32)
+        alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+        img_dib = np.clip(bgr_src * alpha + 255.0 * (1.0 - alpha), 0, 255).astype(np.uint8)
+    else:
+        img_dib = img[:, :, :3]
+
+    h, w = img_dib.shape[:2]
+    # Standard bottom-up 24-bit BGR DIB with 4-byte row alignment
+    flipped = np.ascontiguousarray(img_dib[::-1, :, :])
+    row_bytes = w * 3
+    stride = (row_bytes + 3) & ~3
+    if stride != row_bytes:
+        padded = np.zeros((h, stride), dtype=np.uint8)
+        padded[:, :row_bytes] = flipped.reshape(h, row_bytes)
+        pixel_bytes = padded.tobytes()
+    else:
+        pixel_bytes = flipped.tobytes()
+
+    dib_header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pixel_bytes), 0, 0, 0, 0)
+    dib_bytes = dib_header + pixel_bytes
+
+    ok_png, png_buf = cv2.imencode(".png", img)
+    png_bytes = png_buf.tobytes() if ok_png else b""
+
+    user32.CreateWindowExW.restype = wintypes.HWND
+    owner = user32.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, wintypes.HWND(-3), None, None, None)
+    if not owner:
+        return False
+    try:
+        for _ in range(10):
+            if user32.OpenClipboard(wintypes.HWND(owner)):
+                h_dib = None
+                h_png = None
+                try:
+                    if not user32.EmptyClipboard():
+                        return False
+                    h_dib = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib_bytes))
+                    if not h_dib:
+                        return False
+                    ptr = kernel32.GlobalLock(h_dib)
+                    if not ptr:
+                        return False
+                    try:
+                        ctypes.memmove(ptr, dib_bytes, len(dib_bytes))
+                    finally:
+                        kernel32.GlobalUnlock(h_dib)
+                    if not user32.SetClipboardData(CF_DIB, h_dib):
+                        return False
+                    h_dib = None
+                    if _CF_PNG and png_bytes:
+                        h_png = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(png_bytes))
+                        if h_png:
+                            ptr_p = kernel32.GlobalLock(h_png)
+                            if ptr_p:
+                                try:
+                                    ctypes.memmove(ptr_p, png_bytes, len(png_bytes))
+                                finally:
+                                    kernel32.GlobalUnlock(h_png)
+                                if user32.SetClipboardData(_CF_PNG, h_png):
+                                    h_png = None
+                    return True
+                finally:
+                    user32.CloseClipboard()
+                    if h_dib:
+                        kernel32.GlobalFree(wintypes.HGLOBAL(h_dib))
+                    if h_png:
+                        kernel32.GlobalFree(wintypes.HGLOBAL(h_png))
+            time.sleep(0.02)
+        return False
+    finally:
+        user32.DestroyWindow(wintypes.HWND(owner))
+
+
 class InputEngine:
     """High-precision Win32 SendInput mouse, keyboard & IME-proof text engine."""
 

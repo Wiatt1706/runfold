@@ -372,7 +372,7 @@ class VisionEngine:
             tpl_proc = tpl_bgr
             scr_proc = scr_bgr
 
-        scales = [0.9, 0.95, 1.0, 1.05, 1.1] if multi_scale else [1.0]
+        scales = [0.67, 0.75, 0.8, 0.9, 0.95, 1.0, 1.05, 1.1, 1.25, 1.33, 1.5] if multi_scale else [1.0]
         sh, sw = scr_proc.shape[:2]
         th0, tw0 = tpl_proc.shape[:2]
 

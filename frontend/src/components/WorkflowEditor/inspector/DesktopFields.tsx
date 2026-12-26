@@ -186,11 +186,41 @@ export function DesktopFields({
         </div>
       )}
 
-      {step.type === 'clipboard_set' && <div><label className="af-label">写入剪贴板内容</label><textarea rows={3} className="af-input font-mono text-xs" value={p.text ?? ''} onChange={(e) => updateParam('text', e.target.value)} /></div>}
+      {step.type === 'clipboard_set' && (
+        <div className="space-y-3">
+          {form.select('content_type', '写入类型', 'text', [
+            { value: 'text', label: '纯文本' },
+            { value: 'files', label: '本地文件列表 (CF_HDROP · 可 Ctrl+V 发送文件)' },
+            { value: 'image', label: '本地图片 (CF_DIB · 可 Ctrl+V 发送图片)' },
+          ])}
+          <div>
+            <label className="af-label">
+              {p.content_type === 'files'
+                ? '本地文件路径（每行一个）'
+                : p.content_type === 'image'
+                ? '本地图片路径'
+                : '写入剪贴板内容'}
+            </label>
+            <textarea
+              rows={3}
+              className="af-input font-mono text-xs"
+              value={p.text ?? ''}
+              onChange={(e) => updateParam('text', e.target.value)}
+              placeholder={p.content_type === 'files' ? 'D:\\报表\\今日汇总.xlsx' : p.content_type === 'image' ? 'D:\\截图\\宣传图.png' : ''}
+            />
+          </div>
+        </div>
+      )}
       {step.type === 'clipboard_get' && (
         <div className="space-y-3">
+          {form.select('content_type', '读取类型', 'text', [
+            { value: 'text', label: '纯文本' },
+            { value: 'files', label: '文件列表（返回路径数组）' },
+            { value: 'image', label: '剪贴板图片（保存为 PNG 路径）' },
+            { value: 'auto', label: '自动识别' },
+          ])}
           {form.text('save_to', '保存到变量名', 'clip_text', { className: "af-input font-mono" })}
-          <CleanFields p={p} updateParam={updateParam} />
+          {(p.content_type || 'text') === 'text' && <CleanFields p={p} updateParam={updateParam} />}
         </div>
       )}
 
@@ -216,11 +246,133 @@ export function DesktopFields({
         </div>
       )}
 
+      {step.type === 'file_ops' && (
+        <div className="space-y-3">
+          {form.select('op', '操作类型', 'read_text', [
+            { value: 'read_text', label: '读取文件（文本 / JSON / CSV / 行列表）' },
+            { value: 'write_text', label: '写入文件（文本 / JSON / CSV）' },
+            { value: 'copy', label: '复制文件 / 目录' },
+            { value: 'move', label: '移动 / 重命名' },
+            { value: 'delete', label: '删除文件 / 目录' },
+            { value: 'mkdir', label: '创建目录' },
+            { value: 'zip', label: '打包压缩为 ZIP' },
+            { value: 'unzip', label: '解压 ZIP 压缩包' },
+            { value: 'wait_new_file', label: '等待目录新文件落地（过滤临时下载）' },
+          ])}
+          {form.text('path', p.op === 'wait_new_file' ? '监听目录路径' : '源路径 / 文件路径', '', {
+            className: 'af-input font-mono text-xs',
+            placeholder: 'D:\\工作目录\\数据.csv',
+          })}
+          {['copy', 'move', 'zip', 'unzip'].includes(String(p.op || '')) &&
+            form.text('target_path', '目标路径', '', { className: 'af-input font-mono text-xs' })}
+          {['read_text', 'write_text'].includes(String(p.op || 'read_text')) && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                {form.select('parse_format', '数据格式', 'raw', [
+                  { value: 'raw', label: '纯文本 (raw)' },
+                  { value: 'auto', label: '自动识别 (.xlsx)' },
+                  { value: 'xlsx', label: 'Excel (.xlsx)' },
+                  { value: 'json', label: 'JSON 对象' },
+                  { value: 'csv', label: 'CSV 表格行' },
+                  ...(p.op === 'read_text' ? [{ value: 'lines', label: '按行列表' }] : []),
+                ])}
+                {form.text('encoding', '编码', 'utf-8', { className: 'af-input font-mono text-xs' })}
+              </div>
+              {(p.parse_format === 'xlsx' || p.parse_format === 'auto') && (
+                <div className="grid grid-cols-2 gap-2 items-end">
+                  {form.text('sheet', '工作表名称 / 索引', '', {
+                    className: 'af-input font-mono text-xs',
+                    placeholder: '留空为 Sheet1 / 第1张',
+                  })}
+                  {p.op === 'read_text' && (
+                    <label className="flex items-center justify-between text-xs pb-1.5">
+                      首行作为表头
+                      <Switch checked={p.header_row !== false} onCheckedChange={(v) => updateParam('header_row', v)} />
+                    </label>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+          {p.op === 'write_text' && (
+            <>
+              <div>
+                <label className="af-label">写入内容（支持 {'{{变量}}'}）</label>
+                <textarea rows={3} className="af-input font-mono text-xs" value={p.content ?? ''} onChange={(e) => updateParam('content', e.target.value)} />
+              </div>
+              <label className="flex items-center justify-between text-xs">追加写入（不覆盖原文件）<Switch checked={!!p.append} onCheckedChange={(v) => updateParam('append', v)} /></label>
+            </>
+          )}
+          {p.op === 'wait_new_file' && (
+            <div className="grid grid-cols-2 gap-2">
+              {form.text('pattern', '文件名通配符', '*', { className: 'af-input font-mono text-xs' })}
+              {form.number('timeout_sec', '超时（秒）', 30, { min: 1, className: 'af-input font-mono text-xs' })}
+            </div>
+          )}
+          {['read_text', 'wait_new_file', 'copy', 'move', 'zip', 'unzip'].includes(String(p.op || 'read_text')) &&
+            form.text('save_to', '结果存入变量', 'file_data', { className: 'af-input font-mono text-xs' })}
+        </div>
+      )}
+
       {step.type === 'app_launch' && (
         <div className="space-y-3">
           {form.text('target', '程序路径或命令')}
           {form.text('args', '启动参数')}
           {form.number('wait_ms', '启动后等待(ms)', 800, { className: "af-input font-mono" })}
+          <details className="af-fold space-y-2.5">
+            <summary>输出捕获与启动策略（高级）</summary>
+            <label className="flex items-center justify-between text-xs">
+              等待进程结束并捕获输出
+              <Switch checked={!!p.wait_exit} onCheckedChange={(v) => updateParam('wait_exit', v)} />
+            </label>
+            {p.wait_exit && (
+              <div className="grid grid-cols-2 gap-2">
+                {form.number('timeout_sec', '等待超时（秒）', 30, { min: 1, className: 'af-input font-mono text-xs' })}
+                {form.text('save_to', '结果存入变量', 'cmd_result', { className: 'af-input font-mono text-xs' })}
+              </div>
+            )}
+            {form.text('cwd', '工作目录（可选）', '', { className: 'af-input font-mono text-xs' })}
+            <label className="flex items-center justify-between text-xs">
+              使用 Shell 解释执行（仅可信命令开启）
+              <Switch checked={!!p.use_shell} onCheckedChange={(v) => updateParam('use_shell', v)} />
+            </label>
+          </details>
+        </div>
+      )}
+
+      {step.type === 'window_control' && (
+        <div className="space-y-3">
+          {form.select('action', '控制动作', 'file_dialog', [
+            { value: 'file_dialog', label: '填写系统打开 / 保存文件框 (#32770)' },
+            { value: 'close', label: '优雅关闭窗口 (WM_CLOSE)' },
+            { value: 'minimize', label: '最小化窗口' },
+            { value: 'restore', label: '还原窗口' },
+            { value: 'maximize', label: '最大化窗口' },
+            { value: 'topmost', label: '设为置顶' },
+            { value: 'untopmost', label: '取消置顶' },
+          ])}
+          {(p.action || 'file_dialog') === 'file_dialog' ? (
+            <>
+              {form.text('file_path', '要填入的本地完整路径', '', {
+                className: 'af-input font-mono text-xs',
+                placeholder: 'D:\\导入文件\\名单.xlsx 或 {{file_path}}',
+              })}
+              {renderWindowPicker('title_pattern', '对话框标题（留空自动识别系统文件框）')}
+              {form.number('timeout_sec', '等待对话框超时（秒）', 10, { min: 1, className: 'af-input font-mono text-xs' })}
+            </>
+          ) : (
+            <>
+              {renderWindowPicker('title_pattern', '目标窗口标题正则')}
+              {form.text('process_pattern', '进程名正则（可选）')}
+              {form.number('timeout_sec', '超时（秒）', 5, { min: 1, className: 'af-input font-mono text-xs' })}
+              {p.action === 'close' && (
+                <label className="flex items-center justify-between text-xs">
+                  未响应时强制结束进程
+                  <Switch checked={!!p.force_kill} onCheckedChange={(v) => updateParam('force_kill', v)} />
+                </label>
+              )}
+            </>
+          )}
         </div>
       )}
 
@@ -253,6 +405,25 @@ export function DesktopFields({
           )}
           {step.type === 'uia_set_text' && <div><label className="af-label">写入文本</label><textarea rows={3} className="af-input font-mono text-xs" value={p.text ?? ''} onChange={(e) => updateParam('text', e.target.value)} /></div>}
           {step.type === 'uia_get_text' && form.text('save_to', '保存到变量', 'ctrl_text', { className: "af-input font-mono" })}
+          {step.type !== 'uia_get_text' && (
+            <div className="space-y-2 p-2.5 rounded-xl bg-[#fafafa] border border-[#eceef2]">
+              <label className="flex items-center justify-between text-xs">
+                <span>后台静默执行（不抢焦点与鼠标）</span>
+                <Switch checked={!!p.silent} onCheckedChange={(v) => updateParam('silent', v)} />
+              </label>
+              {p.silent && (
+                <label className="flex items-center justify-between text-xs text-slate-600">
+                  <span>控件不支持时自动回退前台</span>
+                  <Switch checked={p.fallback_foreground !== false} onCheckedChange={(v) => updateParam('fallback_foreground', v)} />
+                </label>
+              )}
+              {step.type === 'uia_click' && form.select('toggle_state', '复选框/开关模式', 'click', [
+                { value: 'click', label: '常规点击' },
+                { value: 'check', label: '幂等设为已勾选' },
+                { value: 'uncheck', label: '幂等设为未勾选' },
+              ])}
+            </div>
+          )}
           <details className="af-fold space-y-2.5">
             <summary>控件属性与超时（高级）</summary>
             {renderWindowPicker('window_title', '所属窗口标题')}

@@ -28,6 +28,7 @@ from app.storage.data_tables import (
     sync_item_links,
     update_field as dt_update_field,
     update_view as dt_update_view,
+    valid_link_ids,
 )
 from app.models import (
     DataFieldCreate,
@@ -972,25 +973,52 @@ class PoolRepositoryMixin:
                 return False
             return dt_delete_view(conn, row["id"], view_id)
 
-    def get_link_options(self, pool_id_or_name: str, query: str = "", limit: int = 40) -> list[dict[str, Any]]:
+    def preview_pool_links(self, pool_id: str, links: dict[str, list[str]]) -> dict[str, Any]:
+        """Resolve unsaved links with the same lookup and rollup rules as persisted rows."""
+        with self._tx() as conn:  # type: ignore[attr-defined]
+            pool = conn.execute("SELECT * FROM data_pools WHERE id = ?", (pool_id,)).fetchone()
+            if not pool:
+                raise KeyError(pool_id)
+            fields = [f for f in dt_list_fields(conn, pool_id) if f["field_type"] in ("link", "lookup", "rollup")]
+            cells = {
+                f["field_key"]: valid_link_ids(conn, f["config"], links.get(f["field_key"]))
+                for f in fields if f["field_type"] == "link"
+            }
+            draft = {"id": "", "value": cells}
+            return resolve_pool_rows(conn, dict(pool), [draft], fields)[0]["resolved"]
+
+    def get_link_options(
+        self, pool_id_or_name: str, query: str = "", limit: int = 40, offset: int = 0, display_field: str = "",
+    ) -> list[dict[str, Any]]:
         with self._tx() as conn:  # type: ignore[attr-defined]
             pool = conn.execute("SELECT * FROM data_pools WHERE id = ? OR name = ?", (pool_id_or_name, pool_id_or_name)).fetchone()
             if not pool:
                 return []
             pid = pool["id"]
             fields = dt_list_fields(conn, pid)
-            rows = conn.execute(
-                "SELECT id, seq, value_json, raw_text, status FROM data_pool_items WHERE pool_id = ? ORDER BY status, seq LIMIT 300",
-                (pid,),
-            ).fetchall()
+            display = next((f for f in fields if f["id"] == display_field and f["field_type"] in (
+                "text", "number", "boolean", "select", "multi_select",
+            )), None)
             q = query.strip().casefold()
+            sql = "SELECT id, seq, value_json, raw_text, status FROM data_pool_items WHERE pool_id = ? ORDER BY status, seq, id"
+            if q:
+                rows = conn.execute(sql, (pid,))
+            else:
+                rows = conn.execute(sql + " LIMIT ? OFFSET ?", (pid, limit, offset))
+                offset = 0
             out: list[dict[str, Any]] = []
             for r in rows:
                 it = {"id": r["id"], "seq": r["seq"], "value": json.loads(r["value_json"]), "raw_text": r["raw_text"], "status": r["status"]}
                 label = _item_display_label(it, pool["primary_field_id"] or "", fields)
-                if q and q not in label.casefold() and q not in (r["raw_text"] or "").casefold():
+                if q and q != f"#{r['seq']}" and q not in label.casefold() and q not in (r["raw_text"] or "").casefold():
                     continue
-                out.append({"id": r["id"], "seq": r["seq"], "label": label, "status": r["status"]})
+                if offset > 0:
+                    offset -= 1
+                    continue
+                option = {"id": r["id"], "seq": r["seq"], "label": label, "status": r["status"]}
+                if display and isinstance(it["value"], dict):
+                    option["display"] = it["value"].get(display["field_key"])
+                out.append(option)
                 if len(out) >= limit:
                     break
             return out

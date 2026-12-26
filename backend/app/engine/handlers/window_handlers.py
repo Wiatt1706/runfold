@@ -5,10 +5,21 @@ from typing import Any, Callable
 
 from app.core import step_executor as _se
 from app.core.extracted_text import clean_extracted_text
-from app.core.input_engine import set_clipboard_text
+from app.core.input_engine import is_running_as_admin, set_clipboard_text
 from app.core.run_context import StopRequestedError, TakeoverRecordError, _coerce_input_text
 from app.core.window_engine import wait_window
 from app.engine.step_registry import step_registry
+
+
+def _warn_if_uipi_blocked(win_info: Any, log_fn: Callable[..., None], step: Any) -> None:
+    if isinstance(win_info, dict) and win_info.get("elevated") and not is_running_as_admin():
+        log_fn(
+            f"⚠ 目标窗口「{win_info.get('title') or win_info.get('process') or '窗口'}」正以管理员权限运行（UIPI 隔离），"
+            "当前 Runfold 为普通权限，模拟键鼠输入可能被 Windows 静默拦截；建议以管理员身份启动 Runfold",
+            "warn",
+            step.id,
+            step.name,
+        )
 
 
 @step_registry.register("file_search")
@@ -29,10 +40,62 @@ def handle_file_search(executor: Any, step: Any, p: dict[str, Any], raw_params: 
 
 @step_registry.register("app_launch")
 def handle_app_launch(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], **_: Any) -> Any:
-    pid = ctx.window.launch(str(p.get("target", "")), str(p.get("args", "")))
-    if p.get("wait_ms"):
+    launch_res = ctx.window.launch(
+        str(p.get("target", "")),
+        str(p.get("args", "")),
+        use_shell=bool(p.get("use_shell", False)),
+        cwd=str(p.get("cwd", "") or ""),
+        wait_exit=bool(p.get("wait_exit", False)),
+        timeout_sec=float(p.get("timeout_sec", 30.0) or 30.0),
+    )
+    if p.get("wait_ms") and not p.get("wait_exit"):
         ctx.sleep(int(p["wait_ms"]) / 1000.0)
-    return {"pid": pid}
+    out = launch_res if isinstance(launch_res, dict) else {"pid": launch_res}
+    if p.get("save_to"):
+        ctx.vars[str(p["save_to"])] = out
+    return out
+
+
+@step_registry.register("file_ops")
+def handle_file_ops(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], **_: Any) -> Any:
+    res = ctx.files.op(
+        str(p.get("op") or "read_text"),
+        path=str(p.get("path") or ""),
+        target_path=str(p.get("target_path") or ""),
+        content=p.get("content", ""),
+        encoding=str(p.get("encoding") or "utf-8"),
+        parse_format=str(p.get("parse_format") or "raw"),
+        append=bool(p.get("append", False)),
+        pattern=str(p.get("pattern") or "*"),
+        timeout_sec=float(p.get("timeout_sec", 30.0) or 30.0),
+        sheet=str(p.get("sheet") or ""),
+        header_row=bool(p.get("header_row", True)),
+    )
+    if p.get("save_to"):
+        ctx.vars[str(p["save_to"])] = res
+    return res
+
+
+@step_registry.register("window_control")
+def handle_window_control(executor: Any, step: Any, p: dict[str, Any], raw_params: dict[str, Any], ctx: Any, settings: Any, handle: Any, log_fn: Callable[..., None], **_: Any) -> Any:
+    action = str(p.get("action") or "file_dialog").strip().lower()
+    if action == "file_dialog":
+        res = ctx.window.fill_file_dialog(
+            file_path=str(p.get("file_path") or ""),
+            dialog_title=str(p.get("title_pattern") or ""),
+            timeout_sec=float(p.get("timeout_sec", 10.0) or 10.0),
+        )
+    else:
+        res = ctx.window.control(
+            action=action,
+            title_pattern=str(p.get("title_pattern") or ""),
+            process_pattern=str(p.get("process_pattern") or ""),
+            timeout_sec=float(p.get("timeout_sec", 5.0) or 5.0),
+            force_kill=bool(p.get("force_kill", False)),
+        )
+    if p.get("save_to"):
+        ctx.vars[str(p["save_to"])] = res
+    return res
 
 
 @step_registry.register("window_activate")
@@ -50,6 +113,7 @@ def handle_window_activate(executor: Any, step: Any, p: dict[str, Any], raw_para
     )
     if win_res and win_res.get("title"):
         ctx._last_window_title = str(p.get("title_pattern") or win_res["title"])
+    _warn_if_uipi_blocked(win_res, log_fn, step)
     return win_res
 
 
@@ -81,6 +145,9 @@ def handle_uia_click(executor: Any, step: Any, p: dict[str, Any], raw_params: di
         index=int(p.get("index", 0)),
         timeout_sec=float(p.get("timeout_sec", 5.0)),
         use_invoke=bool(p.get("use_invoke", False)),
+        silent=bool(p.get("silent", False)),
+        fallback_foreground=bool(p.get("fallback_foreground", True)),
+        toggle_state=str(p.get("toggle_state", "click") or "click"),
         button=str(p.get("button", "left")),
         clicks=int(p.get("clicks", 1)),
         input_engine=ctx._input_engine,
@@ -106,6 +173,8 @@ def handle_uia_set_text(executor: Any, step: Any, p: dict[str, Any], raw_params:
         method=str(p.get("method", "auto")),
         clear_before=bool(p.get("clear_before", True)),
         press_enter=bool(p.get("press_enter", False)),
+        silent=bool(p.get("silent", False)),
+        fallback_foreground=bool(p.get("fallback_foreground", True)),
         input_engine=ctx._input_engine,
     )
 

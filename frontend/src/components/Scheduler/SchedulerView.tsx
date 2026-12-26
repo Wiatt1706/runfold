@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Empty, Operations, OpsDialog, Pager, Refresh, SearchBox, useConfirmation } from '../Operations'
-import { ArrowDown, ArrowUp, ArrowUpDown, CalendarClock, CalendarDays, Clock3, History, Pause, Pencil, Play, Plus, Timer, Trash2 } from 'lucide-react'
+import { AppWindow, ArrowDown, ArrowUp, ArrowUpDown, CalendarClock, CalendarDays, Clock3, FolderSearch, History, Pause, Pencil, Play, Plus, Timer, Trash2 } from 'lucide-react'
 import { api, type ScheduleOccurrence } from '../../api/client'
 import { t } from '../../locale'
 import type { Schedule, Workflow, WorkflowVersionRef } from '../../types'
@@ -24,6 +24,8 @@ const modes = {
   cron: t('周期计划', 'Recurring'),
   interval: t('固定间隔', 'Interval'),
   once: t('单次执行', 'Once'),
+  file_watch: t('目录新文件', 'File watch'),
+  window_watch: t('窗口弹出', 'Window watch'),
 }
 const filters = {
   all: t('全部', 'All'),
@@ -32,7 +34,7 @@ const filters = {
   inactive: t('无下次运行', 'No upcoming run'),
 }
 const days = [t('一','Mo'), t('二','Tu'), t('三','We'), t('四','Th'), t('五','Fr'), t('六','Sa'), t('日','Su')]
-const modeIcons = { interval: Timer, cron: CalendarDays, once: Clock3 }
+const modeIcons = { interval: Timer, cron: CalendarDays, once: Clock3, file_watch: FolderSearch, window_watch: AppWindow }
 const historyLabel = t('触发记录', 'Trigger history')
 const followDraft = t('跟随草稿', 'Follow draft')
 
@@ -64,10 +66,24 @@ const orderLabels = {
 }
 type Order = keyof typeof orderLabels
 
+function isEventTrigger(type: Schedule['trigger_type']) {
+  return type === 'file_watch' || type === 'window_watch'
+}
 function status(s: Schedule) {
-  return !s.enabled ? 'paused' : s.next_run_at ? 'active' : 'inactive'
+  if (!s.enabled) return 'paused'
+  if (isEventTrigger(s.trigger_type)) return 'active'
+  return s.next_run_at ? 'active' : 'inactive'
 }
 function rule(s: Schedule) {
+  if (s.trigger_type === 'file_watch') {
+    const cfg = s.event_config || {}
+    return `${cfg.pattern || '*'} @ ${cfg.directory || '—'}`
+  }
+  if (s.trigger_type === 'window_watch') {
+    const cfg = s.event_config || {}
+    const parts = [cfg.title_pattern, cfg.process_pattern].filter(Boolean)
+    return parts.join(' · ') || t('未配置窗口规则', 'No window pattern')
+  }
   if (s.trigger_type === 'interval') return t('每 ', 'Every ') + s.interval_seconds + ' s'
   if (s.trigger_type === 'once') return s.run_at?.replace('T', ' ')
   const pattern = weekly(s.cron_expr || '')
@@ -193,8 +209,13 @@ export function SchedulerView({ schedules, workflows, onRefresh, onNotify }: Pro
                 <small>{modes[s.trigger_type]}{s.timezone && ' · ' + s.timezone}{s.prevent_overlap && t(' · 防重叠',' · Skip overlaps')}{s.max_retries > 0 && t(` · 重试 ${s.max_retries} 次`, ` · ${s.max_retries} retries`)}{s.catch_up_missed && t(' · 错过补跑',' · Catch up missed')}</small>
               </div>
               <div className="schedule-next">
-                {s.enabled && s.next_run_at ? <strong className="next-run" title={filters.active}><span className="next-label">{t('下次执行 ','Next run ')}</span>{s.next_run_at}</strong> :
-                  <span className={'badge ' + (s.enabled ? 'warn' : '')}>{filters[status(s)]}</span>}
+                {s.enabled && isEventTrigger(s.trigger_type) ? (
+                  <span className="badge ok">{t('实时监听中', 'Watching live')}</span>
+                ) : s.enabled && s.next_run_at ? (
+                  <strong className="next-run" title={filters.active}><span className="next-label">{t('下次执行 ','Next run ')}</span>{s.next_run_at}</strong>
+                ) : (
+                  <span className={'badge ' + (s.enabled ? 'warn' : '')}>{filters[status(s)]}</span>
+                )}
                 {s.last_run_at && <small className="compact-last">{t('上次 ', 'Last ')}{s.last_run_at}</small>}
               </div>
               <div className="schedule-last">{s.last_run_at || '—'}</div>
@@ -366,6 +387,7 @@ function ScheduleForm({
   const [interval, setIntervalValue] = useState(value?.interval_seconds ?? 5)
   const [unit, setUnit] = useState(value?.interval_seconds ? 1 : 60)
   const [once, setOnce] = useState(value?.run_at?.replace(' ', 'T') || '')
+  const [eventCfg, setEventCfg] = useState<Record<string, any>>(value?.event_config || {})
   const [overlap, setOverlap] = useState(value?.prevent_overlap ?? true)
   const [timezone, setTimezone] = useState(value?.timezone || '')
   const [retries, setRetries] = useState(value?.max_retries ?? 0)
@@ -398,7 +420,12 @@ function ScheduleForm({
     }
   }, [cron, mode, timezone])
   const pattern = weekly(cron)
-  const ready = mode !== 'cron' || (preview?.valid && preview.expr === cron)
+  const eventReady = mode === 'file_watch'
+    ? !!(String(eventCfg.directory || '').trim())
+    : mode === 'window_watch'
+    ? !!(String(eventCfg.title_pattern || '').trim() || String(eventCfg.process_pattern || '').trim())
+    : true
+  const ready = (mode !== 'cron' || (preview?.valid && preview.expr === cron)) && eventReady
   return (
     <OpsDialog title={value ? t('编辑计划','Edit schedule') : t('新建计划','New schedule')}
       icon={CalendarClock} close={close} busy={busy} variant="schedule-form">
@@ -424,11 +451,16 @@ function ScheduleForm({
           variables,
           prevent_overlap: overlap,
           max_retries: Math.max(0, Math.min(5, Math.floor(retries || 0))),
-          timezone: timezone.trim(),
-          catch_up_missed: catchUp,
+          timezone: isEventTrigger(mode) ? '' : timezone.trim(),
+          catch_up_missed: isEventTrigger(mode) ? false : catchUp,
           cron_expr: mode === 'cron' ? cron.trim() : null,
           interval_seconds: mode === 'interval' ? interval * unit : null,
           run_at: mode === 'once' ? once : null,
+          event_config: isEventTrigger(mode) ? {
+            ...eventCfg,
+            ...(mode === 'file_watch' ? { pattern: String(eventCfg.pattern || '*').trim() || '*', cooldown_sec: Number(eventCfg.cooldown_sec || 3) } : {}),
+            ...(mode === 'window_watch' ? { cooldown_sec: Number(eventCfg.cooldown_sec || 5) } : {}),
+          } : {},
         })
       }}
     >
@@ -540,6 +572,63 @@ function ScheduleForm({
           {t('执行时间', 'Run at')}
           <input type="datetime-local" required step="1" value={once} onChange={(e) => setOnce(e.target.value)} />
         </label>
+      ) : mode === 'file_watch' ? (
+        <div className="stack">
+          <label className="field">
+            {t('监听目录绝对路径', 'Directory absolute path')}
+            <input required placeholder="D:\\Downloads" value={eventCfg.directory ?? ''}
+              onChange={(e) => setEventCfg({ ...eventCfg, directory: e.target.value })} />
+          </label>
+          <div className="two">
+            <label className="field">
+              {t('文件名通配符（自动过滤临时下载文件）', 'Filename glob (temp files ignored)')}
+              <input placeholder="*.xlsx" value={eventCfg.pattern ?? '*'}
+                onChange={(e) => setEventCfg({ ...eventCfg, pattern: e.target.value })} />
+            </label>
+            <label className="field">
+              {t('触发冷却时间（秒，1–3600）', 'Cooldown seconds (1–3600)')}
+              <input type="number" min={1} max={3600} value={eventCfg.cooldown_sec ?? 3}
+                onChange={(e) => setEventCfg({ ...eventCfg, cooldown_sec: Number(e.target.value) || 3 })} />
+            </label>
+          </div>
+          <label className="field">
+            {t('额外写入变量名（可选，默认已注入 trigger_file / trigger_filename / trigger_dir）', 'Custom variable name (optional)')}
+            <input placeholder="new_file_path" value={eventCfg.var_name ?? ''}
+              onChange={(e) => setEventCfg({ ...eventCfg, var_name: e.target.value })} />
+          </label>
+        </div>
+      ) : mode === 'window_watch' ? (
+        <div className="stack">
+          <div className="two">
+            <label className="field">
+              {t('窗口标题关键字 / 正则', 'Window title pattern / regex')}
+              <input placeholder={t('例如：保存|错误提示', 'e.g. Save|Error')} value={eventCfg.title_pattern ?? ''}
+                onChange={(e) => setEventCfg({ ...eventCfg, title_pattern: e.target.value })} />
+            </label>
+            <label className="field">
+              {t('进程名（可选）', 'Process name (optional)')}
+              <input placeholder="notepad.exe" value={eventCfg.process_pattern ?? ''}
+                onChange={(e) => setEventCfg({ ...eventCfg, process_pattern: e.target.value })} />
+            </label>
+          </div>
+          <div className="two">
+            <label className="field">
+              {t('触发冷却时间（秒，2–3600）', 'Cooldown seconds (2–3600)')}
+              <input type="number" min={2} max={3600} value={eventCfg.cooldown_sec ?? 5}
+                onChange={(e) => setEventCfg({ ...eventCfg, cooldown_sec: Number(e.target.value) || 5 })} />
+            </label>
+            <label className="field">
+              {t('额外写入变量名（可选，默认注入 trigger_window_title 等）', 'Custom variable name (optional)')}
+              <input placeholder="popup_title" value={eventCfg.var_name ?? ''}
+                onChange={(e) => setEventCfg({ ...eventCfg, var_name: e.target.value })} />
+            </label>
+          </div>
+          <label className="tools">
+            <input type="checkbox" checked={!!eventCfg.fire_if_present}
+              onChange={(e) => setEventCfg({ ...eventCfg, fire_if_present: e.target.checked })} />
+            {t('启用时若目标窗口已打开也立即触发一次', 'Fire once on enable if window is already open')}
+          </label>
+        </div>
       ) : (
         <div className="two">
           <label className="field">
@@ -557,10 +646,12 @@ function ScheduleForm({
           </label>
         </div>
       )}
-      <label className="field">
-        {t('时区（可选，IANA 名称，例如 Asia/Shanghai）', 'Timezone (optional IANA name, e.g. Asia/Shanghai)')}
-        <input value={timezone} placeholder="Asia/Shanghai" onChange={(e) => setTimezone(e.target.value)} />
-      </label>
+      {!isEventTrigger(mode) && (
+        <label className="field">
+          {t('时区（可选，IANA 名称，例如 Asia/Shanghai）', 'Timezone (optional IANA name, e.g. Asia/Shanghai)')}
+          <input value={timezone} placeholder="Asia/Shanghai" onChange={(e) => setTimezone(e.target.value)} />
+        </label>
+      )}
       <div className="two">
         <label className="tools">
           <input type="checkbox" checked={overlap} onChange={(e) => setOverlap(e.target.checked)} />
@@ -572,10 +663,12 @@ function ScheduleForm({
             onChange={(e) => setRetries(Math.max(0, Math.min(5, Number(e.target.value) || 0)))} />
         </label>
       </div>
-      <label className="tools">
-        <input type="checkbox" checked={catchUp} onChange={(e) => setCatchUp(e.target.checked)} />
-        {t('启动时若错过最近一次计划，自动补跑一次（最多 24 小时内）', 'Catch up the latest missed run once after startup (within 24 hours)')}
-      </label>
+      {!isEventTrigger(mode) && (
+        <label className="tools">
+          <input type="checkbox" checked={catchUp} onChange={(e) => setCatchUp(e.target.checked)} />
+          {t('启动时若错过最近一次计划，自动补跑一次（最多 24 小时内）', 'Catch up the latest missed run once after startup (within 24 hours)')}
+        </label>
+      )}
       <details>
         <summary>{t('运行变量', 'Run variables')} · JSON</summary>
         <textarea className="wide font-mono" rows={5} value={vars} onChange={(e) => setVars(e.target.value)} />

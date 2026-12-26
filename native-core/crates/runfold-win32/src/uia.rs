@@ -9,6 +9,8 @@ pub struct ControlTarget<'a> {
     pub control_name: &'a str,
     pub automation_id: &'a str,
     pub control_type: &'a str,
+    pub class_name: &'a str,
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +108,7 @@ mod imp {
     use crate::window::{activate_hwnd, find_window};
     use crate::{ComScope, NativeError, Result};
     use std::collections::{HashSet, VecDeque};
-    use windows::core::BSTR;
+    use windows::core::{BSTR, VARIANT};
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -114,9 +116,9 @@ mod imp {
         CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
         IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-        TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-        UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
-        UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId,
+        TreeScope_Descendants, TreeScope_Element, UIA_AutomationIdPropertyId,
+        UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+        UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId,
         UIA_IsLegacyIAccessiblePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId, UIA_IsScrollPatternAvailablePropertyId,
         UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
@@ -295,6 +297,213 @@ mod imp {
         Ok(out)
     }
 
+    fn build_uia_info(el: &IUIAutomationElement, id: usize) -> UiaElement {
+        // SAFETY: Reading cached UIA properties requested via `create_automation_and_cache`.
+        unsafe {
+            let rect = el.CachedBoundingRectangle().unwrap_or_default();
+            let w = (rect.right - rect.left).max(0);
+            let h = (rect.bottom - rect.top).max(0);
+            let name = el.CachedName().map(|s| s.to_string()).unwrap_or_default();
+            let aid = el
+                .CachedAutomationId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let cls = el
+                .CachedClassName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let ctype_id = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+            let ctype = control_type_name(ctype_id).to_string();
+            let is_password = cached_bool_prop(el, UIA_IsPasswordPropertyId);
+            let supports_scroll = cached_bool_prop(el, UIA_IsScrollPatternAvailablePropertyId);
+            let silent_ok = cached_bool_prop(el, UIA_IsInvokePatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsTogglePatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsSelectionItemPatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsValuePatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsLegacyIAccessiblePatternAvailablePropertyId);
+            UiaElement {
+                id,
+                name: name.trim().chars().take(120).collect(),
+                control_type: ctype.clone(),
+                automation_id: aid.trim().chars().take(120).collect(),
+                class_name: cls.trim().chars().take(80).collect(),
+                cx: rect.left + w / 2,
+                cy: rect.top + h / 2,
+                editable: matches!(
+                    ctype.as_str(),
+                    "EditControl" | "DocumentControl" | "ComboBoxControl"
+                ),
+                is_password,
+                supports_silent: silent_ok,
+                supports_scroll,
+            }
+        }
+    }
+
+    fn is_element_actionable(el: &IUIAutomationElement) -> bool {
+        // SAFETY: Reading cached enabled/offscreen/bounding-rect properties from a live element.
+        unsafe {
+            let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+            let offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+            if !enabled || offscreen {
+                return false;
+            }
+            if let Ok(rect) = el.CachedBoundingRectangle() {
+                rect.right > rect.left && rect.bottom > rect.top
+            } else {
+                false
+            }
+        }
+    }
+
+    fn find_matching_control(
+        hwnd_val: isize,
+        target: ControlTarget<'_>,
+        require_actionable: bool,
+    ) -> Result<(IUIAutomationElement, UiaElement)> {
+        let _com = ComScope::init()?;
+        let (uia, req) = create_automation_and_cache()?;
+        // SAFETY: `hwnd_val` is a live top-level HWND resolved by `find_window`.
+        let root = unsafe { uia.ElementFromHandleBuildCache(HWND(hwnd_val as *mut _), &req) }
+            .map_err(|e| {
+                NativeError::NotFound(format!("ElementFromHandleBuildCache failed: {e}"))
+            })?;
+
+        // Fast COM path when an exact AutomationId is supplied: delegate tree scan to Windows UIA.
+        if !target.automation_id.is_empty() {
+            let cond_val = VARIANT::from(BSTR::from(target.automation_id));
+            // SAFETY: Creating a standard AutomationId property condition and querying descendants with cache.
+            if let Ok(cond) =
+                unsafe { uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &cond_val) }
+            {
+                if let Ok(arr) =
+                    unsafe { root.FindAllBuildCache(TreeScope_Descendants, &cond, &req) }
+                {
+                    let len = unsafe { arr.Length() }.unwrap_or(0);
+                    let mut match_idx = 0usize;
+                    for i in 0..len {
+                        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+                            continue;
+                        };
+                        let info = build_uia_info(&el, match_idx + 1);
+                        if matches_target(&info, target) {
+                            if match_idx == target.index {
+                                if require_actionable && !is_element_actionable(&el) {
+                                    return Err(NativeError::NotFound(format!(
+                                        "UIA control matched index {} but is disabled or offscreen (id='{}')",
+                                        target.index, target.automation_id
+                                    )));
+                                }
+                                return Ok((el, info));
+                            }
+                            match_idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deep cached BFS fallback: no `is_interactive_control_type` restriction so Text/Group/Custom match.
+        const MAX_DEPTH: usize = 18;
+        const MAX_NODES: usize = 5000;
+        let walker = unsafe { uia.ControlViewWalker() }
+            .map_err(|e| NativeError::Win32(format!("ControlViewWalker failed: {e}")))?;
+        let mut queue = VecDeque::new();
+        queue.push_back((root, 0usize));
+        let mut visited = 0usize;
+        let mut match_idx = 0usize;
+
+        while let Some((curr, depth)) = queue.pop_front() {
+            visited += 1;
+            if visited > MAX_NODES {
+                break;
+            }
+            if depth > 0 {
+                let info = build_uia_info(&curr, match_idx + 1);
+                if matches_target(&info, target) {
+                    if match_idx == target.index {
+                        if require_actionable && !is_element_actionable(&curr) {
+                            return Err(NativeError::NotFound(format!(
+                                "UIA control matched index {} but is disabled or offscreen (name='{}', id='{}', type='{}')",
+                                target.index, target.control_name, target.automation_id, target.control_type
+                            )));
+                        }
+                        return Ok((curr, info));
+                    }
+                    match_idx += 1;
+                }
+            }
+            if depth < MAX_DEPTH {
+                if let Ok(mut child) = unsafe { walker.GetFirstChildElementBuildCache(&curr, &req) }
+                {
+                    loop {
+                        queue.push_back((child.clone(), depth + 1));
+                        match unsafe { walker.GetNextSiblingElementBuildCache(&child, &req) } {
+                            Ok(next) => child = next,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(NativeError::NotFound(format!(
+            "UIA control not found (name='{}', id='{}', type='{}', class='{}', index={})",
+            target.control_name,
+            target.automation_id,
+            target.control_type,
+            target.class_name,
+            target.index
+        )))
+    }
+
+    pub fn probe_control_exists(target: ControlTarget<'_>) -> bool {
+        if target.control_name.is_empty()
+            && target.automation_id.is_empty()
+            && target.control_type.is_empty()
+            && target.class_name.is_empty()
+        {
+            return false;
+        }
+        let Some(win) = find_window(target.window_title, target.process_name, None, false) else {
+            return false;
+        };
+        find_matching_control(win.hwnd, target, true).is_ok()
+    }
+
+    pub fn get_control_text(target: ControlTarget<'_>) -> Result<String> {
+        let win = find_window(target.window_title, target.process_name, None, false).ok_or_else(
+            || NativeError::NotFound(format!("Window not found: '{}'", target.window_title)),
+        )?;
+        let (el, info) = find_matching_control(win.hwnd, target, false)?;
+        // SAFETY: Querying ValuePattern, LegacyIAccessiblePattern, then cached Name on a live UIA element.
+        unsafe {
+            if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            {
+                if let Ok(val) = vp.CurrentValue() {
+                    return Ok(val.to_string());
+                }
+            }
+            if let Ok(leg) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            ) {
+                if let Ok(val) = leg.CurrentValue() {
+                    let s = val.to_string();
+                    if !s.is_empty() {
+                        return Ok(s);
+                    }
+                }
+            }
+            if let Ok(name) = el.CachedName() {
+                let s = name.to_string();
+                if !s.is_empty() {
+                    return Ok(s);
+                }
+            }
+        }
+        Ok(info.name)
+    }
+
     pub fn snapshot_actionable_controls(
         hwnd_val: isize,
         max_depth: usize,
@@ -344,29 +553,6 @@ mod imp {
             }
         }
         Ok(())
-    }
-
-    fn matches_target(
-        info: &UiaElement,
-        control_name: &str,
-        automation_id: &str,
-        control_type: &str,
-    ) -> bool {
-        if !automation_id.is_empty() && info.automation_id != automation_id {
-            return false;
-        }
-        if !control_type.is_empty() && !info.control_type.eq_ignore_ascii_case(control_type) {
-            return false;
-        }
-        if !control_name.is_empty()
-            && !info
-                .name
-                .to_lowercase()
-                .contains(&control_name.to_lowercase())
-        {
-            return false;
-        }
-        true
     }
 
     fn try_silent_pattern_click(el: &IUIAutomationElement) -> bool {
@@ -551,10 +737,31 @@ mod imp {
         Ok(true)
     }
 
+    fn try_silent_toggle_state(el: &IUIAutomationElement, toggle_state: &str) -> Option<bool> {
+        let want = match toggle_state.trim().to_ascii_lowercase().as_str() {
+            "check" => 1i32,
+            "uncheck" => 0i32,
+            _ => return None,
+        };
+        // SAFETY: Querying `IUIAutomationTogglePattern` to idempotently read/set checkbox state.
+        unsafe {
+            let tog = el
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .ok()?;
+            if let Ok(cur) = tog.CurrentToggleState() {
+                if cur.0 == want {
+                    return Some(true);
+                }
+            }
+            Some(tog.Toggle().is_ok())
+        }
+    }
+
     pub fn click_control(
         target: ControlTarget<'_>,
         silent: bool,
         use_invoke: bool,
+        toggle_state: &str,
     ) -> Result<UiaActionResult> {
         let win = find_window(target.window_title, target.process_name, None, false).ok_or_else(
             || NativeError::NotFound(format!("Window not found: '{}'", target.window_title)),
@@ -562,23 +769,19 @@ mod imp {
         if !silent {
             let _ = activate_hwnd(win.hwnd);
         }
-        let controls = collect_cached(win.hwnd, 7, 360)?;
-        let (el, info) = controls
-            .into_iter()
-            .find(|(_, info)| {
-                matches_target(
-                    info,
-                    target.control_name,
-                    target.automation_id,
-                    target.control_type,
-                )
-            })
-            .ok_or_else(|| {
-                NativeError::NotFound(format!(
-                    "UIA control not found (name='{}', id='{}', type='{}')",
-                    target.control_name, target.automation_id, target.control_type
-                ))
-            })?;
+        let (el, info) = find_matching_control(win.hwnd, target, true)?;
+
+        if let Some(true) = try_silent_toggle_state(&el, toggle_state) {
+            return Ok(UiaActionResult {
+                name: info.name,
+                control_type: info.control_type,
+                automation_id: info.automation_id,
+                cx: info.cx,
+                cy: info.cy,
+                silent: true,
+                is_password: info.is_password,
+            });
+        }
 
         if (silent || use_invoke) && try_silent_pattern_click(&el) {
             return Ok(UiaActionResult {
@@ -660,23 +863,7 @@ mod imp {
         if !silent {
             let _ = activate_hwnd(win.hwnd);
         }
-        let controls = collect_cached(win.hwnd, 7, 360)?;
-        let (el, info) = controls
-            .into_iter()
-            .find(|(_, info)| {
-                matches_target(
-                    info,
-                    target.control_name,
-                    target.automation_id,
-                    target.control_type,
-                )
-            })
-            .ok_or_else(|| {
-                NativeError::NotFound(format!(
-                    "UIA input control not found (name='{}', id='{}')",
-                    target.control_name, target.automation_id
-                ))
-            })?;
+        let (el, info) = find_matching_control(win.hwnd, target, true)?;
 
         // SAFETY: Querying `IUIAutomationValuePattern` and setting BSTR value on non-readonly control.
         let set_ok = unsafe {
@@ -720,6 +907,213 @@ mod imp {
     use super::*;
     use crate::{NativeError, Result};
 
+    fn build_uia_info(el: &IUIAutomationElement, id: usize) -> UiaElement {
+        // SAFETY: Reading cached UIA properties requested via `create_automation_and_cache`.
+        unsafe {
+            let rect = el.CachedBoundingRectangle().unwrap_or_default();
+            let w = (rect.right - rect.left).max(0);
+            let h = (rect.bottom - rect.top).max(0);
+            let name = el.CachedName().map(|s| s.to_string()).unwrap_or_default();
+            let aid = el
+                .CachedAutomationId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let cls = el
+                .CachedClassName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let ctype_id = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+            let ctype = control_type_name(ctype_id).to_string();
+            let is_password = cached_bool_prop(el, UIA_IsPasswordPropertyId);
+            let supports_scroll = cached_bool_prop(el, UIA_IsScrollPatternAvailablePropertyId);
+            let silent_ok = cached_bool_prop(el, UIA_IsInvokePatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsTogglePatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsSelectionItemPatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsValuePatternAvailablePropertyId)
+                || cached_bool_prop(el, UIA_IsLegacyIAccessiblePatternAvailablePropertyId);
+            UiaElement {
+                id,
+                name: name.trim().chars().take(120).collect(),
+                control_type: ctype.clone(),
+                automation_id: aid.trim().chars().take(120).collect(),
+                class_name: cls.trim().chars().take(80).collect(),
+                cx: rect.left + w / 2,
+                cy: rect.top + h / 2,
+                editable: matches!(
+                    ctype.as_str(),
+                    "EditControl" | "DocumentControl" | "ComboBoxControl"
+                ),
+                is_password,
+                supports_silent: silent_ok,
+                supports_scroll,
+            }
+        }
+    }
+
+    fn is_element_actionable(el: &IUIAutomationElement) -> bool {
+        // SAFETY: Reading cached enabled/offscreen/bounding-rect properties from a live element.
+        unsafe {
+            let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+            let offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+            if !enabled || offscreen {
+                return false;
+            }
+            if let Ok(rect) = el.CachedBoundingRectangle() {
+                rect.right > rect.left && rect.bottom > rect.top
+            } else {
+                false
+            }
+        }
+    }
+
+    fn find_matching_control(
+        hwnd_val: isize,
+        target: ControlTarget<'_>,
+        require_actionable: bool,
+    ) -> Result<(IUIAutomationElement, UiaElement)> {
+        let _com = ComScope::init()?;
+        let (uia, req) = create_automation_and_cache()?;
+        // SAFETY: `hwnd_val` is a live top-level HWND resolved by `find_window`.
+        let root = unsafe { uia.ElementFromHandleBuildCache(HWND(hwnd_val as *mut _), &req) }
+            .map_err(|e| {
+                NativeError::NotFound(format!("ElementFromHandleBuildCache failed: {e}"))
+            })?;
+
+        // Fast COM path when an exact AutomationId is supplied: delegate tree scan to Windows UIA.
+        if !target.automation_id.is_empty() {
+            let cond_val = VARIANT::from(BSTR::from(target.automation_id));
+            // SAFETY: Creating a standard AutomationId property condition and querying descendants with cache.
+            if let Ok(cond) =
+                unsafe { uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &cond_val) }
+            {
+                if let Ok(arr) =
+                    unsafe { root.FindAllBuildCache(TreeScope_Descendants, &cond, &req) }
+                {
+                    let len = unsafe { arr.Length() }.unwrap_or(0);
+                    let mut match_idx = 0usize;
+                    for i in 0..len {
+                        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+                            continue;
+                        };
+                        let info = build_uia_info(&el, match_idx + 1);
+                        if matches_target(&info, target) {
+                            if match_idx == target.index {
+                                if require_actionable && !is_element_actionable(&el) {
+                                    return Err(NativeError::NotFound(format!(
+                                        "UIA control matched index {} but is disabled or offscreen (id='{}')",
+                                        target.index, target.automation_id
+                                    )));
+                                }
+                                return Ok((el, info));
+                            }
+                            match_idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deep cached BFS fallback: no `is_interactive_control_type` restriction so Text/Group/Custom match.
+        const MAX_DEPTH: usize = 18;
+        const MAX_NODES: usize = 5000;
+        let walker = unsafe { uia.ControlViewWalker() }
+            .map_err(|e| NativeError::Win32(format!("ControlViewWalker failed: {e}")))?;
+        let mut queue = VecDeque::new();
+        queue.push_back((root, 0usize));
+        let mut visited = 0usize;
+        let mut match_idx = 0usize;
+
+        while let Some((curr, depth)) = queue.pop_front() {
+            visited += 1;
+            if visited > MAX_NODES {
+                break;
+            }
+            if depth > 0 {
+                let info = build_uia_info(&curr, match_idx + 1);
+                if matches_target(&info, target) {
+                    if match_idx == target.index {
+                        if require_actionable && !is_element_actionable(&curr) {
+                            return Err(NativeError::NotFound(format!(
+                                "UIA control matched index {} but is disabled or offscreen (name='{}', id='{}', type='{}')",
+                                target.index, target.control_name, target.automation_id, target.control_type
+                            )));
+                        }
+                        return Ok((curr, info));
+                    }
+                    match_idx += 1;
+                }
+            }
+            if depth < MAX_DEPTH {
+                if let Ok(mut child) = unsafe { walker.GetFirstChildElementBuildCache(&curr, &req) }
+                {
+                    loop {
+                        queue.push_back((child.clone(), depth + 1));
+                        match unsafe { walker.GetNextSiblingElementBuildCache(&child, &req) } {
+                            Ok(next) => child = next,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(NativeError::NotFound(format!(
+            "UIA control not found (name='{}', id='{}', type='{}', class='{}', index={})",
+            target.control_name,
+            target.automation_id,
+            target.control_type,
+            target.class_name,
+            target.index
+        )))
+    }
+
+    pub fn probe_control_exists(target: ControlTarget<'_>) -> bool {
+        if target.control_name.is_empty()
+            && target.automation_id.is_empty()
+            && target.control_type.is_empty()
+            && target.class_name.is_empty()
+        {
+            return false;
+        }
+        let Some(win) = find_window(target.window_title, target.process_name, None, false) else {
+            return false;
+        };
+        find_matching_control(win.hwnd, target, true).is_ok()
+    }
+
+    pub fn get_control_text(target: ControlTarget<'_>) -> Result<String> {
+        let win = find_window(target.window_title, target.process_name, None, false).ok_or_else(
+            || NativeError::NotFound(format!("Window not found: '{}'", target.window_title)),
+        )?;
+        let (el, info) = find_matching_control(win.hwnd, target, false)?;
+        // SAFETY: Querying ValuePattern, LegacyIAccessiblePattern, then cached Name on a live UIA element.
+        unsafe {
+            if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            {
+                if let Ok(val) = vp.CurrentValue() {
+                    return Ok(val.to_string());
+                }
+            }
+            if let Ok(leg) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            ) {
+                if let Ok(val) = leg.CurrentValue() {
+                    let s = val.to_string();
+                    if !s.is_empty() {
+                        return Ok(s);
+                    }
+                }
+            }
+            if let Ok(name) = el.CachedName() {
+                let s = name.to_string();
+                if !s.is_empty() {
+                    return Ok(s);
+                }
+            }
+        }
+        Ok(info.name)
+    }
+
     pub fn snapshot_actionable_controls(
         _hwnd_val: isize,
         _max_depth: usize,
@@ -733,7 +1127,16 @@ mod imp {
         _target: ControlTarget<'_>,
         _silent: bool,
         _use_invoke: bool,
+        _toggle_state: &str,
     ) -> Result<UiaActionResult> {
+        Err(NativeError::Win32("Not running on Windows".into()))
+    }
+
+    pub fn probe_control_exists(_target: ControlTarget<'_>) -> bool {
+        false
+    }
+
+    pub fn get_control_text(_target: ControlTarget<'_>) -> Result<String> {
         Err(NativeError::Win32("Not running on Windows".into()))
     }
 
@@ -771,8 +1174,39 @@ mod imp {
 
 pub use imp::{
     background_click_point, background_scroll_window, background_send_key, click_control,
-    set_control_text, snapshot_actionable_controls,
+    get_control_text, probe_control_exists, set_control_text, snapshot_actionable_controls,
 };
+
+pub fn matches_target(info: &UiaElement, target: ControlTarget<'_>) -> bool {
+    if !target.automation_id.is_empty() && info.automation_id != target.automation_id {
+        return false;
+    }
+    if !target.control_type.is_empty()
+        && !info
+            .control_type
+            .to_ascii_lowercase()
+            .contains(&target.control_type.to_ascii_lowercase())
+    {
+        return false;
+    }
+    if !target.class_name.is_empty()
+        && !info
+            .class_name
+            .to_ascii_lowercase()
+            .contains(&target.class_name.to_ascii_lowercase())
+    {
+        return false;
+    }
+    if !target.control_name.is_empty()
+        && !info
+            .name
+            .to_lowercase()
+            .contains(&target.control_name.to_lowercase())
+    {
+        return false;
+    }
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -784,5 +1218,46 @@ mod tests {
         assert_eq!(control_type_name(50004), "EditControl");
         assert!(is_interactive_control_type("ButtonControl"));
         assert!(!is_interactive_control_type("TextControl"));
+    }
+
+    #[test]
+    fn matches_target_supports_class_and_case_insensitive_filters() {
+        let info = UiaElement {
+            id: 1,
+            name: "确定保存".into(),
+            control_type: "ButtonControl".into(),
+            automation_id: "btnSave".into(),
+            class_name: "Qt5QWindowIcon".into(),
+            cx: 100,
+            cy: 200,
+            editable: false,
+            is_password: false,
+            supports_silent: true,
+            supports_scroll: false,
+        };
+        assert!(matches_target(
+            &info,
+            ControlTarget {
+                control_name: "保存",
+                automation_id: "btnSave",
+                control_type: "button",
+                class_name: "qwindow",
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_target(
+            &info,
+            ControlTarget {
+                automation_id: "btnSave2",
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_target(
+            &info,
+            ControlTarget {
+                class_name: "Win32Edit",
+                ..Default::default()
+            }
+        ));
     }
 }

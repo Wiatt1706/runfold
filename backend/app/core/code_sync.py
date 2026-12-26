@@ -247,6 +247,19 @@ def _render_step_body_lines(s: WorkflowStep) -> list[str]:
         call_line = f"ctx.call_workflow({wf_id!r}, {vars_obj!r})"
         return [f"ctx.vars[{save_to!r}] = {call_line}" if save_to else call_line]
 
+    if t == "window_control":
+        act = str(p.get("action") or "file_dialog").strip().lower()
+        if act == "file_dialog":
+            return [
+                f"ctx.window.fill_file_dialog(file_path={p.get('file_path', '')!r}, "
+                f"dialog_title={p.get('title_pattern', '')!r}, timeout_sec={p.get('timeout_sec', 10)!r})"
+            ]
+        return [
+            f"ctx.window.control(action={act!r}, title_pattern={p.get('title_pattern', '')!r}, "
+            f"process_pattern={p.get('process_pattern', '')!r}, timeout_sec={p.get('timeout_sec', 5)!r}, "
+            f"force_kill={bool(p.get('force_kill', False))})"
+        ]
+
     if t == "loop_control":
         act = str(p.get("action") or "continue").strip().lower()
         return ["break" if act == "break" else "continue"]
@@ -349,6 +362,94 @@ def steps_to_python(steps: list[WorkflowStep], indent: int = 0, *, _numbers: dic
             lines.append(steps_to_python(s.children, indent=indent + 4, _numbers=_numbers))
             if not any(c.enabled for c in s.children):
                 lines.append(f"{pad}    pass")
+            lines.append("")
+            continue
+
+        if t == "try_catch":
+            err_var = str(p.get("error_var") or "last_error").strip() or "last_error"
+            lines.append(f"{pad}try:")
+            if s.children:
+                lines.append(steps_to_python(s.children, indent=indent + 4, _numbers=_numbers))
+            if not any(c.enabled for c in s.children):
+                lines.append(f"{pad}    pass")
+            lines.append(f"{pad}except Exception as _af_err:")
+            lines.append(f"{pad}    ctx.vars[{err_var!r}] = {{'message': str(_af_err), 'type': type(_af_err).__name__}}")
+            if s.else_children:
+                lines.append(steps_to_python(s.else_children, indent=indent + 4, _numbers=_numbers))
+            if p.get("rethrow"):
+                lines.append(f"{pad}    raise")
+            lines.append("")
+            continue
+
+        if t == "wait_any":
+            specs = []
+            for child in s.children:
+                if not child.enabled:
+                    specs.append(None)
+                    continue
+                target = child
+                if child.type == "step_group":
+                    target = next((c for c in (child.children or []) if c.enabled), None)
+                if target is None:
+                    specs.append(None)
+                    continue
+                tp = target.params or {}
+                tt = target.type
+                if tt == "condition_if":
+                    specs.append({"kind": "condition", "name": child.name, **tp})
+                elif tt.startswith("web_") and tp.get("selector"):
+                    specs.append({"kind": "web", "name": child.name, "selector": tp["selector"], "match_mode": tp.get("state") or "visible"})
+                elif tt.startswith("uia_") and any((tp.get("control_name"), tp.get("automation_id"), tp.get("control_type"))):
+                    specs.append({"kind": "uia", "name": child.name, "window_title": tp.get("window_title", ""), "process_name": tp.get("process_name", ""), "control_name": tp.get("control_name", ""), "automation_id": tp.get("automation_id", ""), "control_type": tp.get("control_type", "")})
+                elif tt == "ocr_click" and tp.get("query"):
+                    specs.append({"kind": "ocr", "name": child.name, "query": tp["query"], "region": tp.get("region"), "window_title": tp.get("window_title", ""), "exact": bool(tp.get("exact", False))})
+                elif tt in ("image_click", "image_wait") and tp.get("template"):
+                    specs.append({"kind": "image", "name": child.name, "template": tp["template"], "confidence": float(tp.get("confidence", 0.82) or 0.82), "region": tp.get("region"), "window_title": tp.get("window_title", "")})
+                elif tt in ("window_activate", "window_wait") and (tp.get("title_pattern") or tp.get("process_pattern")):
+                    specs.append({"kind": "window", "name": child.name, "title_pattern": tp.get("title_pattern", ""), "process_pattern": tp.get("process_pattern", ""), "state": tp.get("state", "appear")})
+                else:
+                    specs.append(None)
+            lines.append(
+                f"{pad}match ctx.wait_any({specs!r}, "
+                f"timeout_sec={float(p.get('timeout_sec', 15) or 15)!r}, "
+                f"poll_ms={int(p.get('poll_ms', 250) or 250)!r}, "
+                f"on_timeout={str(p.get('on_timeout') or 'fail')!r}, "
+                f"save_to={str(p.get('save_to') or 'race_winner')!r}):"
+            )
+            for number, child in enumerate(s.children, 1):
+                lines.append(f"{pad}    case {number}:")
+                lines.append(steps_to_python([child], indent=indent + 8, _numbers=_numbers))
+                if not child.enabled:
+                    lines.append(f"{pad}        pass")
+            if not s.children:
+                lines.append(f"{pad}    case _: pass")
+            lines.append("")
+            continue
+
+        if t == "switch_case":
+            val_expr = p.get("value", "")
+            op = str(p.get("op") or "equals").strip() or "equals"
+            save_to = str(p.get("save_to") or "matched_case").strip()
+            cases_list = [
+                (str((c.params or {}).get("case_value", "")) if c.enabled else None)
+                for c in s.children
+            ]
+            lines.append(
+                f"{pad}match ctx.switch_case({val_expr!r}, {cases_list!r}, "
+                f"op={op!r}, save_to={save_to!r}):"
+            )
+            for number, child in enumerate(s.children, 1):
+                lines.append(f"{pad}    case {number}:")
+                lines.append(steps_to_python([child], indent=indent + 8, _numbers=_numbers))
+                if not child.enabled:
+                    lines.append(f"{pad}        pass")
+            if s.else_children:
+                lines.append(f"{pad}    case _:")
+                lines.append(steps_to_python(s.else_children, indent=indent + 8, _numbers=_numbers))
+                if not any(c.enabled for c in s.else_children):
+                    lines.append(f"{pad}        pass")
+            elif not s.children:
+                lines.append(f"{pad}    case _: pass")
             lines.append("")
             continue
 
@@ -765,6 +866,24 @@ def _parse_ctx_call(call: ast.Call, save_to: Optional[str] = None) -> Optional[t
         lvl = str(_arg_val(pos, kw, 1, "level", "info") or "info")
         return "log_message", f"日志「{msg[:18]}」", {"message": msg, "level": lvl}
 
+    if chain == ["ctx", "window", "fill_file_dialog"]:
+        fp = str(_arg_val(pos, kw, 0, "file_path", "") or "")
+        dt = str(_arg_val(pos, kw, 1, "dialog_title", "") or "")
+        ts = float(_arg_val(pos, kw, 2, "timeout_sec", 10) or 10)
+        return "window_control", f"填写文件框「{fp[:20]}」", {
+            "action": "file_dialog", "file_path": fp, "title_pattern": dt, "process_pattern": "", "timeout_sec": ts, "force_kill": False,
+        }
+
+    if chain == ["ctx", "window", "control"]:
+        act = str(_arg_val(pos, kw, 0, "action", "close") or "close")
+        tp = str(_arg_val(pos, kw, 1, "title_pattern", "") or "")
+        pp = str(_arg_val(pos, kw, 2, "process_pattern", "") or "")
+        ts = float(_arg_val(pos, kw, 3, "timeout_sec", 5) or 5)
+        fk = bool(_arg_val(pos, kw, 4, "force_kill", False))
+        return "window_control", f"窗口控制 ({act})", {
+            "action": act, "file_path": "", "title_pattern": tp, "process_pattern": pp, "timeout_sec": ts, "force_kill": fk,
+        }
+
     if chain == ["ctx", "call_workflow"]:
         wf_id = str(_arg_val(pos, kw, 0, "workflow_id", "") or "")
         v = _arg_val(pos, kw, 1, "variables", {})
@@ -1117,6 +1236,136 @@ def _parse_block(
                           "save_to": _arg_val(pos, kw, 3, "save_to", "entry")}
                 steps.append(_merge_with_existing(existing_by_id, sid, "random_choice", hname, "随机入口",
                                                   params, bp, children=entries))
+                prev_end = stmt_end
+                continue
+
+        if (isinstance(stmt, ast.Match) and isinstance(stmt.subject, ast.Call)
+                and _attr_chain(stmt.subject.func) == ["ctx", "wait_any"]):
+            pos, kw = _extract_call_args(stmt.subject)
+            specs = _arg_val(pos, kw, 0, "candidates")
+            numbered = isinstance(specs, list) and len(specs) == len(stmt.cases) and all(
+                not c.guard and isinstance(c.pattern, ast.MatchValue) and _lit(c.pattern.value) == (True, i)
+                for i, c in enumerate(stmt.cases, 1)
+            )
+            empty = (specs == [] and len(stmt.cases) == 1 and not stmt.cases[0].guard
+                     and isinstance(stmt.cases[0].pattern, ast.MatchAs)
+                     and all(isinstance(s, ast.Pass) for s in stmt.cases[0].body))
+            if (numbered or empty) and len(kw) == len(stmt.subject.keywords) and all(ok for ok, _ in [*pos, *kw.values()]):
+                flush_raw_py()
+                entries = []
+                for case in stmt.cases:
+                    children = _parse_block(case.body, code, lines, existing_by_id, case.pattern.lineno,
+                                            case.body[-1].end_lineno + 1, indent_col + 8)
+                    if len(children) == 1:
+                        entries.append(children[0])
+                    elif children:
+                        entries.append(WorkflowStep(type="step_group", name="步骤组", children=children))
+                params = {
+                    "timeout_sec": float(_arg_val(pos, kw, 1, "timeout_sec", 15) or 15),
+                    "poll_ms": int(_arg_val(pos, kw, 2, "poll_ms", 250) or 250),
+                    "on_timeout": str(_arg_val(pos, kw, 3, "on_timeout", "fail") or "fail"),
+                    "save_to": str(_arg_val(pos, kw, 4, "save_to", "race_winner") or "race_winner"),
+                }
+                steps.append(_merge_with_existing(existing_by_id, sid, "wait_any", hname, "多画面竞态等待",
+                                                  params, bp, children=entries))
+                prev_end = stmt_end
+                continue
+
+        if (isinstance(stmt, ast.Match) and isinstance(stmt.subject, ast.Call)
+                and _attr_chain(stmt.subject.func) == ["ctx", "switch_case"]):
+            pos, kw = _extract_call_args(stmt.subject)
+            val_lit = _arg_val(pos, kw, 0, "value", "")
+            cases_lit = _arg_val(pos, kw, 1, "cases")
+            has_default = (
+                bool(stmt.cases)
+                and not stmt.cases[-1].guard
+                and isinstance(stmt.cases[-1].pattern, ast.MatchAs)
+                and stmt.cases[-1].pattern.pattern is None
+            )
+            num_cases = stmt.cases[:-1] if has_default else stmt.cases
+            numbered = isinstance(cases_lit, list) and len(cases_lit) == len(num_cases) and all(
+                not c.guard and isinstance(c.pattern, ast.MatchValue) and _lit(c.pattern.value) == (True, i)
+                for i, c in enumerate(num_cases, 1)
+            )
+            empty_default_only = (
+                cases_lit == [] and len(stmt.cases) == 1 and has_default
+                and all(isinstance(s, ast.Pass) for s in stmt.cases[0].body)
+            )
+            if (numbered or empty_default_only) and len(kw) == len(stmt.subject.keywords) and all(ok for ok, _ in [*pos, *kw.values()]):
+                flush_raw_py()
+                entries = []
+                for idx, case in enumerate(num_cases):
+                    children = _parse_block(case.body, code, lines, existing_by_id, case.pattern.lineno,
+                                            case.body[-1].end_lineno + 1, indent_col + 8)
+                    case_val = cases_lit[idx]
+                    if len(children) == 1:
+                        child = children[0]
+                    elif children:
+                        child = WorkflowStep(type="step_group", name="步骤组", children=children)
+                    else:
+                        continue
+                    if case_val is not None:
+                        child.params = {**(child.params or {}), "case_value": str(case_val)}
+                    entries.append(child)
+                else_children: list[WorkflowStep] = []
+                if has_default and not empty_default_only:
+                    def_case = stmt.cases[-1]
+                    if not all(isinstance(s, ast.Pass) for s in def_case.body):
+                        else_children = _parse_block(
+                            def_case.body, code, lines, existing_by_id, def_case.pattern.lineno,
+                            def_case.body[-1].end_lineno + 1, indent_col + 8,
+                        )
+                params = {
+                    "value": str(val_lit if val_lit is not None else ""),
+                    "op": str(_arg_val(pos, kw, 2, "op", "equals") or "equals"),
+                    "save_to": str(_arg_val(pos, kw, 3, "save_to", "matched_case") or "matched_case"),
+                }
+                steps.append(_merge_with_existing(existing_by_id, sid, "switch_case", hname, "多路条件分支",
+                                                  params, bp, children=entries, else_children=else_children))
+                prev_end = stmt_end
+                continue
+
+        if (isinstance(stmt, ast.Try) and len(stmt.handlers) == 1 and not stmt.orelse and not stmt.finalbody):
+            handler = stmt.handlers[0]
+            htype = handler.type
+            is_broad_exc = htype is None or (isinstance(htype, ast.Name) and htype.id == "Exception")
+            if is_broad_exc:
+                flush_raw_py()
+                try_end = (handler.lineno - 1) if handler.lineno else stmt_end
+                children = _parse_block(
+                    stmt.body, code, lines, existing_by_id,
+                    stmt.lineno, try_end + 1, indent_col + 4,
+                )
+                handler_body = list(handler.body)
+                error_var = "last_error"
+                h_start = handler.lineno
+                if handler_body and isinstance(handler_body[0], ast.Assign) and len(handler_body[0].targets) == 1:
+                    vk = _match_ctx_vars_target(handler_body[0].targets[0])
+                    if vk is not None and isinstance(handler_body[0].value, ast.Dict):
+                        error_var = vk
+                        h_start = getattr(handler_body[0], "end_lineno", handler_body[0].lineno) or handler_body[0].lineno
+                        handler_body = handler_body[1:]
+                rethrow = False
+                if handler_body and isinstance(handler_body[-1], ast.Raise) and handler_body[-1].exc is None:
+                    rethrow = True
+                    handler_body = handler_body[:-1]
+                else_children = _parse_block(
+                    handler_body, code, lines, existing_by_id,
+                    h_start, stmt_end + 1, indent_col + 4,
+                ) if handler_body else []
+                steps.append(
+                    _merge_with_existing(
+                        existing_by_id,
+                        sid,
+                        "try_catch",
+                        hname,
+                        "异常捕获与补偿",
+                        {"error_var": error_var, "rethrow": rethrow},
+                        bp,
+                        children=children,
+                        else_children=else_children,
+                    )
+                )
                 prev_end = stmt_end
                 continue
 

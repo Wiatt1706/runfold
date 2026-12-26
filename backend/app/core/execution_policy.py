@@ -7,7 +7,7 @@ from app.models import WorkflowCreate, WorkflowSettings, WorkflowStep
 _DESKTOP_ACTIONS = frozenset({
     "mouse_click", "mouse_move", "mouse_drag", "mouse_scroll", "key_press", "hotkey",
     "text_input", "clipboard_set", "clipboard_get", "app_launch", "window_activate",
-    "window_wait", "uia_click", "uia_set_text", "uia_get_text", "image_click",
+    "window_wait", "window_control", "uia_click", "uia_set_text", "uia_get_text", "image_click",
     "image_wait", "ocr_click", "ocr_read", "screenshot", "ai_vision",
     # A child can be edited after admission. Reserve before resolving it.
     "call_workflow", "python_script",
@@ -17,6 +17,8 @@ _DESKTOP_ACTIONS = frozenset({
 def requires_desktop(step: WorkflowStep, settings: WorkflowSettings) -> bool:
     """Check one enabled node. A background preference cannot waive device ownership."""
     kind, p = step.type, step.params
+    if kind in ("uia_click", "uia_set_text") and p.get("silent") is True and p.get("fallback_foreground") is False:
+        return bool(p.get("completion_check"))
     if kind in _DESKTOP_ACTIONS or p.get("completion_check"):
         return True
     if kind == "file_search":

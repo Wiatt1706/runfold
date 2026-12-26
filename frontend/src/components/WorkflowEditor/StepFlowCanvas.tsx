@@ -54,7 +54,7 @@ export interface PackActions {
   onSelectAll: () => void
   onClear: () => void
   onExtractComponent: () => void
-  onPack: (containerType: 'loop_list' | 'loop' | 'condition_if' | 'random_choice' | 'step_group') => void
+  onPack: (containerType: 'loop_list' | 'loop' | 'condition_if' | 'switch_case' | 'try_catch' | 'wait_any' | 'random_choice' | 'step_group') => void
   onToggleEnabled: () => void
   onDelete: () => void
   onExit: () => void
@@ -879,6 +879,15 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
                     <button type="button" className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs hover:bg-slate-100 text-left" onClick={() => packActions.onPack('condition_if')}>
                       <GitBranch className="w-3.5 h-3.5 text-[#d97706]" /> 条件分支 IF
                     </button>
+                    <button type="button" className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs hover:bg-indigo-50 text-left" onClick={() => packActions.onPack('switch_case')}>
+                      <GitBranch className="w-3.5 h-3.5 text-[#4338ca]" /> 多路分支 Switch/Case
+                    </button>
+                    <button type="button" className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs hover:bg-rose-50 text-left" onClick={() => packActions.onPack('try_catch')}>
+                      <GitBranch className="w-3.5 h-3.5 text-[#be123c]" /> 异常捕获 Try/Catch
+                    </button>
+                    <button type="button" className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs hover:bg-amber-50 text-left" onClick={() => packActions.onPack('wait_any')}>
+                      <GitBranch className="w-3.5 h-3.5 text-[#b45309]" /> 多画面竞态等待
+                    </button>
                     <button type="button" className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs hover:bg-slate-100 text-left" onClick={() => packActions.onPack('step_group')}>
                       <Layers className="w-3.5 h-3.5 text-[#2563eb]" /> 组成步骤组
                     </button>
@@ -1254,13 +1263,23 @@ export const StepFlowCanvas: React.FC<StepFlowCanvasProps> = ({
                     {elseTarget ? (
                       <span className={cn('text-[11px] px-1.5 py-0.5 rounded-md',
                         dropTarget?.laneKey === elseTarget ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300' : 'text-slate-500')}>
-                        {dropTarget?.laneKey === elseTarget ? '松开放入否则分支' : '拖入否则分支'}
+                        {row.parentStep.type === 'try_catch'
+                          ? (dropTarget?.laneKey === elseTarget ? '松开放入异常补偿分支' : '拖入异常补偿分支')
+                          : row.parentStep.type === 'switch_case'
+                          ? (dropTarget?.laneKey === elseTarget ? '松开放入默认兜底分支' : '拖入默认兜底分支')
+                          : (dropTarget?.laneKey === elseTarget ? '松开放入否则分支' : '拖入否则分支')}
                       </span>
                     ) : row.showAddElse && !packMode && (
-                      <ActionPickerPopover title="添加否则分支"
+                      <ActionPickerPopover
+                        title={row.parentStep.type === 'try_catch' ? '添加异常补偿分支' : row.parentStep.type === 'switch_case' ? '添加默认兜底分支' : '添加否则分支'}
                         onSelect={t => callbacks.onInsertAt(row.parentStep.id, 'else_children', t)}
-                        trigger={<button type="button" className="inline-flex gap-1 items-center rounded-md px-1 py-0.5 text-[11px] text-slate-500 hover:bg-amber-50 hover:text-amber-800"
-                          aria-label="添加否则分支"><Plus size={12}/>否则</button>}/>
+                        trigger={<button type="button" className={cn('inline-flex gap-1 items-center rounded-md px-1 py-0.5 text-[11px] text-slate-500',
+                          row.parentStep.type === 'try_catch' ? 'hover:bg-rose-50 hover:text-rose-800'
+                          : row.parentStep.type === 'switch_case' ? 'hover:bg-slate-100 hover:text-slate-800'
+                          : 'hover:bg-amber-50 hover:text-amber-800')}
+                          aria-label={row.parentStep.type === 'try_catch' ? '添加异常补偿分支' : row.parentStep.type === 'switch_case' ? '添加默认兜底分支' : '添加否则分支'}>
+                          <Plus size={12}/>{row.parentStep.type === 'try_catch' ? '异常补偿' : row.parentStep.type === 'switch_case' ? '默认兜底' : '否则'}
+                        </button>}/>
                     )}
                   </div>
                 )

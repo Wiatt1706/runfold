@@ -21,6 +21,14 @@ export type Outline = Pick<Workflow, 'id' | 'name' | 'description' | 'mode' | 's
 type OpenWorkflow = (id: string, versionId?: string) => void
 
 function trigger(task: Task) {
+  if (task.trigger_type === 'file_watch') {
+    const cfg = task.event_config || {}
+    return t('目录监听 ', 'File watch ') + (cfg.pattern || '*') + ' @ ' + (cfg.directory || '—')
+  }
+  if (task.trigger_type === 'window_watch') {
+    const cfg = task.event_config || {}
+    return t('窗口监听 ', 'Window watch ') + ([cfg.title_pattern, cfg.process_pattern].filter(Boolean).join(' · ') || '—')
+  }
   if (task.trigger_type === 'once') return t('单次 ', 'Once ') + (task.run_at?.replace('T', ' ') || '—')
   if (task.trigger_type === 'cron') {
     const daily = /^(\d+) (\d+) \* \* (\*|1-5)$/.exec(task.cron_expr || '')
@@ -49,8 +57,10 @@ export function MobileSchedules({tasks, open}: {tasks: Task[]; open: OpenWorkflo
         <span className="mc-copy">
           <span className="flex items-center gap-2">
             <strong className="flex-1">{task.name}</strong>
-            <span className={'mc-label' + (task.enabled && task.next_run_at ? ' is-green' : '')}>
-              {!task.enabled ? t('已暂停','Paused') : task.next_run_at ? t('已启用','Enabled') : t('无下次运行','No next run')}
+            <span className={'mc-label' + (task.enabled && (task.next_run_at || task.trigger_type === 'file_watch' || task.trigger_type === 'window_watch') ? ' is-green' : '')}>
+              {!task.enabled ? t('已暂停','Paused')
+                : (task.trigger_type === 'file_watch' || task.trigger_type === 'window_watch') ? t('监听中','Watching')
+                : task.next_run_at ? t('已启用','Enabled') : t('无下次运行','No next run')}
             </span>
           </span>
           <small>{task.version_number ? 'v' + task.version_number

@@ -252,7 +252,7 @@ export function useStepFields({ step, workflow, onChange, onNotify }: InspectorP
 
   return {
     form: parameterFields(p, updateParam),
-    step, workflow, p, updateParam, updateParams, onNotify,
+    step, workflow, p, onChange, updateParam, updateParams, onNotify,
     windows, templates, pools, ctxData, loadAuxData, busyTool, setBusyTool,
     handlePickPoint, handleCropTemplate, handlePickWebElement, handleVerifyWebSelector,
     renderWindowPicker, readinessFields, breadcrumb,

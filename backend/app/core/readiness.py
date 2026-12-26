@@ -83,12 +83,25 @@ def _load_native_luma_sampler() -> Any | None:
     return None
 
 
-def wait_for_screen(ctx: Any, deadline: float, unchanged_until: float, remote: bool, *, not_before: float = 0) -> None:
+def wait_for_screen(
+    ctx: Any,
+    deadline: float,
+    unchanged_until: float,
+    remote: bool,
+    *,
+    not_before: float = 0,
+    region: Optional[dict[str, int]] = None,
+) -> None:
     """Require consecutive nonblank samples. Allow extra time for a static old screen."""
     previous = None
     stable = 0
     changed = False
     needed_stable = 4 if remote else 3
+    use_region = (
+        region
+        if isinstance(region, dict) and int(region.get("width") or 0) > 0 and int(region.get("height") or 0) > 0
+        else None
+    )
 
     def advance(sample: Any, std_dev: float, diff_fn: Callable[[Any, Any], tuple[float, float]]) -> bool:
         nonlocal previous, stable, changed
@@ -106,7 +119,7 @@ def wait_for_screen(ctx: Any, deadline: float, unchanged_until: float, remote: b
         now = time.perf_counter()
         return stable >= needed_stable and now >= not_before and (changed or now >= unchanged_until)
 
-    native_sampler = _load_native_luma_sampler()
+    native_sampler = _load_native_luma_sampler() if use_region is None else None
     if native_sampler is not None:
         def settled_native() -> bool:
             luma, std_dev, _dhash = native_sampler.sample_screen_luma(240, 144)
@@ -121,7 +134,15 @@ def wait_for_screen(ctx: Any, deadline: float, unchanged_until: float, remote: b
         return
 
     with mss.mss() as capture:
-        monitor = capture.monitors[1] if len(capture.monitors) > 1 else capture.monitors[0]
+        if use_region is not None:
+            monitor = {
+                "left": int(use_region["left"]),
+                "top": int(use_region["top"]),
+                "width": int(use_region["width"]),
+                "height": int(use_region["height"]),
+            }
+        else:
+            monitor = capture.monitors[1] if len(capture.monitors) > 1 else capture.monitors[0]
 
         def settled() -> bool:
             # Shrink BGRA before the colour conversion to avoid copying full-size frames.

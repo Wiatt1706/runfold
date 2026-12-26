@@ -39,7 +39,11 @@ def init_schedule_schema(conn: sqlite3.Connection) -> None:
     # Keep the label alongside the immutable reference for audit even if a run is pruned.
     for table in ("schedules", "schedule_occurrences"):
         ensure_columns(conn, table, {"version_id": "TEXT NOT NULL DEFAULT ''", "version_number": "INTEGER"})
-    ensure_columns(conn, "schedules", {"timezone": "TEXT NOT NULL DEFAULT ''", "catch_up_missed": "INTEGER NOT NULL DEFAULT 0"})
+    ensure_columns(conn, "schedules", {
+        "timezone": "TEXT NOT NULL DEFAULT ''",
+        "catch_up_missed": "INTEGER NOT NULL DEFAULT 0",
+        "event_config_json": "TEXT NOT NULL DEFAULT '{}'",
+    })
     ensure_columns(conn, "schedule_occurrences", {"retry_count": "INTEGER NOT NULL DEFAULT 0"})
 
 
@@ -70,4 +74,7 @@ def schedule_revision(schedule: Schedule) -> str:
     if not getattr(schedule, "catch_up_missed", False):
         # Preserve hashes of queued schedules written before missed-run catch-up support.
         fields.discard("catch_up_missed")
+    if not getattr(schedule, "event_config", None):
+        # Preserve hashes of schedules written before local OS event triggers.
+        fields.discard("event_config")
     return _digest(schedule.model_dump(mode="json", include=fields))
