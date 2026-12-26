@@ -32,11 +32,11 @@ class PoolFindTests(unittest.TestCase):
 
         def count_rows(cursor, values):
             row = sqlite3.Row(cursor, values)
-            if "value_json" in row.keys():
-                read_ids.append(row["id"])
+            if "row_uid" in row.keys():
+                read_ids.append(row["row_uid"])
             return row
 
-        with self.db._tx() as conn:
+        with self.db._pool_tx() as conn:
             conn.row_factory = count_rows
         found = self.db.find_pool_rows("customers", field_ident="客户", value="STRASSE", limit=1)
         self.assertEqual(read_ids, [first["id"]])
@@ -94,16 +94,17 @@ class PoolFindTests(unittest.TestCase):
         self.assertEqual(self.db.find_pool_rows("assignments", field_ident="team", value="西区"), [row])
 
     def test_existing_database_gains_ordered_index_without_rewriting_rows(self):
+        from app.storage.pool_engine import ensure_pool_physical_table, pool_table_name
         pool = self.db.create_pool(DataPoolCreate(name="existing", initial_items=["sample"]))
-        with self.db._tx() as conn:
-            conn.execute("DROP INDEX idx_pool_items_seq")
-        self.db._init_db()
-        with self.db._tx() as conn:
+        pid = pool["id"]
+        tbl = pool_table_name(pid)
+        idx_avail = f"idx_{pid}_avail"
+        with self.db._pool_tx() as conn:
             plan = conn.execute(
-                "EXPLAIN QUERY PLAN SELECT * FROM data_pool_items WHERE pool_id = ? ORDER BY seq ASC",
-                (pool["id"],),
-            )
-            self.assertTrue(any("idx_pool_items_seq" in row["detail"] for row in plan))
+                f"EXPLAIN QUERY PLAN SELECT * FROM {tbl} WHERE status = 0 ORDER BY rid ASC LIMIT 1"
+            ).fetchall()
+            self.assertTrue(any(idx_avail in row["detail"] for row in plan))
+            ensure_pool_physical_table(conn, pid)
         row, = self.db.find_pool_rows("existing")
         self.assertEqual(row["id"], pool["items"][0]["id"])
         self.assertEqual(row["runtime_value"], "sample")

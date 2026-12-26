@@ -118,8 +118,9 @@ _BACKUP_MAX_UPLOAD_BYTES = 300 * 1024 * 1024
 _BACKUP_MAX_UNCOMPRESSED_BYTES = 600 * 1024 * 1024
 
 
-def _sqlite_snapshot(destination: Path) -> None:
-    source = sqlite3.connect(str(DB_PATH), timeout=10)
+def _sqlite_snapshot(destination: Path, source_path: Path | None = None) -> None:
+    src = source_path or DB_PATH
+    source = sqlite3.connect(str(src), timeout=10)
     target = sqlite3.connect(str(destination))
     try:
         source.backup(target)
@@ -130,17 +131,26 @@ def _sqlite_snapshot(destination: Path) -> None:
 
 @router.get("/backup", dependencies=[Depends(local_only)])
 def download_backup():
-    """Export a consistent snapshot of the local database, vault key and templates."""
+    """Export a consistent snapshot of the local databases (control + pools), blobs, vault key and templates."""
     if not DB_PATH.is_file():
         raise HTTPException(status_code=404, detail="未找到可备份的数据")
     tmp_dir = Path(tempfile.mkdtemp(prefix="runfold-backup-"))
     zip_path = tmp_dir / "runfold-backup.zip"
+    pools_db_path = db._pools_db_path()
+    blobs_dir = db._blobs_dir()
     try:
         snapshot = tmp_dir / "autoforge.db"
-        _sqlite_snapshot(snapshot)
+        _sqlite_snapshot(snapshot, DB_PATH)
+        pools_snapshot = tmp_dir / "pools.db"
+        has_pools_db = pools_db_path.is_file()
+        if has_pools_db:
+            _sqlite_snapshot(pools_snapshot, pools_db_path)
         template_count = 0
+        blob_count = 0
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(snapshot, "autoforge.db")
+            if has_pools_db:
+                zf.write(pools_snapshot, "pools.db")
             if SECRET_KEY_PATH.is_file():
                 zf.write(SECRET_KEY_PATH, ".vault.key")
             if TEMPLATES_DIR.is_dir():
@@ -148,14 +158,21 @@ def download_backup():
                     if path.is_file():
                         zf.write(path, "templates/" + path.relative_to(TEMPLATES_DIR).as_posix())
                         template_count += 1
+            if blobs_dir.is_dir():
+                for path in sorted(blobs_dir.rglob("*")):
+                    if path.is_file():
+                        zf.write(path, "blobs/" + path.relative_to(blobs_dir).as_posix())
+                        blob_count += 1
             manifest = {
                 "kind": _BACKUP_KIND,
                 "schema_version": _BACKUP_SCHEMA_VERSION,
                 "app_version": APP_VERSION,
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "db_file": "autoforge.db",
+                "pools_db_file": "pools.db" if has_pools_db else "",
                 "has_vault_key": SECRET_KEY_PATH.is_file(),
                 "template_count": template_count,
+                "blob_count": blob_count,
                 "contains_secrets": True,
             }
             zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -303,7 +320,13 @@ def _prune_pre_restore_backups(keep: int = 3) -> None:
         shutil.rmtree(stale, ignore_errors=True)
 
 
-def _apply_restore(staged_db: Path, key_bytes: bytes, staged_templates: Path) -> str:
+def _apply_restore(
+    staged_db: Path,
+    key_bytes: bytes,
+    staged_templates: Path,
+    staged_pools_db: Path | None = None,
+    staged_blobs: Path | None = None,
+) -> str:
     from app.core.hotkey_manager import hotkey_manager
     from app.core.runner import broadcaster
     from app.core.scheduler import schedule_manager
@@ -311,26 +334,46 @@ def _apply_restore(staged_db: Path, key_bytes: bytes, staged_templates: Path) ->
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safety_dir = DATA_DIR / "backups" / f"pre-restore-{stamp}"
     safety_dir.mkdir(parents=True, exist_ok=True)
+    pools_db_path = db._pools_db_path()
+    blobs_dir = db._blobs_dir()
 
     db.close_pooled_connections()
     if DB_PATH.is_file():
-        _sqlite_snapshot(safety_dir / DB_PATH.name)
+        _sqlite_snapshot(safety_dir / DB_PATH.name, DB_PATH)
+    if pools_db_path.is_file():
+        _sqlite_snapshot(safety_dir / pools_db_path.name, pools_db_path)
     if SECRET_KEY_PATH.is_file():
         shutil.copy2(SECRET_KEY_PATH, safety_dir / "vault.key")
     if TEMPLATES_DIR.is_dir():
         shutil.copytree(TEMPLATES_DIR, safety_dir / "templates")
+    if blobs_dir.is_dir():
+        shutil.copytree(blobs_dir, safety_dir / "blobs")
 
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    staged_copy = DB_PATH.with_suffix(".restore.tmp")
-    shutil.copy2(staged_db, staged_copy)
-    for suffix in ("-wal", "-shm"):
-        extra = Path(str(DB_PATH) + suffix)
-        if extra.exists():
-            try:
-                extra.unlink()
-            except OSError:
-                pass
-    os.replace(staged_copy, DB_PATH)
+    def _replace_db_file(src_file: Path, dst_file: Path) -> None:
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        staged_copy = dst_file.with_suffix(".restore.tmp")
+        shutil.copy2(src_file, staged_copy)
+        for suffix in ("-wal", "-shm"):
+            extra = Path(str(dst_file) + suffix)
+            if extra.exists():
+                try:
+                    extra.unlink()
+                except OSError:
+                    pass
+        os.replace(staged_copy, dst_file)
+
+    _replace_db_file(staged_db, DB_PATH)
+    if staged_pools_db and staged_pools_db.is_file():
+        _replace_db_file(staged_pools_db, pools_db_path)
+    else:
+        # Legacy v1 backup: remove stale pools.db so _init_db cleanly migrates legacy tables from autoforge.db.
+        for suffix in ("", "-wal", "-shm"):
+            extra = Path(str(pools_db_path) + suffix)
+            if extra.exists():
+                try:
+                    extra.unlink()
+                except OSError:
+                    pass
     if key_bytes:
         key_tmp = SECRET_KEY_PATH.with_suffix(".restore.tmp")
         key_tmp.write_bytes(key_bytes)
@@ -343,6 +386,10 @@ def _apply_restore(staged_db: Path, key_bytes: bytes, staged_templates: Path) ->
     if TEMPLATES_DIR.exists():
         shutil.rmtree(TEMPLATES_DIR, ignore_errors=True)
     shutil.copytree(staged_templates, TEMPLATES_DIR)
+    if blobs_dir.exists():
+        shutil.rmtree(blobs_dir, ignore_errors=True)
+    if staged_blobs and staged_blobs.is_dir():
+        shutil.copytree(staged_blobs, blobs_dir)
     _prune_pre_restore_backups()
 
     try:
@@ -408,19 +455,48 @@ async def restore_backup(file: UploadFile = File(...)):
                     Fernet(key_bytes)
                 except Exception as exc:
                     raise HTTPException(status_code=422, detail="备份中的加密密钥无效") from exc
+            staged_pools_db: Path | None = None
+            if "pools.db" in names:
+                staged_pools_db = root / "pools.db"
+                staged_pools_db.write_bytes(zf.read("pools.db"))
+                pcheck = sqlite3.connect(str(staged_pools_db))
+                try:
+                    p_integrity = pcheck.execute("PRAGMA integrity_check").fetchone()[0]
+                except sqlite3.DatabaseError as exc:
+                    raise HTTPException(status_code=422, detail="备份数据池数据库文件损坏") from exc
+                finally:
+                    pcheck.close()
+                if p_integrity != "ok":
+                    raise HTTPException(status_code=422, detail="备份数据池完整性校验失败")
             staged_templates = root / "templates"
             staged_templates.mkdir()
+            staged_blobs = root / "blobs"
+            has_blobs = False
             for info in zf.infolist():
-                if info.is_dir() or not info.filename.startswith("templates/"):
+                if info.is_dir():
                     continue
-                rel = info.filename[len("templates/"):]
+                if info.filename.startswith("templates/"):
+                    rel = info.filename[len("templates/"):]
+                    base = staged_templates
+                elif info.filename.startswith("blobs/"):
+                    rel = info.filename[len("blobs/"):]
+                    base = staged_blobs
+                    has_blobs = True
+                else:
+                    continue
                 parts = Path(rel).parts
                 if not rel or rel.startswith("/") or ".." in parts or ":" in rel:
                     raise HTTPException(status_code=422, detail="备份中包含不安全的文件路径")
-                dest = staged_templates.joinpath(*parts)
+                dest = base.joinpath(*parts)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(zf.read(info))
-            safety_dir = _apply_restore(staged_db, key_bytes, staged_templates)
+            safety_dir = _apply_restore(
+                staged_db,
+                key_bytes,
+                staged_templates,
+                staged_pools_db=staged_pools_db,
+                staged_blobs=staged_blobs if has_blobs else None,
+            )
     workflow_count = len(db.list_workflows())
     return {
         "ok": True,

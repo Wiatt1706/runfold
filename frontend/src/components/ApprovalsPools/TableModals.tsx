@@ -70,6 +70,8 @@ export function FieldDialog({
     field_type: DataFieldType
     config: Record<string, any>
     create_reverse?: boolean
+    is_indexed?: boolean
+    is_unique?: boolean
   }) => void
   onDelete?: () => void
   close: () => void
@@ -87,6 +89,8 @@ export function FieldDialog({
   const [linkFieldId, setLinkFieldId] = useState<string>(field?.config?.link_field_id || linkFields[0]?.id || '')
   const [targetFieldId, setTargetFieldId] = useState<string>(field?.config?.target_field_id || '')
   const [agg, setAgg] = useState<string>(field?.config?.agg || 'count')
+  const [isUnique, setIsUnique] = useState<boolean>(!!field?.is_unique)
+  const supportsUnique = ['text', 'number', 'select'].includes(fieldType)
 
   const selectedLinkField = linkFields.find(f => f.id === linkFieldId)
   const linkedPool = allPools.find(p => p.id === selectedLinkField?.config?.target_pool_id)
@@ -140,6 +144,7 @@ export function FieldDialog({
       field_type: fieldType,
       config,
       create_reverse: !field && fieldType === 'link' ? createReverse : undefined,
+      is_unique: supportsUnique ? isUnique : false,
     })
   }
 
@@ -202,6 +207,17 @@ export function FieldDialog({
                 onChange={e => setOptionsText(e.target.value)}
                 placeholder={'待处理\n进行中\n已完成\n失败'}
               />
+            </label>
+          )}
+
+          {supportsUnique && (
+            <label className="tools">
+              <input
+                type="checkbox"
+                checked={isUnique}
+                onChange={e => setIsUnique(e.target.checked)}
+              />
+              <span>{t('不允许重复值（例如订单号、手机号防重）', 'Disallow duplicate values')}</span>
             </label>
           )}
 

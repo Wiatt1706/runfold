@@ -32,6 +32,8 @@ else:
     DATA_DIR = Path(os.environ.get("AUTOFORGE_DATA_DIR") or (PROJECT_ROOT / "data"))
 
 DB_PATH = DATA_DIR / "autoforge.db"
+POOLS_DB_PATH = DATA_DIR / "pools.db"
+BLOBS_DIR = DATA_DIR / "blobs"
 TEMPLATES_DIR = DATA_DIR / "templates"
 SCREENSHOTS_DIR = DATA_DIR / "screenshots"
 APPROVALS_DIR = DATA_DIR / "approvals"

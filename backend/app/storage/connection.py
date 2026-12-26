@@ -1,8 +1,9 @@
 """Thread-local SQLite connection pooling, schema migrations, and cipher helpers."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
+from pathlib import Path
 import secrets
 import sqlite3
 import threading
@@ -10,9 +11,20 @@ from typing import Any, Callable, Iterator
 
 from app.models import WorkflowCreate, WorkflowSettings, WorkflowStep, new_id
 from app.storage.base import NETWORK_SECRETS, VaultCipher, ensure_columns, utc_now_iso
-from app.storage.data_tables import ensure_table_schema
 from app.storage.fleet_repo import init_fleet_schema
 from app.storage.pool_claims import init_claim_schema
+from app.storage.pool_engine import (
+    BlobStore,
+    STATUS_AVAILABLE,
+    apply_pool_pragmas,
+    encode_row_values,
+    ensure_pool_physical_table,
+    field_col_name,
+    init_pools_db_schema,
+    iso_to_ms,
+    migrate_legacy_pools,
+    pool_table_name,
+)
 from app.storage.schedule_schema import init_schedule_schema
 from app.storage.workflow_versions import init_workflow_version_schema
 
@@ -39,9 +51,31 @@ class StorageBackend:
         self._base_connect_fn = base_connect_fn
         self._pool_local = threading.local()
         self._pooled_conns: list[sqlite3.Connection] = []
+        self._pool_db_local = threading.local()
+        self._pooled_pool_conns: list[sqlite3.Connection] = []
+        self._pools_ready = False
         self._config_cache: tuple[str, int, Any] | None = None
         self._cipher = VaultCipher(key_path_getter)
+        self._blob_store = BlobStore(self._blobs_dir)
         self._init_db()
+
+    def _pools_db_path(self) -> Path:
+        main_path = Path(self._db_path_getter())
+        if main_path.name == "autoforge.db":
+            return main_path.parent / "pools.db"
+        return main_path.parent / f"{main_path.stem}.pools.db"
+
+    def _blobs_dir(self) -> Path:
+        return Path(self._db_path_getter()).parent / "blobs"
+
+    def _raw_pool_connect(self, *, init_file: bool = False) -> sqlite3.Connection:
+        pools_path = self._pools_db_path()
+        pools_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self._sqlite_connect_getter()(str(pools_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.create_function("casefold", 1, lambda s: str(s).casefold() if s is not None else "")
+        apply_pool_pragmas(conn, init_file=init_file)
+        return conn
 
     def _raw_connect(self) -> sqlite3.Connection:
         conn = self._sqlite_connect_getter()(str(self._db_path_getter()), check_same_thread=False)
@@ -50,7 +84,48 @@ class StorageBackend:
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        if self._pools_ready:
+            conn.execute("ATTACH DATABASE ? AS pools", (str(self._pools_db_path()),))
         return conn
+
+    def _get_pooled_pool_conn(self, db_path_str: str) -> sqlite3.Connection:
+        cache: dict[str, sqlite3.Connection] = getattr(self._pool_db_local, "conns", None)
+        if cache is None:
+            cache = {}
+            self._pool_db_local.conns = cache
+        conn = cache.get(db_path_str)
+        if conn is not None:
+            return conn
+        conn = self._raw_pool_connect()
+        cache[db_path_str] = conn
+        with self._lock:
+            self._pooled_pool_conns.append(conn)
+        return conn
+
+    @contextmanager
+    def _pool_tx(self) -> Iterator[sqlite3.Connection]:
+        """Yield a dedicated `pools.db` connection isolated from `autoforge.db` write locks."""
+        if self._is_connect_customized():
+            with self._lock, closing(self._raw_pool_connect()) as conn:
+                with conn:
+                    yield conn
+            return
+
+        db_path_str = str(self._pools_db_path())
+        conn = self._get_pooled_pool_conn(db_path_str)
+        entered = False
+        try:
+            with conn:
+                entered = True
+                yield conn
+        except sqlite3.ProgrammingError:
+            if entered:
+                raise
+            cache: dict[str, sqlite3.Connection] = getattr(self._pool_db_local, "conns", {})
+            cache.pop(db_path_str, None)
+            conn = self._get_pooled_pool_conn(db_path_str)
+            with conn:
+                yield conn
 
     def _is_connect_customized(self) -> bool:
         cls_connect = getattr(type(self), "_connect", None)
@@ -101,14 +176,17 @@ class StorageBackend:
         """Close all cached SQLite connections held by this instance."""
         with self._lock:
             self._config_cache = None
-            for c in self._pooled_conns:
+            for c in (*self._pooled_conns, *self._pooled_pool_conns):
                 try:
                     c.close()
                 except Exception:
                     pass
             self._pooled_conns.clear()
+            self._pooled_pool_conns.clear()
             if hasattr(self._pool_local, "conns"):
                 self._pool_local.conns.clear()
+            if hasattr(self._pool_db_local, "conns"):
+                self._pool_db_local.conns.clear()
 
     def _init_db(self) -> None:
         with self._lock, self._tx() as conn:
@@ -330,34 +408,6 @@ class StorageBackend:
                     resolved_at TEXT
                 );
 
-                CREATE TABLE IF NOT EXISTS data_pools (
-                    id TEXT PRIMARY KEY,
-                    name TEXT UNIQUE NOT NULL,
-                    description TEXT DEFAULT '',
-                    mode TEXT NOT NULL DEFAULT 'consume_once',
-                    cycle_cursor INTEGER DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS data_pool_items (
-                    id TEXT PRIMARY KEY,
-                    pool_id TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    value_json TEXT NOT NULL,
-                    raw_text TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'available',
-                    consumed_at TEXT,
-                    consumed_by_run_id TEXT,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (pool_id) REFERENCES data_pools(id) ON DELETE CASCADE
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_pool_items_status_seq
-                    ON data_pool_items(pool_id, status, seq);
-                CREATE INDEX IF NOT EXISTS idx_pool_items_seq
-                    ON data_pool_items(pool_id, seq);
-
                 CREATE TABLE IF NOT EXISTS param_presets (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -378,8 +428,19 @@ class StorageBackend:
                 },
             )
             self._seed_defaults_if_empty(conn)
-            self._seed_default_pool_if_empty(conn)
-            ensure_table_schema(conn, ensure_columns, utc_now_iso())
+
+            # Initialize dedicated `pools.db` data plane and migrate any legacy pool tables out of `autoforge.db`.
+            with closing(self._raw_pool_connect(init_file=True)) as pconn:
+                init_pools_db_schema(pconn)
+                migrate_legacy_pools(conn, pconn, self._blob_store)
+                self._seed_default_pool_if_empty(pconn)
+                pconn.commit()
+
+            self._pools_ready = True
+            attached_names = {r[1] for r in conn.execute("PRAGMA database_list").fetchall()}
+            if "pools" not in attached_names:
+                conn.execute("ATTACH DATABASE ? AS pools", (str(self._pools_db_path()),))
+
             init_claim_schema(conn)
             # Legacy rows have no reliable evidence of dispatch or remote participation.
             ensure_columns(conn, "runs", {
@@ -420,23 +481,55 @@ class StorageBackend:
         if c > 0:
             return
         now = utc_now_iso()
+        now_ms = iso_to_ms(now) or 0
         pid = new_id("pool")
+        tbl = pool_table_name(pid)
         conn.execute(
-            "INSERT INTO data_pools (id, name, description, mode, cycle_cursor, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
-            (pid, "示例_待处理任务队列", "演示用完即消（consume_once）配置池：每次取一条填入输入框，用完自动标记已消费，可在手机客户端随时补充。", "consume_once", now, now),
+            """
+            INSERT INTO data_pools (
+                id, name, description, mode, cycle_cursor, storage_table, schema_version, fts_enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 0, ?, 2, 0, ?, ?)
+            """,
+            (
+                pid,
+                "示例_待处理任务队列",
+                "演示用完即消（consume_once）配置池：每次取一条填入输入框，用完自动标记已消费，可在手机客户端随时补充。",
+                "consume_once",
+                tbl,
+                now,
+                now,
+            ),
         )
+        seed_fields = [
+            {"id": new_id("fld"), "name": "account", "field_key": "account", "field_type": "text", "order_index": 0},
+            {"id": new_id("fld"), "name": "note", "field_key": "note", "field_type": "text", "order_index": 1},
+        ]
+        for f in seed_fields:
+            f["col_name"] = field_col_name(f["id"])
+            conn.execute(
+                """
+                INSERT INTO data_fields (
+                    id, pool_id, name, field_key, field_type, config_json, order_index, is_system, col_name, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '{}', ?, 0, ?, ?, ?)
+                """,
+                (f["id"], pid, f["name"], f["field_key"], f["field_type"], f["order_index"], f["col_name"], now, now),
+            )
+        conn.execute("UPDATE data_pools SET primary_field_id = ? WHERE id = ?", (seed_fields[0]["id"], pid))
+        ensure_pool_physical_table(conn, pid, seed_fields)
         samples = [
             {"account": "demo_user_01", "note": "第一批待录入数据"},
             {"account": "demo_user_02", "note": "第二批待录入数据"},
             {"account": "demo_user_03", "note": "第三批待录入数据"},
         ]
+        col_names = [f["col_name"] for f in seed_fields]
         for idx, item in enumerate(samples, 1):
+            col_vals, raw_scalar, extra_json = encode_row_values(item, seed_fields, self._blob_store)
             conn.execute(
-                """
-                INSERT INTO data_pool_items (id, pool_id, seq, value_json, raw_text, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'available', ?)
+                f"""
+                INSERT INTO {tbl} (rid, row_uid, status, created_at, updated_at, raw_scalar, extra_json, {", ".join(col_names)})
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
-                (new_id("itm"), pid, idx, json.dumps(item, ensure_ascii=False), json.dumps(item, ensure_ascii=False), now),
+                (idx, new_id("itm"), STATUS_AVAILABLE, now_ms, raw_scalar, extra_json, *(col_vals.get(c) for c in col_names)),
             )
 
     def _seed_defaults_if_empty(self, conn: sqlite3.Connection) -> None:

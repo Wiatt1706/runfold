@@ -16,6 +16,20 @@ from app.models import (
     new_id,
 )
 from app.storage.pool_claims import ClaimConflict
+from app.storage.pool_engine.blobs import BlobStore
+from app.storage.pool_engine.schema import (
+    STATUS_CLAIMED,
+    STATUS_REVIEW,
+    decode_physical_row,
+    drop_field_index,
+    encode_cell_value,
+    ensure_field_column,
+    ensure_field_index,
+    ensure_fts_index,
+    field_col_name,
+    iso_to_ms,
+    pool_table_name,
+)
 
 SELECT_COLORS = ("blue", "emerald", "amber", "rose", "violet", "cyan", "slate")
 
@@ -189,6 +203,8 @@ def infer_field_type(values: list[Any]) -> str:
 
 
 def row_to_field(row: sqlite3.Row) -> dict[str, Any]:
+    keys = set(row.keys())
+    col_name = row["col_name"] if ("col_name" in keys and row["col_name"]) else field_col_name(row["id"])
     return {
         "id": row["id"],
         "pool_id": row["pool_id"],
@@ -198,6 +214,9 @@ def row_to_field(row: sqlite3.Row) -> dict[str, Any]:
         "config": json.loads(row["config_json"] or "{}"),
         "order_index": int(row["order_index"] or 0),
         "is_system": bool(row["is_system"]),
+        "col_name": col_name,
+        "is_indexed": bool(row["is_indexed"]) if "is_indexed" in keys else False,
+        "is_unique": bool(row["is_unique"]) if "is_unique" in keys else False,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -219,17 +238,19 @@ def row_to_view(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def list_fields(conn: sqlite3.Connection, pool_id: str) -> list[dict[str, Any]]:
+def list_fields(conn: sqlite3.Connection, pool_id: str, *, schema: str = "") -> list[dict[str, Any]]:
+    prefix = f"{schema}." if schema else ""
     rows = conn.execute(
-        "SELECT * FROM data_fields WHERE pool_id = ? ORDER BY order_index ASC, created_at ASC",
+        f"SELECT * FROM {prefix}data_fields WHERE pool_id = ? ORDER BY order_index ASC, created_at ASC",
         (pool_id,),
     ).fetchall()
     return [row_to_field(r) for r in rows]
 
 
-def list_views(conn: sqlite3.Connection, pool_id: str) -> list[dict[str, Any]]:
+def list_views(conn: sqlite3.Connection, pool_id: str, *, schema: str = "") -> list[dict[str, Any]]:
+    prefix = f"{schema}." if schema else ""
     rows = conn.execute(
-        "SELECT * FROM data_views WHERE pool_id = ? ORDER BY order_index ASC, created_at ASC",
+        f"SELECT * FROM {prefix}data_views WHERE pool_id = ? ORDER BY order_index ASC, created_at ASC",
         (pool_id,),
     ).fetchall()
     return [row_to_view(r) for r in rows]
@@ -240,11 +261,14 @@ def infer_fields_from_dicts(
     pool_id: str,
     dicts: list[dict[str, Any]],
     now_iso: str,
+    *,
+    schema: str = "",
 ) -> list[dict[str, Any]]:
-    """Register any unseen keys from dict items into data_fields."""
+    """Register any unseen keys from dict items into data_fields and add their physical columns."""
+    prefix = f"{schema}." if schema else ""
     if not dicts:
-        return list_fields(conn, pool_id)
-    existing = list_fields(conn, pool_id)
+        return list_fields(conn, pool_id, schema=schema)
+    existing = list_fields(conn, pool_id, schema=schema)
     known_keys = {f["field_key"] for f in existing}
     known_names = {f["name"] for f in existing}
     next_order = max((f["order_index"] for f in existing), default=-1) + 1
@@ -262,6 +286,7 @@ def infer_fields_from_dicts(
             key_samples[ks].append(v)
 
     first_created_id = ""
+    created_fields: list[dict[str, Any]] = []
     for ks in ordered_keys:
         if ks in known_keys or ks in known_names:
             continue
@@ -269,24 +294,35 @@ def infer_fields_from_dicts(
         known_names.add(ks)
         fid = new_id("fld")
         ftype = infer_field_type(key_samples[ks])
+        cname = field_col_name(fid)
         conn.execute(
-            """
-            INSERT INTO data_fields (id, pool_id, name, field_key, field_type, config_json, order_index, is_system, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, '{}', ?, 0, ?, ?)
+            f"""
+            INSERT INTO {prefix}data_fields (
+                id, pool_id, name, field_key, field_type, config_json,
+                order_index, is_system, col_name, is_indexed, is_unique, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, '{{}}', ?, 0, ?, 0, 0, ?, ?)
             """,
-            (fid, pool_id, ks, fkey, ftype, next_order, now_iso, now_iso),
+            (fid, pool_id, ks, fkey, ftype, next_order, cname, now_iso, now_iso),
         )
+        fld_dict = {"id": fid, "field_type": ftype, "col_name": cname, "field_key": fkey, "name": ks}
+        ensure_field_column(conn, pool_id, fld_dict, schema=schema)
+        created_fields.append(fld_dict)
         if not first_created_id:
             first_created_id = fid
         next_order += 1
 
-    pool_row = conn.execute("SELECT primary_field_id FROM data_pools WHERE id = ?", (pool_id,)).fetchone()
+    pool_row = conn.execute(
+        f"SELECT primary_field_id, fts_enabled FROM {prefix}data_pools WHERE id = ?", (pool_id,)
+    ).fetchone()
     if pool_row and not (pool_row["primary_field_id"] or "") and first_created_id:
         conn.execute(
-            "UPDATE data_pools SET primary_field_id = ? WHERE id = ?",
+            f"UPDATE {prefix}data_pools SET primary_field_id = ? WHERE id = ?",
             (first_created_id, pool_id),
         )
-    return list_fields(conn, pool_id)
+    all_fields = list_fields(conn, pool_id, schema=schema)
+    if created_fields and pool_row and pool_row["fts_enabled"]:
+        ensure_fts_index(conn, pool_id, all_fields, rebuild=True, schema=schema)
+    return all_fields
 
 
 def create_field(
@@ -294,15 +330,20 @@ def create_field(
     pool_id: str,
     data: DataFieldCreate,
     now_iso: str,
+    *,
+    schema: str = "",
 ) -> dict[str, Any]:
-    pool = conn.execute("SELECT id, name, primary_field_id FROM data_pools WHERE id = ?", (pool_id,)).fetchone()
+    prefix = f"{schema}." if schema else ""
+    pool = conn.execute(
+        f"SELECT id, name, primary_field_id, fts_enabled FROM {prefix}data_pools WHERE id = ?", (pool_id,)
+    ).fetchone()
     if not pool:
         raise KeyError(f"数据表不存在: {pool_id}")
     name = data.name.strip()
     if not name:
         raise ValueError("字段名称不能为空")
 
-    existing = list_fields(conn, pool_id)
+    existing = list_fields(conn, pool_id, schema=schema)
     known_keys = {f["field_key"] for f in existing}
     fkey = normalize_field_key(data.field_key or name, known_keys)
     order_index = max((f["order_index"] for f in existing), default=-1) + 1
@@ -311,7 +352,7 @@ def create_field(
     if data.field_type == "link":
         target_pool_id = str(config.get("target_pool_id") or "").strip()
         target_pool = conn.execute(
-            "SELECT id, name FROM data_pools WHERE id = ? OR name = ?",
+            f"SELECT id, name FROM {prefix}data_pools WHERE id = ? OR name = ?",
             (target_pool_id, target_pool_id),
         ).fetchone()
         if not target_pool:
@@ -330,27 +371,41 @@ def create_field(
             config.setdefault("agg", "count")
 
     fid = new_id("fld")
+    cname = field_col_name(fid)
+    is_unique = bool(data.is_unique) and data.field_type not in ("lookup", "rollup")
+    is_indexed = (bool(data.is_indexed) or is_unique) and data.field_type not in ("lookup", "rollup")
     conn.execute(
-        """
-        INSERT INTO data_fields (id, pool_id, name, field_key, field_type, config_json, order_index, is_system, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        f"""
+        INSERT INTO {prefix}data_fields (
+            id, pool_id, name, field_key, field_type, config_json,
+            order_index, is_system, col_name, is_indexed, is_unique, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
         """,
-        (fid, pool_id, name, fkey, data.field_type, json.dumps(config, ensure_ascii=False), order_index, now_iso, now_iso),
+        (
+            fid, pool_id, name, fkey, data.field_type, json.dumps(config, ensure_ascii=False),
+            order_index, cname, int(is_indexed), int(is_unique), now_iso, now_iso,
+        ),
     )
 
+    fld_meta = {"id": fid, "field_type": data.field_type, "col_name": cname}
+    ensure_field_column(conn, pool_id, fld_meta, schema=schema)
+    if is_indexed or is_unique:
+        ensure_field_index(conn, pool_id, fld_meta, unique=is_unique, schema=schema)
+
     if not (pool["primary_field_id"] or "") and data.field_type not in ("lookup", "rollup"):
-        conn.execute("UPDATE data_pools SET primary_field_id = ? WHERE id = ?", (fid, pool_id))
+        conn.execute(f"UPDATE {prefix}data_pools SET primary_field_id = ? WHERE id = ?", (fid, pool_id))
 
     # Symmetric reverse link field on target table
     if data.field_type == "link" and data.create_reverse:
         dst_pool_id = config["target_pool_id"]
         if dst_pool_id != pool_id:
-            dst_fields = list_fields(conn, dst_pool_id)
+            dst_fields = list_fields(conn, dst_pool_id, schema=schema)
             dst_keys = {f["field_key"] for f in dst_fields}
             rev_name = f"关联_{pool['name']}"
             rev_key = normalize_field_key(rev_name, dst_keys)
             rev_order = max((f["order_index"] for f in dst_fields), default=-1) + 1
             rev_id = new_id("fld")
+            rev_cname = field_col_name(rev_id)
             rev_cfg = {
                 "target_pool_id": pool_id,
                 "allow_multiple": True,
@@ -358,20 +413,26 @@ def create_field(
                 "is_reverse": True,
             }
             conn.execute(
-                """
-                INSERT INTO data_fields (id, pool_id, name, field_key, field_type, config_json, order_index, is_system, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'link', ?, ?, 0, ?, ?)
+                f"""
+                INSERT INTO {prefix}data_fields (
+                    id, pool_id, name, field_key, field_type, config_json,
+                    order_index, is_system, col_name, is_indexed, is_unique, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'link', ?, ?, 0, ?, 0, 0, ?, ?)
                 """,
-                (rev_id, dst_pool_id, rev_name, rev_key, json.dumps(rev_cfg, ensure_ascii=False), rev_order, now_iso, now_iso),
+                (rev_id, dst_pool_id, rev_name, rev_key, json.dumps(rev_cfg, ensure_ascii=False), rev_order, rev_cname, now_iso, now_iso),
             )
+            ensure_field_column(conn, dst_pool_id, {"id": rev_id, "field_type": "link", "col_name": rev_cname}, schema=schema)
             config["reverse_field_id"] = rev_id
             conn.execute(
-                "UPDATE data_fields SET config_json = ? WHERE id = ?",
+                f"UPDATE {prefix}data_fields SET config_json = ? WHERE id = ?",
                 (json.dumps(config, ensure_ascii=False), fid),
             )
 
-    conn.execute("UPDATE data_pools SET updated_at = ? WHERE id = ?", (now_iso, pool_id))
-    row = conn.execute("SELECT * FROM data_fields WHERE id = ?", (fid,)).fetchone()
+    if pool["fts_enabled"] and data.field_type not in ("lookup", "rollup", "secret_ref"):
+        ensure_fts_index(conn, pool_id, list_fields(conn, pool_id, schema=schema), rebuild=True, schema=schema)
+
+    conn.execute(f"UPDATE {prefix}data_pools SET updated_at = ? WHERE id = ?", (now_iso, pool_id))
+    row = conn.execute(f"SELECT * FROM {prefix}data_fields WHERE id = ?", (fid,)).fetchone()
     return row_to_field(row)
 
 
@@ -381,8 +442,13 @@ def update_field(
     field_id: str,
     data: DataFieldUpdate,
     now_iso: str,
+    *,
+    schema: str = "",
 ) -> Optional[dict[str, Any]]:
-    row = conn.execute("SELECT * FROM data_fields WHERE pool_id = ? AND id = ?", (pool_id, field_id)).fetchone()
+    prefix = f"{schema}." if schema else ""
+    row = conn.execute(
+        f"SELECT * FROM {prefix}data_fields WHERE pool_id = ? AND id = ?", (pool_id, field_id)
+    ).fetchone()
     if not row:
         return None
     cur = row_to_field(row)
@@ -392,48 +458,72 @@ def update_field(
     fkey = cur["field_key"]
     if data.field_key is not None and data.field_key.strip() and data.field_key.strip() != cur["field_key"]:
         existing_keys = {
-            f["field_key"] for f in list_fields(conn, pool_id) if f["id"] != field_id
+            f["field_key"] for f in list_fields(conn, pool_id, schema=schema) if f["id"] != field_id
         }
         fkey = normalize_field_key(data.field_key, existing_keys)
     ftype = data.field_type if data.field_type is not None else cur["field_type"]
     cfg = {**cur["config"], **(data.config or {})} if data.config is not None else cur["config"]
     order_idx = data.order_index if data.order_index is not None else cur["order_index"]
+    is_unique = cur["is_unique"] if data.is_unique is None else bool(data.is_unique)
+    is_indexed = cur["is_indexed"] if data.is_indexed is None else bool(data.is_indexed)
+    if is_unique:
+        is_indexed = True
+    if ftype in ("lookup", "rollup"):
+        is_indexed = False
+        is_unique = False
     conn.execute(
-        """
-        UPDATE data_fields
-        SET name = ?, field_key = ?, field_type = ?, config_json = ?, order_index = ?, updated_at = ?
+        f"""
+        UPDATE {prefix}data_fields
+        SET name = ?, field_key = ?, field_type = ?, config_json = ?, order_index = ?,
+            is_indexed = ?, is_unique = ?, updated_at = ?
         WHERE id = ? AND pool_id = ?
         """,
-        (name, fkey, ftype, json.dumps(cfg, ensure_ascii=False), order_idx, now_iso, field_id, pool_id),
+        (
+            name, fkey, ftype, json.dumps(cfg, ensure_ascii=False), order_idx,
+            int(is_indexed), int(is_unique), now_iso, field_id, pool_id,
+        ),
     )
-    conn.execute("UPDATE data_pools SET updated_at = ? WHERE id = ?", (now_iso, pool_id))
-    updated = conn.execute("SELECT * FROM data_fields WHERE id = ?", (field_id,)).fetchone()
+    updated_meta = {"id": field_id, "field_type": ftype, "col_name": cur["col_name"]}
+    ensure_field_column(conn, pool_id, updated_meta, schema=schema)
+    if is_indexed or is_unique:
+        ensure_field_index(conn, pool_id, updated_meta, unique=is_unique, schema=schema)
+    elif cur["is_indexed"] or cur["is_unique"]:
+        drop_field_index(conn, pool_id, field_id, schema=schema)
+    conn.execute(f"UPDATE {prefix}data_pools SET updated_at = ? WHERE id = ?", (now_iso, pool_id))
+    updated = conn.execute(f"SELECT * FROM {prefix}data_fields WHERE id = ?", (field_id,)).fetchone()
     return row_to_field(updated)
 
 
-def delete_field(conn: sqlite3.Connection, pool_id: str, field_id: str, now_iso: str) -> bool:
-    row = conn.execute("SELECT * FROM data_fields WHERE pool_id = ? AND id = ?", (pool_id, field_id)).fetchone()
+def delete_field(conn: sqlite3.Connection, pool_id: str, field_id: str, now_iso: str, *, schema: str = "") -> bool:
+    prefix = f"{schema}." if schema else ""
+    row = conn.execute(
+        f"SELECT * FROM {prefix}data_fields WHERE pool_id = ? AND id = ?", (pool_id, field_id)
+    ).fetchone()
     if not row:
         return False
     fld = row_to_field(row)
     rev_id = fld["config"].get("reverse_field_id")
     if rev_id:
-        rev_row = conn.execute("SELECT * FROM data_fields WHERE id = ?", (rev_id,)).fetchone()
+        rev_row = conn.execute(f"SELECT * FROM {prefix}data_fields WHERE id = ?", (rev_id,)).fetchone()
         if rev_row:
             rev_cfg = json.loads(rev_row["config_json"] or "{}")
             rev_cfg.pop("reverse_field_id", None)
             conn.execute(
-                "UPDATE data_fields SET config_json = ?, updated_at = ? WHERE id = ?",
+                f"UPDATE {prefix}data_fields SET config_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(rev_cfg, ensure_ascii=False), now_iso, rev_id),
             )
-    conn.execute("DELETE FROM data_fields WHERE id = ? AND pool_id = ?", (field_id, pool_id))
-    # Clear primary_field_id if it pointed to deleted field
-    pool_row = conn.execute("SELECT primary_field_id FROM data_pools WHERE id = ?", (pool_id,)).fetchone()
+    drop_field_index(conn, pool_id, field_id, schema=schema)
+    conn.execute(f"DELETE FROM {prefix}data_fields WHERE id = ? AND pool_id = ?", (field_id, pool_id))
+    pool_row = conn.execute(
+        f"SELECT primary_field_id, fts_enabled FROM {prefix}data_pools WHERE id = ?", (pool_id,)
+    ).fetchone()
     if pool_row and pool_row["primary_field_id"] == field_id:
-        remaining = list_fields(conn, pool_id)
+        remaining = list_fields(conn, pool_id, schema=schema)
         next_primary = remaining[0]["id"] if remaining else ""
-        conn.execute("UPDATE data_pools SET primary_field_id = ? WHERE id = ?", (next_primary, pool_id))
-    conn.execute("UPDATE data_pools SET updated_at = ? WHERE id = ?", (now_iso, pool_id))
+        conn.execute(f"UPDATE {prefix}data_pools SET primary_field_id = ? WHERE id = ?", (next_primary, pool_id))
+    if pool_row and pool_row["fts_enabled"]:
+        ensure_fts_index(conn, pool_id, list_fields(conn, pool_id, schema=schema), rebuild=True, schema=schema)
+    conn.execute(f"UPDATE {prefix}data_pools SET updated_at = ? WHERE id = ?", (now_iso, pool_id))
     return True
 
 
@@ -536,49 +626,57 @@ def _normalize_link_ids(raw_val: Any, allow_multiple: bool) -> list[str]:
 
 def _mutate_target_json_link(
     conn: sqlite3.Connection,
+    dst_pool_id: str,
     dst_item_id: str,
-    rev_field_key: str,
+    rev_field: dict[str, Any],
     src_item_id: str,
     *,
     add: bool,
     allow_multiple: bool,
     now_iso: str,
+    schema: str = "",
 ) -> None:
-    row = conn.execute("SELECT value_json, status FROM data_pool_items WHERE id = ?", (dst_item_id,)).fetchone()
+    prefix = f"{schema}." if schema else ""
+    dst_tbl = pool_table_name(dst_pool_id)
+    cname = ensure_field_column(conn, dst_pool_id, rev_field, schema=schema)
+    if not cname:
+        return
+    row = conn.execute(
+        f"SELECT status, {cname} AS cell_val FROM {prefix}{dst_tbl} WHERE row_uid = ?",
+        (dst_item_id,),
+    ).fetchone()
     if not row:
         return
-    if row["status"] in ("claimed", "review"):
+    if row["status"] in (STATUS_CLAIMED, STATUS_REVIEW):
         raise ClaimConflict("反向关联的记录正在执行或待核对，暂时无法修改")
-    try:
-        val = json.loads(row["value_json"])
-    except Exception:
-        return
-    if not isinstance(val, dict):
-        return
-    cur_list = _normalize_link_ids(val.get(rev_field_key), allow_multiple=True)
+    cur_list = _normalize_link_ids(row["cell_val"], allow_multiple=True)
     if add:
         if src_item_id not in cur_list:
             cur_list = cur_list + [src_item_id] if allow_multiple else [src_item_id]
     else:
         cur_list = [x for x in cur_list if x != src_item_id]
-    val[rev_field_key] = cur_list
-    encoded = json.dumps(val, ensure_ascii=False)
+    encoded = json.dumps(cur_list, ensure_ascii=False)
     conn.execute(
-        "UPDATE data_pool_items SET value_json = ?, raw_text = ?, updated_at = ? WHERE id = ?",
-        (encoded, encoded, now_iso, dst_item_id),
+        f"UPDATE {prefix}{dst_tbl} SET {cname} = ?, updated_at = ? WHERE row_uid = ?",
+        (encoded, iso_to_ms(now_iso) or 0, dst_item_id),
     )
 
 
-def valid_link_ids(conn: sqlite3.Connection, config: dict[str, Any], value: Any) -> list[str]:
+def valid_link_ids(conn: sqlite3.Connection, config: dict[str, Any], value: Any, *, schema: str = "") -> list[str]:
     ids = _normalize_link_ids(value, allow_multiple=bool(config.get("allow_multiple")))
     target = config.get("target_pool_id")
     if not ids or not target:
         return []
+    prefix = f"{schema}." if schema else ""
+    dst_tbl = pool_table_name(str(target))
     marks = ",".join("?" for _ in ids)
-    found = {r["id"] for r in conn.execute(
-        f"SELECT id FROM data_pool_items WHERE pool_id = ? AND id IN ({marks})",
-        [target, *ids],
-    )}
+    try:
+        found = {r["row_uid"] for r in conn.execute(
+            f"SELECT row_uid FROM {prefix}{dst_tbl} WHERE row_uid IN ({marks})",
+            ids,
+        )}
+    except sqlite3.OperationalError:
+        return []
     return [rid for rid in ids if rid in found]
 
 
@@ -588,15 +686,18 @@ def sync_item_links(
     item_id: str,
     val_obj: Any,
     now_iso: str,
+    *,
+    schema: str = "",
 ) -> Any:
     """Sync data_links (and symmetric reverse link fields) for a row's link fields."""
     if not isinstance(val_obj, dict):
         return val_obj
-    fields = [f for f in list_fields(conn, pool_id) if f["field_type"] == "link"]
+    prefix = f"{schema}." if schema else ""
+    fields = [f for f in list_fields(conn, pool_id, schema=schema) if f["field_type"] == "link"]
     if not fields:
         return val_obj
 
-    changed = False
+    src_tbl = pool_table_name(pool_id)
     for f in fields:
         fkey = f["field_key"]
         fname = f["name"]
@@ -605,23 +706,23 @@ def sync_item_links(
             continue
         raw_val = val_obj.get(fkey, val_obj.get(fname))
         dst_pool_id = str(f["config"].get("target_pool_id") or "")
-        valid_ids = valid_link_ids(conn, f["config"], raw_val)
+        valid_ids = valid_link_ids(conn, f["config"], raw_val, schema=schema)
 
         old_rows = conn.execute(
-            "SELECT dst_item_id FROM data_links WHERE src_item_id = ? AND src_field_id = ? ORDER BY seq ASC",
+            f"SELECT dst_item_id FROM {prefix}data_links WHERE src_item_id = ? AND src_field_id = ? ORDER BY seq ASC",
             (item_id, f["id"]),
         ).fetchall()
         old_ids = [r["dst_item_id"] for r in old_rows]
 
         if old_ids != valid_ids:
             conn.execute(
-                "DELETE FROM data_links WHERE src_item_id = ? AND src_field_id = ?",
+                f"DELETE FROM {prefix}data_links WHERE src_item_id = ? AND src_field_id = ?",
                 (item_id, f["id"]),
             )
             for idx, dst_id in enumerate(valid_ids):
                 conn.execute(
-                    """
-                    INSERT INTO data_links (id, src_pool_id, src_item_id, src_field_id, dst_pool_id, dst_item_id, seq)
+                    f"""
+                    INSERT INTO {prefix}data_links (id, src_pool_id, src_item_id, src_field_id, dst_pool_id, dst_item_id, seq)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (new_id("lnk"), pool_id, item_id, f["id"], dst_pool_id, dst_id, idx),
@@ -629,7 +730,7 @@ def sync_item_links(
 
             rev_fid = f["config"].get("reverse_field_id")
             if rev_fid and dst_pool_id:
-                rev_row = conn.execute("SELECT * FROM data_fields WHERE id = ?", (rev_fid,)).fetchone()
+                rev_row = conn.execute(f"SELECT * FROM {prefix}data_fields WHERE id = ?", (rev_fid,)).fetchone()
                 if rev_row:
                     rev_field = row_to_field(rev_row)
                     rev_multi = bool(rev_field["config"].get("allow_multiple", True))
@@ -637,51 +738,49 @@ def sync_item_links(
                     added = [x for x in valid_ids if x not in set(old_ids)]
                     for dst_id in removed:
                         conn.execute(
-                            "DELETE FROM data_links WHERE src_item_id = ? AND src_field_id = ? AND dst_item_id = ?",
+                            f"DELETE FROM {prefix}data_links WHERE src_item_id = ? AND src_field_id = ? AND dst_item_id = ?",
                             (dst_id, rev_fid, item_id),
                         )
                         _mutate_target_json_link(
-                            conn, dst_id, rev_field["field_key"], item_id,
-                            add=False, allow_multiple=rev_multi, now_iso=now_iso,
+                            conn, dst_pool_id, dst_id, rev_field, item_id,
+                            add=False, allow_multiple=rev_multi, now_iso=now_iso, schema=schema,
                         )
                     for dst_id in added:
                         if not rev_multi:
                             conn.execute(
-                                "DELETE FROM data_links WHERE src_item_id = ? AND src_field_id = ?",
+                                f"DELETE FROM {prefix}data_links WHERE src_item_id = ? AND src_field_id = ?",
                                 (dst_id, rev_fid),
                             )
                         exists = conn.execute(
-                            "SELECT 1 FROM data_links WHERE src_item_id = ? AND src_field_id = ? AND dst_item_id = ?",
+                            f"SELECT 1 FROM {prefix}data_links WHERE src_item_id = ? AND src_field_id = ? AND dst_item_id = ?",
                             (dst_id, rev_fid, item_id),
                         ).fetchone()
                         if not exists:
                             max_seq = conn.execute(
-                                "SELECT COALESCE(MAX(seq), -1) FROM data_links WHERE src_item_id = ? AND src_field_id = ?",
+                                f"SELECT COALESCE(MAX(seq), -1) FROM {prefix}data_links WHERE src_item_id = ? AND src_field_id = ?",
                                 (dst_id, rev_fid),
                             ).fetchone()[0]
                             conn.execute(
-                                """
-                                INSERT INTO data_links (id, src_pool_id, src_item_id, src_field_id, dst_pool_id, dst_item_id, seq)
+                                f"""
+                                INSERT INTO {prefix}data_links (id, src_pool_id, src_item_id, src_field_id, dst_pool_id, dst_item_id, seq)
                                 VALUES (?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (new_id("lnk"), dst_pool_id, dst_id, rev_fid, pool_id, item_id, max_seq + 1),
                             )
                         _mutate_target_json_link(
-                            conn, dst_id, rev_field["field_key"], item_id,
-                            add=True, allow_multiple=rev_multi, now_iso=now_iso,
+                            conn, dst_pool_id, dst_id, rev_field, item_id,
+                            add=True, allow_multiple=rev_multi, now_iso=now_iso, schema=schema,
                         )
 
         if fkey not in val_obj and fname in val_obj:
             val_obj.pop(fname, None)
         val_obj[fkey] = valid_ids
-        changed = True
-
-    if changed:
-        encoded = json.dumps(val_obj, ensure_ascii=False)
-        conn.execute(
-            "UPDATE data_pool_items SET value_json = ?, raw_text = ? WHERE id = ?",
-            (encoded, encoded, item_id),
-        )
+        cname = ensure_field_column(conn, pool_id, f, schema=schema)
+        if cname:
+            conn.execute(
+                f"UPDATE {prefix}{src_tbl} SET {cname} = ? WHERE row_uid = ?",
+                (encode_cell_value("link", valid_ids), item_id),
+            )
     return val_obj
 
 
@@ -721,6 +820,9 @@ def resolve_pool_rows(
     pool: dict[str, Any],
     items: list[dict[str, Any]],
     fields: list[dict[str, Any]],
+    *,
+    schema: str = "",
+    blob_store: Optional[BlobStore] = None,
 ) -> list[dict[str, Any]]:
     """Enrich rows with `resolved` values for link, lookup, rollup, and masked secret_ref fields."""
     if not items:
@@ -734,21 +836,24 @@ def resolve_pool_rows(
     if not (link_fields or lookup_fields or rollup_fields or secret_fields):
         return items
 
-    item_ids = [it["id"] for it in items]
-    marks = ",".join("?" for _ in item_ids)
-    link_rows = conn.execute(
-        f"SELECT src_item_id, src_field_id, dst_pool_id, dst_item_id FROM data_links WHERE src_item_id IN ({marks}) ORDER BY seq ASC",
-        item_ids,
-    ).fetchall()
+    prefix = f"{schema}." if schema else ""
+    item_ids = [it["id"] for it in items if it.get("id")]
+    link_rows = []
+    if item_ids:
+        marks = ",".join("?" for _ in item_ids)
+        link_rows = conn.execute(
+            f"SELECT src_item_id, src_field_id, dst_pool_id, dst_item_id FROM {prefix}data_links WHERE src_item_id IN ({marks}) ORDER BY seq ASC",
+            item_ids,
+        ).fetchall()
 
     # Group links: (src_item_id, src_field_id) -> [dst_item_id]
     links_map: dict[tuple[str, str], list[str]] = {}
     dst_pool_ids: set[str] = set()
-    dst_item_ids: set[str] = set()
+    dst_ids_by_pool: dict[str, set[str]] = {}
     for lr in link_rows:
         links_map.setdefault((lr["src_item_id"], lr["src_field_id"]), []).append(lr["dst_item_id"])
         dst_pool_ids.add(lr["dst_pool_id"])
-        dst_item_ids.add(lr["dst_item_id"])
+        dst_ids_by_pool.setdefault(lr["dst_pool_id"], set()).add(lr["dst_item_id"])
 
     # Also honor direct IDs stored in cells if data_links wasn't populated yet
     for it in items:
@@ -761,49 +866,45 @@ def resolve_pool_rows(
                 ids = _normalize_link_ids(val.get(lf["field_key"]), allow_multiple=True)
                 if ids:
                     links_map[key] = ids
-                    dst_item_ids.update(ids)
-                    if lf["config"].get("target_pool_id"):
-                        dst_pool_ids.add(lf["config"]["target_pool_id"])
-
-    dst_items: dict[str, dict[str, Any]] = {}
-    if dst_item_ids:
-        dm = ",".join("?" for _ in dst_item_ids)
-        for r in conn.execute(
-            f"SELECT id, pool_id, seq, value_json, raw_text, status FROM data_pool_items WHERE id IN ({dm})",
-            list(dst_item_ids),
-        ).fetchall():
-            dst_items[r["id"]] = {
-                "id": r["id"],
-                "pool_id": r["pool_id"],
-                "seq": r["seq"],
-                "value": json.loads(r["value_json"]),
-                "raw_text": r["raw_text"],
-                "status": r["status"],
-            }
+                    tp = str(lf["config"].get("target_pool_id") or "")
+                    if tp:
+                        dst_pool_ids.add(tp)
+                        dst_ids_by_pool.setdefault(tp, set()).update(ids)
 
     dst_fields_by_pool: dict[str, list[dict[str, Any]]] = {}
     dst_primary_by_pool: dict[str, str] = {}
     if dst_pool_ids:
         pm = ",".join("?" for _ in dst_pool_ids)
         for pr in conn.execute(
-            f"SELECT id, primary_field_id FROM data_pools WHERE id IN ({pm})",
+            f"SELECT id, primary_field_id FROM {prefix}data_pools WHERE id IN ({pm})",
             list(dst_pool_ids),
         ).fetchall():
             dst_primary_by_pool[pr["id"]] = pr["primary_field_id"] or ""
-            dst_fields_by_pool[pr["id"]] = list_fields(conn, pr["id"])
+            dst_fields_by_pool[pr["id"]] = list_fields(conn, pr["id"], schema=schema)
+
+    dst_items: dict[str, dict[str, Any]] = {}
+    for dpid, dids in dst_ids_by_pool.items():
+        if not dids:
+            continue
+        dtbl = pool_table_name(dpid)
+        dfields = dst_fields_by_pool.get(dpid, [])
+        dm = ",".join("?" for _ in dids)
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM {prefix}{dtbl} WHERE row_uid IN ({dm})",
+                list(dids),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for r in rows:
+            decoded = decode_physical_row(r, dpid, dfields, blob_store)
+            dst_items[decoded["id"]] = decoded
 
     # Cache nested lookup resolution to avoid N+1 on chained lookups
-    nested_resolved_cache: dict[str, list[dict[str, Any]]] = {}
     for dpid in dst_pool_ids:
         dp_items = [di for di in dst_items.values() if di["pool_id"] == dpid]
         dp_fields = dst_fields_by_pool.get(dpid, [])
-        # One hop nested resolution for lookup chains (e.g. Task -> Account -> Proxy)
         if any(f["field_type"] in ("link", "lookup", "rollup", "secret_ref") for f in dp_fields):
-            # Only resolve one level deep to keep cycle-free & bounded
-            simple_dp = {"id": dpid, "primary_field_id": dst_primary_by_pool.get(dpid, "")}
-            for di in dp_items:
-                nested_resolved_cache[di["id"]] = di
-            # Resolve target items' own link/secret fields without recursion into deep rollup
             for di in dp_items:
                 di_res: dict[str, Any] = {}
                 val = di.get("value")
@@ -816,37 +917,41 @@ def resolve_pool_rows(
                             sub_ids = [
                                 lr["dst_item_id"]
                                 for lr in conn.execute(
-                                    "SELECT dst_item_id FROM data_links WHERE src_item_id = ? AND src_field_id = ? ORDER BY seq ASC",
+                                    f"SELECT dst_item_id FROM {prefix}data_links WHERE src_item_id = ? AND src_field_id = ? ORDER BY seq ASC",
                                     (di["id"], df["id"]),
                                 ).fetchall()
                             ]
                             sub_pool_id = df["config"].get("target_pool_id", "")
-                            sub_fields = list_fields(conn, sub_pool_id) if sub_pool_id else []
+                            sub_fields = list_fields(conn, sub_pool_id, schema=schema) if sub_pool_id else []
                             sub_primary = ""
                             if sub_pool_id:
-                                spr = conn.execute("SELECT primary_field_id FROM data_pools WHERE id = ?", (sub_pool_id,)).fetchone()
+                                spr = conn.execute(
+                                    f"SELECT primary_field_id FROM {prefix}data_pools WHERE id = ?", (sub_pool_id,)
+                                ).fetchone()
                                 sub_primary = (spr["primary_field_id"] or "") if spr else ""
                             sub_list = []
-                            for sid in sub_ids:
-                                srow = conn.execute(
-                                    "SELECT id, pool_id, seq, value_json, raw_text, status FROM data_pool_items WHERE id = ?",
-                                    (sid,),
-                                ).fetchone()
-                                if srow:
-                                    sdict = {
-                                        "id": srow["id"],
-                                        "pool_id": srow["pool_id"],
-                                        "seq": srow["seq"],
-                                        "value": json.loads(srow["value_json"]),
-                                        "raw_text": srow["raw_text"],
-                                        "status": srow["status"],
+                            if sub_ids and sub_pool_id:
+                                stbl = pool_table_name(sub_pool_id)
+                                sm = ",".join("?" for _ in sub_ids)
+                                try:
+                                    srows = {
+                                        r["row_uid"]: decode_physical_row(r, sub_pool_id, sub_fields, blob_store)
+                                        for r in conn.execute(
+                                            f"SELECT * FROM {prefix}{stbl} WHERE row_uid IN ({sm})",
+                                            sub_ids,
+                                        ).fetchall()
                                     }
-                                    sub_list.append({
-                                        "id": sid,
-                                        "pool_id": srow["pool_id"],
-                                        "status": srow["status"],
-                                        "label": _item_display_label(sdict, sub_primary, sub_fields),
-                                    })
+                                except sqlite3.OperationalError:
+                                    srows = {}
+                                for sid in sub_ids:
+                                    sdict = srows.get(sid)
+                                    if sdict:
+                                        sub_list.append({
+                                            "id": sid,
+                                            "pool_id": sub_pool_id,
+                                            "status": sdict["status"],
+                                            "label": _item_display_label(sdict, sub_primary, sub_fields),
+                                        })
                             di_res[df["field_key"]] = sub_list
                 di["_nested_resolved"] = di_res
 

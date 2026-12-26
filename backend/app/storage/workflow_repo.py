@@ -102,6 +102,67 @@ class WorkflowRepositoryMixin:
         with self._tx() as conn:
             return conn.execute("SELECT 1 FROM workflows WHERE id = ?", (workflow_id,)).fetchone() is not None
 
+    def sync_workflows_for_pool_rename(self, pool_id: str, old_name: str, new_name: str) -> list[str]:
+        """Cascade a pool rename to structured workflow steps and their generated script mirrors."""
+        if not pool_id or not new_name or old_name == new_name:
+            return []
+        synced_ids: list[str] = []
+        pool_step_types = {"pool_pop", "pool_push", "pool_update", "pool_find"}
+
+        def _rebind_nodes(nodes: list[dict[str, Any]]) -> bool:
+            changed = False
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                params = node.get("params")
+                if isinstance(params, dict) and (
+                    node.get("type") in pool_step_types
+                    or (node.get("type") == "loop" and params.get("loop_mode") == "data_pool")
+                ):
+                    pid = str(params.get("pool_id") or "").strip()
+                    pname = str(params.get("pool_name") or "").strip()
+                    if pid == pool_id or pname in (pool_id, old_name):
+                        if params.get("pool_id") != pool_id or params.get("pool_name") != new_name:
+                            params["pool_id"] = pool_id
+                            params["pool_name"] = new_name
+                            changed = True
+                for branch in ("children", "else_children"):
+                    sub = node.get(branch)
+                    if isinstance(sub, list) and sub:
+                        if _rebind_nodes(sub):
+                            changed = True
+            return changed
+
+        now = utc_now_iso()
+        with self._tx() as conn:  # type: ignore[attr-defined]
+            rows = conn.execute(
+                "SELECT id, name, mode, steps_json, script_code, variables_json FROM workflows"
+            ).fetchall()
+            for row in rows:
+                try:
+                    raw_steps = json.loads(row["steps_json"] or "[]")
+                except Exception:
+                    continue
+                if not isinstance(raw_steps, list) or not raw_steps:
+                    continue
+                if not _rebind_nodes(raw_steps):
+                    continue
+                new_steps_json = json.dumps(raw_steps, ensure_ascii=False)
+                new_script = row["script_code"] or ""
+                if (row["mode"] or "steps") != "script" and new_script:
+                    try:
+                        from app.core.code_sync import steps_to_python
+                        step_models = [WorkflowStep(**s) for s in raw_steps]
+                        new_script = steps_to_python(step_models)
+                    except Exception:
+                        pass
+                conn.execute(
+                    "UPDATE workflows SET steps_json = ?, script_code = ?, updated_at = ? WHERE id = ?",
+                    (new_steps_json, new_script, now, row["id"]),
+                )
+                synced_ids.append(row["id"])
+        return synced_ids
+
     def get_workflow(self, workflow_id: str) -> Optional[Workflow]:
         with self._tx() as conn:  # type: ignore[attr-defined]
             row = conn.execute("SELECT * FROM workflows WHERE id = ?", (workflow_id,)).fetchone()

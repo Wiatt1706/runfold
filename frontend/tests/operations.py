@@ -342,7 +342,7 @@ def check_workspace(db):
         with page.expect_request(lambda req: req.method == "PUT" and "/api/schedules/" in req.url) as edited:
             click("Save schedule")
         assert "version_id" not in edited.value.post_data_json
-        page.get_by_text("Every 300 s", exact=False).wait_for()
+        schedule_row.get_by_text("Every 5 min", exact=False).wait_for()
         assert not db.list_schedules()[0].enabled
         assert db.list_schedules()[0].version_id == inventory_v1["id"]
         click("Run now")

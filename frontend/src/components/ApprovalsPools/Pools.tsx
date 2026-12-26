@@ -1,29 +1,32 @@
 import { AssistantText } from '../ui/AssistantText'
 import { LiveReply, useReplyProgress } from '../ui/LiveReply'
 import { UsageBadge } from '../ui/UsageBadge'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import * as Popover from '@radix-ui/react-popover'
 import {
   Check, ChevronDown, Columns3, PanelLeftClose, PanelLeftOpen, Copy, Database, DatabaseZap, Download, Ellipsis, Link2,
-  Kanban, ListFilter, ListRestart, Pencil, Plus, Search, Sparkles, Table2, Trash2, Upload,
+  Kanban, ListFilter, ListRestart, Pencil, Plus, Search, Sparkles, Table2, Trash2, Upload, Workflow,
 } from 'lucide-react'
 import { t } from '../../locale'
-import { api } from '../../api/client'
+import { api, type BoundWorkflow, type PoolDateRange } from '../../api/client'
 import type { AIUsageSummary, DataField, DataFieldType, DataPool, DataPoolItem, DataView, PoolReviewDecision, ViewSortRule } from '../../types'
 import { hasLockedPoolRows, isPoolRowLocked, poolStates, reviewActions } from '../../utils/poolRows'
-import { Back, Empty, OpsDialog, Pager, Refresh, SearchBox, downloadText, useConfirmation } from '../Operations'
+import { Back, Empty, OpsDialog, Pager, Refresh, SearchBox, useConfirmation } from '../Operations'
 import type { ActiveRunInfo, ApprovalItem } from '../../types'
 
 export interface PoolsProps {
   approvals: ApprovalItem[]
   activeRuns: ActiveRunInfo[]
   pools: DataPool[]
+  onOpenWorkflow: (id: string) => void
   onRefresh: () => Promise<void>
   onOpenMobileModal: () => void
   onNotify: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void
 }
 type Props = PoolsProps
 import { ImportRecords } from './ImportRecords'
+import { ExportRecords } from './ExportRecords'
+import { DateSummary, PoolDates } from './PoolDates'
 import type { NewRows } from './PasteRecords'
 import { PoolRecords, RecordDrawer } from './PoolRecords'
 import { FieldDialog, KanbanBoard, ViewDialog } from './TableModals'
@@ -40,6 +43,7 @@ const descriptions = {
 }
 const createLabel = t('新建数据池', 'New pool')
 const importLabel = t('导入数据', 'Import data')
+const exportLabel = t('导出数据', 'Export data')
 export type Act = (fn: () => Promise<unknown>) => Promise<void>
 
 const EMPTY_NEW_RECORD = (pool: DataPool): DataPoolItem => {
@@ -58,7 +62,7 @@ const EMPTY_NEW_RECORD = (pool: DataPool): DataPoolItem => {
   }
 }
 
-export function Pools({ pools, onRefresh, onNotify }: Props) {
+export function Pools({ pools, onRefresh, onNotify, onOpenWorkflow }: Props) {
   const [id, choose] = useState('')
   const [detail, show] = useState(false)
   const [search, find] = useState('')
@@ -79,6 +83,41 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
   const [busy, setBusy] = useState(false)
   const [revision, refresh] = useState(0)
   const [collapsed, fold] = useState(false)
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number }>()
+  const [wholePool, exportWhole] = useState<DataPool>()
+  const [bindings, setBindings] = useState<BoundWorkflow[]>()
+  const [bindingsFailed, setBindingsFailed] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    api.poolBindings(controller.signal).then(list => {
+      if (!controller.signal.aborted) { setBindings(list); setBindingsFailed(false) }
+    }).catch(() => {
+      if (!controller.signal.aborted) setBindingsFailed(true)
+    })
+    return () => controller.abort()
+  }, [revision])
+  const byPool = useMemo(() => {
+    const index = new Map<string, BoundWorkflow[]>()
+    const names = new Map(pools.map(p => [p.name, p.id]))
+    const ids = new Set(pools.map(p => p.id))
+    for (const workflow of bindings || []) {
+      const targets = new Set(workflow.refs.map(ref => ids.has(ref) ? ref : names.get(ref)))
+      for (const target of targets) {
+        if (!target) continue
+        const list = index.get(target) || []
+        list.push(workflow)
+        index.set(target, list)
+      }
+    }
+    return index
+  }, [bindings, pools])
+  const contextPool = pools.find(p => p.id === menu?.id)
+  function openMenu(event: React.MouseEvent, pool: DataPool) {
+    event.preventDefault()
+    if (busy) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    setMenu({ id: pool.id, x: event.clientX || rect.left, y: event.clientY || rect.bottom })
+  }
   const list = pools.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(search.trim().toLowerCase()))
   const active = pools.find(p => p.id === id) || pools[0]
   // Pin the visible pool when background runs reorder the list by update time.
@@ -172,29 +211,87 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
           {!list.length && <Empty icon={Search} title={t('没有匹配的数据池', 'No matching pools')}>
             <button onClick={() => find('')}>{t('清除搜索', 'Clear search')}</button>
           </Empty>}
-          {list.map(p => (
-            <button key={p.id} aria-current={active.id === p.id} className="ops-row pool-row"
-              title={[p.name, modes[p.mode], p.description].filter(Boolean).join(' · ')}
-              disabled={busy} onClick={() => { choose(p.id); show(true) }}>
-              <Table2 />
-              <span className="truncate">{p.name}</span>
-              {!!p.review_count && <span className="pool-alert" title={poolStates.review + ' ' + p.review_count}>!</span>}
-              <span className="pool-row-count">{p.available_count}<span> / {p.total_count}</span></span>
-            </button>
-          ))}
+          {list.map(p => {
+            const linked = byPool.get(p.id) || []
+            const editLabel = t('编辑数据池 ', 'Edit pool ') + p.name
+            const linksLabel = t('关联流程', 'Linked workflows') + ' · ' + linked.length
+            return <div key={p.id} className="pool-list-item" data-active={active.id === p.id}
+              onContextMenu={event => openMenu(event, p)}>
+              <button aria-current={active.id === p.id} className="ops-row pool-row"
+                title={[p.name, modes[p.mode], p.description, linked.length ? linksLabel : ''].filter(Boolean).join(' · ')}
+                disabled={busy} onClick={() => { choose(p.id); show(true) }}>
+                <span className="pool-row-name">
+                  <span className="truncate">{p.name}</span>
+                  {!!p.review_count && <span className="pool-alert" title={poolStates.review + ' ' + p.review_count}>!</span>}
+                  {!!linked.length && <span className="pool-linked-dot" aria-label={linksLabel} />}
+                </span>
+                <span className="pool-row-count">{p.available_count}<span> / {p.total_count}</span></span>
+              </button>
+              <div className="pool-row-tools">
+                {!!linked.length && <button className="ghost icon-btn pool-links" title={linked.map(w => w.name).join(' · ')}
+                  aria-label={p.name + ' · ' + linksLabel} disabled={busy} onClick={event => openMenu(event, p)}>
+                  <Workflow />
+                </button>}
+                <button className="ghost icon-btn pool-quick-edit" disabled={busy} title={editLabel}
+                  aria-label={editLabel} onClick={() => edit(p)}><Pencil /></button>
+              </div>
+            </div>
+          })}
+          {bindingsFailed && <small role="alert">{t('流程关联加载失败，请刷新', 'Could not load workflows. Refresh to retry.')}</small>}
         </div>
       </div>
       {active && <PoolDetail key={active.id} pool={active} allPools={pools} revision={revision} busy={busy}
+        contextMenu={event => openMenu(event, active)}
         act={act} edit={() => edit(active)} notify={onNotify} back={() => show(false)}
         collapsed={collapsed} fold={fold} reload={onRefresh} />}
     </div>}
+    {menu && contextPool && <Popover.Root open onOpenChange={open => { if (!open) setMenu(undefined) }}>
+      <Popover.Anchor style={{ position: 'fixed', left: menu.x, top: menu.y, pointerEvents: 'none' }} />
+      <Popover.Portal>
+        <Popover.Content className="ops-ui pool-menu pool-context-menu" align="start" collisionPadding={8}
+          onCloseAutoFocus={e => e.preventDefault()} onClick={() => setMenu(undefined)}>
+          <strong className="truncate">{contextPool.name}</strong>
+          <button className="ghost" onClick={() => edit(contextPool)}><Pencil />{t('编辑数据池', 'Edit pool')}</button>
+          <button className="ghost" onClick={() => { choose(contextPool.id); show(true) }}>
+            <Table2 />{t('打开数据表', 'Open table')}
+          </button>
+          <button className="ghost" disabled={!contextPool.total_count} onClick={() => exportWhole(contextPool)}>
+            <Download />{t('导出整表', 'Export entire table')}
+          </button>
+          <span className="pool-menu-sep" />
+          <small>{bindingsFailed ? t('关联加载失败', 'Could not load workflows')
+            : !bindings ? t('加载中…', 'Loading…') : byPool.has(contextPool.id)
+            ? t('关联流程', 'Linked workflows') : t('未发现直接关联的流程', 'No direct workflow references')}</small>
+          {byPool.get(contextPool.id)?.map(w => <button key={w.id} className="ghost" title={w.name}
+            onClick={() => onOpenWorkflow(w.id)}><Workflow /><span className="truncate">{w.name}</span></button>)}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>}
+    {wholePool && <ExportRecords pool={wholePool} close={() => exportWhole(undefined)} />}
     {form !== undefined && <PoolForm value={form} busy={busy} close={() => edit(undefined)}
+      autoBindings={form ? byPool.get(form.id)?.filter(w =>
+        (w.structured_refs || []).some(ref => ref === form.id || ref === form.name)
+      ) : undefined}
+      scriptBindings={form ? byPool.get(form.id)?.filter(w =>
+        (w.script_refs || []).includes(form.name)
+      ) : undefined}
       save={payload => act(async () => {
-        const saved = form ? await api.updatePool(form.id, payload) : await api.createPool(payload)
-        choose(saved.id)
-        find('')
+        if (form) {
+          const updated = await api.updatePool(form.id, payload)
+          const synced = updated.synced_workflows || 0
+          onNotify(
+            synced > 0
+              ? t(`数据池已更新，已自动同步 ${synced} 个关联流程`, `Pool updated · Synced ${synced} linked workflow(s)`)
+              : t('数据池已更新', 'Pool updated'),
+            'success'
+          )
+        } else {
+          const saved = await api.createPool(payload)
+          choose(saved.id)
+          find('')
+          show(true)
+        }
         edit(undefined)
-        show(true)
       })} />}
     {aiOpen && <OpsDialog icon={Sparkles} title={t('AI 智能建表', 'Generate Tables with AI')} busy={busy} close={closeAI}>
       {aiReply ? <>
@@ -233,13 +330,16 @@ export function Pools({ pools, onRefresh, onNotify }: Props) {
   </div>
 }
 
-function PoolForm({ value, busy, save, close }: {
+function PoolForm({ value, busy, save, close, autoBindings, scriptBindings }: {
+  autoBindings?: BoundWorkflow[]
+  scriptBindings?: BoundWorkflow[]
   value: DataPool | null
   busy: boolean
   save: (data: Pick<DataPool, 'name' | 'mode' | 'description'> & { fields?: Array<{ name: string; field_type: DataFieldType; config?: Record<string, any> }> }) => void
   close: () => void
 }) {
   const [mode, setMode] = useState<DataPool['mode']>(value?.mode || 'consume_once')
+  const [name, setName] = useState(value?.name || '')
   const [names, setNames] = useState('')
   const columns = names.split(/[,，、\t]/).map(name => name.trim()).filter(Boolean)
   const duplicate = new Set(columns).size !== columns.length
@@ -276,8 +376,17 @@ function PoolForm({ value, busy, save, close }: {
     }}>
       <div className="ops-body stack scroll">
         <label className="field">{t('名称', 'Name')}
-          <input name="name" autoFocus required pattern=".*\S.*" defaultValue={value?.name} placeholder={t('例如，待处理订单', 'e.g. Incoming orders')} />
+          <input name="name" autoFocus required pattern=".*\S.*" value={name} onChange={e => setName(e.target.value)}
+            placeholder={t('例如，待处理订单', 'e.g. Incoming orders')} />
         </label>
+        {!!autoBindings?.length && name.trim() !== value?.name && <p className="note" role="status">
+          {t('以下关联流程将自动同步新名称，无需手动重新绑定：', 'These linked workflows will update automatically on save:')}
+          <br />{autoBindings.map(w => w.name).join(' · ')}
+        </p>}
+        {!!scriptBindings?.length && name.trim() !== value?.name && <p className="note warn" role="alert">
+          {t('以下流程在手写脚本中按原名称引用此表，改名后请检查脚本中的表名：', 'These workflows reference this pool by name in custom scripts. Review those scripts after renaming:')}
+          <br />{scriptBindings.map(w => w.name).join(' · ')}
+        </p>}
         <label className="field">{t('说明', 'Description')}
           <input name="description" defaultValue={value?.description} placeholder={t('选填', 'Optional')} />
         </label>
@@ -320,6 +429,7 @@ function PoolForm({ value, busy, save, close }: {
 }
 
 type DetailProps = {
+  contextMenu: (event: React.MouseEvent) => void
   pool: DataPool
   allPools: DataPool[]
   revision: number
@@ -333,15 +443,17 @@ type DetailProps = {
   reload: Props['onRefresh']
 }
 
-function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, collapsed, fold, reload }: DetailProps) {
+function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, collapsed, fold, reload, contextMenu }: DetailProps) {
   const [data, setData] = useState<Awaited<ReturnType<typeof api.poolPage>>>()
   const [error, report] = useState('')
   const [query, search] = useState('')
   const [status, filter] = useState('')
+  const [dates, setDates] = useState<PoolDateRange | null>(null)
   const [viewId, setViewId] = useState('')
   const [page, go] = useState(1)
   const [selected, select] = useState<string[]>([])
   const [importing, toggle] = useState(false)
+  const [exporting, setExporting] = useState(false)
   const [record, inspect] = useState<DataPoolItem>()
   const [viewsOpen, setViewsOpen] = useState(false)
   const [sort, setSort] = useState<ViewSortRule>()
@@ -363,12 +475,16 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
   const locked = hasLockedPoolRows(currentPool)
   const views = data?.views || pool.views || []
   const activeView = views.find(v => v.id === viewId)
+  const filters = useMemo(() => ({
+    query: query.trim(), status, view_id: viewId, ...dates,
+    ...(sort ? { sort_field: sort.field, direction: sort.direction } : {}),
+  }), [query, status, viewId, dates, sort])
 
   useEffect(() => {
     const controller = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const next = await api.poolPage(id, page, query.trim(), status, controller.signal, viewId, sort)
+        const next = await api.poolPage(id, page, filters, controller.signal)
         if (controller.signal.aborted) return
         setData(next)
         report('')
@@ -379,10 +495,14 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
       }
     }, query ? 180 : 0)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [id, updated_at, total_count, available_count, claimed_count, review_count, revision, tick, page, status, query, viewId, sort])
+  }, [id, updated_at, total_count, available_count, claimed_count, review_count, revision, tick, page, filters])
 
-  function changePage(next: number, value = query, state = status, nextView = viewId) {
-    if (next === page && value === query && state === status && nextView === viewId) return
+  function changeDates(range: PoolDateRange | null) {
+    changePage(1, query, status, viewId, range)
+  }
+  function changePage(next: number, value = query, state = status, nextView = viewId, range = dates) {
+    if (next === page && value === query && state === status && nextView === viewId && range === dates) return
+    setDates(range)
     search(value)
     filter(state)
     if (nextView !== viewId) {
@@ -487,7 +607,7 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
   }
 
   return <div className="ops-detail">
-    <div className="pool-detail-head">
+    <div className="pool-detail-head" onContextMenu={contextMenu}>
       <Back label={t('返回数据池', 'Back to pools')} onClick={back} />
       <button className="icon-btn ghost pool-fold" title={listToggle} aria-label={listToggle} onClick={() => fold(!collapsed)}>
         {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
@@ -499,6 +619,9 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
       <div className="tools">
           <Refresh busy={busy} onClick={() => act(async () => {})} />
           <button disabled={busy} onClick={() => toggle(true)} title={importLabel} aria-label={importLabel}><Upload /><span>{importLabel}</span></button>
+          <button disabled={busy || !data || !total_count} onClick={() => setExporting(true)} title={exportLabel} aria-label={exportLabel}>
+            <Download /><span>{t('导出', 'Export')}</span>
+          </button>
           <button className="pool-add-field" title={t('添加字段', 'Add field')} aria-label={t('添加字段', 'Add field')}
             disabled={busy} onClick={() => setFieldModal(null)}><Columns3 /><span>{t('添加字段', 'Add field')}</span></button>
           <button className="primary" disabled={busy} onClick={() => inspect(EMPTY_NEW_RECORD(currentPool))}><Plus />{t('新增行', 'Add row')}</button>
@@ -559,13 +682,15 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
             {label} <span>{n}</span>
           </button>)}
       </div>
+      <PoolDates value={dates} change={changeDates} />
       <SearchBox value={query} change={value => changePage(1, value)} label={t('搜索内容或运行 ID', 'Search records or run ID')} />
     </div>
+    <DateSummary value={dates} change={changeDates} />
     {!!checked.length && <div className="bar ops-selection">
       <button className="ghost" onClick={() => select([])}>{t('取消选择', 'Deselect')} · {checked.length}</button>
       <div className="tools">
         <button onClick={() => copy(checked)}><Copy />{copyLabel}</button>
-        <button onClick={() => downloadText(JSON.stringify(checked.map(i => i.value), null, 2), pool.name + '.json')}>
+        <button disabled={busy} onClick={() => setExporting(true)}>
           <Download />{t('导出', 'Export')}
         </button>
         <button className="danger" disabled={busy || checked.some(isPoolRowLocked)} onClick={() => remove(checked)}><Trash2 />{t('删除', 'Delete')}</button>
@@ -606,9 +731,9 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
               void saveEdit(api.editPoolItem(id, item.id, item.raw_text, text))
             }}
             loading={!data}
-            empty={total_count || query || status || viewId
+            empty={total_count || query || status || viewId || dates
               ? <Empty icon={Search} title={t('没有匹配的记录', 'No matches')}>
-                  <button onClick={() => changePage(1, '', '', '')}>{clearLabel}</button>
+                  <button onClick={() => changePage(1, '', '', '', null)}>{clearLabel}</button>
                 </Empty>
               : <Empty icon={Table2} title={t('从第一行开始', 'Enter your first row')}>
                   <p>{t('在上方输入并按回车保存，或从表格粘贴多行。', 'Type above and press Enter, or paste rows from a spreadsheet.')}</p>
@@ -626,6 +751,8 @@ function PoolDetail({ pool, allPools, revision, busy, act, edit, notify, back, c
       </small>
       <Pager page={data.page} pages={data.pages} change={changePage} disabled={busy} label={t('数据分页', 'Record pages')}/>
     </div>}
+    {exporting && data && <ExportRecords pool={data} selected={checked.map(item => item.id)}
+      filters={filters} close={() => setExporting(false)} />}
     {record && (
       <RecordDrawer
         pool={currentPool}

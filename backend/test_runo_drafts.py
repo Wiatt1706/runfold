@@ -39,9 +39,13 @@ class RunoDraftTests(TestCase):
 
     def snapshot(self):
         with self.db._tx() as conn:
-            return {table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in (
-                "workflows", "runs", "data_pools", "data_fields", "data_pool_items", "schedules",
+            counts = {table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in (
+                "workflows", "runs", "data_pools", "data_fields", "schedules",
             )}
+            counts["data_pool_items"] = conn.execute(
+                "SELECT COALESCE(SUM(total_count), 0) FROM pool_stats"
+            ).fetchone()[0]
+            return counts
 
     def save(self, **body):
         return self.client.post("/api/workflows/save-draft", json=body)

@@ -183,6 +183,7 @@ export function useStudioRealtime({
           notify(`新远程协助请求：「${evt.data.title}」，已推送至手机客户端`, 'warn')
         } else if (evt.type === 'pool_updated') {
           void refreshPools().catch(() => {})
+          if (evt.data?.synced_workflows) scheduleRefresh()
         } else if (evt.type === 'approval_resolved' || evt.type === 'queue_updated') {
           scheduleRefresh()
         } else if (evt.type === 'toast') {

@@ -251,7 +251,7 @@ class StepExecutor(ABC):
             log_fn(f"▶ 循环第 {idx_num + 1} 轮{f'：{label_str}' if label_str else ''}", "info", step.id, step.name)
             try:
                 if step.children:
-                    with ctx.pool.iteration(str(p.get("pool_name") or ""), pool_row):
+                    with ctx.pool.iteration(str(p.get("pool_id") or p.get("pool_name") or ""), pool_row):
                         self._run_steps_list(step.children, ctx, settings, handle, log_fn, depth + 1, workflow_id=workflow_id)
                 return "ok"
             except _LoopContinueSignal:
@@ -271,9 +271,12 @@ class StepExecutor(ABC):
 
         try:
             if loop_mode == "data_pool":
+                pool_id = str(p.get("pool_id") or "").strip()
                 pool_name = str(p.get("pool_name") or "").strip()
+                pool_ref = pool_id or pool_name
+                pool_label = pool_name or pool_id
                 view_id = str(p.get("view_id") or "").strip()
-                if not pool_name:
+                if not pool_ref:
                     raise ValueError("请在循环步骤中选择一个动态数据池")
                 reliable = p.get("reliable_consume", False)
                 if reliable and not any(child.enabled for child in step.children):
@@ -281,7 +284,7 @@ class StepExecutor(ABC):
                 single_pass = p.get("single_pass", True) is not False
                 seen_cycle_ids: Optional[set[str]] = set() if single_pass else None
                 empty_cooldown_min = max(0.0, float(p.get("empty_cooldown_min") or 0))
-                cache_scope = f"{workflow_id or 'wf'}:{pool_name}"
+                cache_scope = f"{workflow_id or 'wf'}:{pool_ref}"
                 run_empty_keys: set[str] = set()
                 skipped_empty = 0
 
@@ -300,12 +303,13 @@ class StepExecutor(ABC):
                 for idx in range(max_cap):
                     if handle:
                         handle.check_stop()
-                    with ctx.pool.acquire(pool_name, reliable=reliable, view_id=view_id, step_id=step.id,
+                    with ctx.pool.acquire(pool_ref, reliable=reliable, view_id=view_id, step_id=step.id,
                                           check_stop=handle.check_stop if handle else None,
                                           exclude_ids=seen_cycle_ids) as item:
                         if item is None:
-                            log_fn(f"📦 数据池「{pool_name}」无更多可用行（共 {iterations} 条）", "info", step.id, step.name)
+                            log_fn(f"📦 数据池「{pool_label}」无更多可用行（共 {iterations} 条）", "info", step.id, step.name)
                             break
+                        display_label = item.get("pool_name") or pool_label
                         parsed_row = _maybe_parse_json_container(item["value"])
                         q_key = _row_query_key(parsed_row)
                         if q_key and (
@@ -319,7 +323,7 @@ class StepExecutor(ABC):
                         ctx.vars[f"{item_var}_id"] = item["id"]
                         ctx.vars[f"{item_var}_remaining"] = item["remaining"]
                         ctx.vars["last_list_empty"] = False
-                        sig = _run_one_iteration(idx, f"「{pool_name}」(余{item['remaining']})", item)
+                        sig = _run_one_iteration(idx, f"「{display_label}」(余{item['remaining']})", item)
                         iterations += 1
                         if sig == "ok" and ctx.vars.get("last_list_empty") is True and q_key:
                             run_empty_keys.add(q_key)

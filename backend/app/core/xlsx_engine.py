@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from io import BytesIO
 import math
 import os
 from pathlib import Path
 import posixpath
 import re
 import tempfile
+import unicodedata
 from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape, quoteattr
@@ -409,11 +411,20 @@ def _normalize_write_data(data: Any) -> tuple[bool, list[str], list[list[Any]]]:
     return False, [], rows
 
 
-def _build_sheet_xml(rows: list[list[Any]], intern_str: Any) -> bytes:
+def _build_sheet_xml(rows: list[list[Any]], intern_str: Any, *, table: bool = False) -> bytes:
     parts: list[str] = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-        f'<worksheet xmlns="{_MAIN_NS}"><sheetData>',
+        f'<worksheet xmlns="{_MAIN_NS}">',
     ]
+    if table and rows:
+        parts.append('<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
+                     'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>')
+        for index, column in enumerate(zip(*rows[:200]), 1):
+            width = max(sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in str(v)[:48])
+                        for v in column)
+            parts.append(f'<col min="{index}" max="{index}" width="{max(12, min(48, width + 5))}" customWidth="1"/>')
+        parts.append("</cols>")
+    parts.append("<sheetData>")
     for r_idx, row in enumerate(rows):
         r_num = r_idx + 1
         cell_xml: list[str] = []
@@ -429,10 +440,14 @@ def _build_sheet_xml(rows: list[list[Any]], intern_str: Any) -> bytes:
             else:
                 sval = _strip_illegal_xml(str(val))
                 sid = intern_str(sval)
-                cell_xml.append(f'<c r="{ref}" t="s"><v>{sid}</v></c>')
+                style = ' s="1"' if table and r_idx == 0 else ''
+                cell_xml.append(f'<c r="{ref}" t="s"{style}><v>{sid}</v></c>')
         if cell_xml:
             parts.append(f'<row r="{r_num}">{"".join(cell_xml)}</row>')
-    parts.append("</sheetData></worksheet>")
+    parts.append("</sheetData>")
+    if table and rows and rows[0]:
+        parts.append(f'<autoFilter ref="A1:{_index_to_col(len(rows[0]) - 1)}{len(rows)}"/>')
+    parts.append("</worksheet>")
     return "".join(parts).encode("utf-8")
 
 
@@ -494,6 +509,28 @@ def write_xlsx(
     if not sheets:
         sheets = [(target_sheet, [])]
 
+    fd, tmp_path = tempfile.mkstemp(prefix=".runfold-xlsx-", suffix=".xlsx", dir=str(Path(abs_p).parent))
+    os.close(fd)
+    try:
+        _write_package(tmp_path, sheets)
+        os.replace(tmp_path, abs_p)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return abs_p
+
+
+def table_xlsx_bytes(sheet_name: str, rows: list[list[Any]]) -> bytes:
+    """Build a downloadable workbook with a frozen header and filters."""
+    output = BytesIO()
+    _write_package(output, [(_sanitize_sheet_name(sheet_name), rows)], table=True)
+    return output.getvalue()
+
+
+def _write_package(output: str | BytesIO, sheets: list[tuple[str, list[list[Any]]]], *, table: bool = False) -> None:
     sst_list: list[str] = []
     sst_index: dict[str, int] = {}
 
@@ -505,7 +542,7 @@ def write_xlsx(
             sst_list.append(s)
         return idx
 
-    sheet_xmls: list[bytes] = [_build_sheet_xml(rows, _intern) for _, rows in sheets]
+    sheet_xmls: list[bytes] = [_build_sheet_xml(rows, _intern, table=table) for _, rows in sheets]
 
     # Build OpenXML package parts
     ct_overrides = [
@@ -567,11 +604,14 @@ def write_xlsx(
     styles_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         f'<styleSheet xmlns="{_MAIN_NS}">'
-        '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
-        '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><color rgb="FF1E4292"/><name val="Calibri"/></font></fonts>'
+        '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFE9F1FF"/><bgColor indexed="64"/></patternFill></fill></fills>'
         '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
         '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-        '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'
+        '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>'
         "</styleSheet>"
     ).encode("utf-8")
 
@@ -589,23 +629,12 @@ def write_xlsx(
         + "</sst>"
     ).encode("utf-8")
 
-    fd, tmp_path = tempfile.mkstemp(prefix=".runfold-xlsx-", suffix=".xlsx", dir=str(Path(abs_p).parent))
-    os.close(fd)
-    try:
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("[Content_Types].xml", content_types)
-            zf.writestr("_rels/.rels", root_rels)
-            zf.writestr("xl/workbook.xml", workbook_xml)
-            zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml)
-            zf.writestr("xl/styles.xml", styles_xml)
-            zf.writestr("xl/sharedStrings.xml", shared_strings_xml)
-            for i, sxml in enumerate(sheet_xmls, start=1):
-                zf.writestr(f"xl/worksheets/sheet{i}.xml", sxml)
-        os.replace(tmp_path, abs_p)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return abs_p
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml)
+        zf.writestr("xl/styles.xml", styles_xml)
+        zf.writestr("xl/sharedStrings.xml", shared_strings_xml)
+        for i, sxml in enumerate(sheet_xmls, start=1):
+            zf.writestr(f"xl/worksheets/sheet{i}.xml", sxml)

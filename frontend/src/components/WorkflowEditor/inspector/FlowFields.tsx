@@ -239,14 +239,17 @@ export function FlowFields(fields: StepFields) {
           </div>
 
           {p.loop_mode === 'data_pool' ? (() => {
-            const chosenPool = pools.find(pl => pl.name === p.pool_name || pl.id === p.pool_name)
+            const chosenPool = pools.find(pl => (p.pool_id && pl.id === p.pool_id) || pl.name === p.pool_name || pl.id === p.pool_name)
             const poolViews = chosenPool?.views || []
             return (
               <div className="space-y-2.5 p-3 rounded-xl bg-[#fafafa] border border-[#eceef2]">
                 <div>
                   <label className="af-label">选择动态数据池</label>
                   <SimpleSelect className="text-xs" value={chosenPool?.name || p.pool_name || ''}
-                    onValueChange={pool_name => updateParams({ pool_name, view_id: '', reliable_consume: false })}
+                    onValueChange={pool_name => {
+                      const matched = pools.find(pl => pl.name === pool_name || pl.id === pool_name)
+                      updateParams({ pool_id: matched?.id || '', pool_name: matched?.name || pool_name, view_id: '', reliable_consume: false })
+                    }}
                     options={[
                       { value: '', label: '-- 请选择数据池 --' },
                       ...pools.map(pl => ({ value: pl.name, label: `${pl.name} (余 ${pl.available_count} 条)` })),

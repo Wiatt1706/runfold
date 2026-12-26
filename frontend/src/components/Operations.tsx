@@ -119,8 +119,12 @@ export function useConfirmation() {
 }
 
 export function downloadText(text: string, name: string) {
+  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), name)
+}
+
+export function downloadBlob(blob: Blob, name: string) {
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+  a.href = URL.createObjectURL(blob)
   a.download = name
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 2000)

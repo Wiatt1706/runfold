@@ -903,8 +903,9 @@ export function stepLinks(steps: WorkflowStep[], step: WorkflowStep, defaultDela
 export function poolBinding(steps: WorkflowStep[], id: string, pool: {name: string; id: string}) {
   const trail = findStepBreadcrumb(steps, id) || []
   const loops = trail.slice(0, -1).filter(({step}) => ['loop', 'loop_list'].includes(step.type))
-  const matches = (s: WorkflowStep) => s.enabled && !!s.params.pool_name &&
-    [pool.name, pool.id].includes(s.params.pool_name)
+  const matches = (s: WorkflowStep) => s.enabled && (
+    (!!pool.id && s.params.pool_id === pool.id) || (!!s.params.pool_name && [pool.name, pool.id].includes(s.params.pool_name))
+  )
   for (let i = loops.length - 1; i >= 0; i--) {
     const s = loops[i].step
     if (matches(s) && s.params.loop_mode === 'data_pool') {

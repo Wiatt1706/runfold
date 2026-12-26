@@ -326,6 +326,8 @@ export interface DataField {
   config: Record<string, any>
   order_index: number
   is_system?: boolean
+  is_indexed?: boolean
+  is_unique?: boolean
   created_at?: string
   updated_at?: string
 }

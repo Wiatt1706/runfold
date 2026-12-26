@@ -118,7 +118,7 @@ export function Pools({ initialPool = '' }: { initialPool?: string }) {
   const [page, setPage] = useState(1)
   if (pool) return <>
     <button onClick={() => setPool('')}><ArrowLeft/>返回数据池</button>
-    <Resource key={pool + '/' + page} load={signal => api.poolPage(pool, page, '', '', signal)}>{(data, reload) => <>
+    <Resource key={pool + '/' + page} load={signal => api.poolPage(pool, page, {}, signal)}>{(data, reload) => <>
       <h3>{data.name}</h3><small>共 {data.matches} 条记录</small>
       <PoolEntry pool={data} saved={() => page === 1 ? reload() : setPage(1)}/>
       {data.items?.map(item => <RecordEditor key={item.id} item={item} pool={pool} saved={reload}/>)}

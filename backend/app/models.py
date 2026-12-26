@@ -321,6 +321,8 @@ class DataFieldCreate(BaseModel):
     field_type: FieldType = "text"
     config: dict[str, Any] = Field(default_factory=dict)
     create_reverse: bool = True
+    is_indexed: bool = False
+    is_unique: bool = False
 
 
 class DataFieldUpdate(BaseModel):
@@ -329,6 +331,8 @@ class DataFieldUpdate(BaseModel):
     field_type: Optional[FieldType] = None
     config: Optional[dict[str, Any]] = None
     order_index: Optional[int] = None
+    is_indexed: Optional[bool] = None
+    is_unique: Optional[bool] = None
 
 
 class ViewFilterRule(BaseModel):

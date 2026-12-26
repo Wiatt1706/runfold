@@ -247,6 +247,29 @@ import type {
 
 export type Connection = { baseUrl:string; pin:string }
 
+export type PoolTimestamp = 'created_at' | 'updated_at' | 'consumed_at'
+export type BoundWorkflow = {
+  id: string
+  name: string
+  refs: string[]
+  structured_refs?: string[]
+  script_refs?: string[]
+}
+export type PoolDateRange = {
+  date_field: PoolTimestamp
+  date_from?: string
+  date_to?: string
+  time_from?: string
+  time_to?: string
+}
+export type PoolFilters = Partial<PoolDateRange> & {
+  query?: string
+  status?: string
+  view_id?: string
+  sort_field?: string
+  direction?: string
+}
+
 async function request(url: string, init?: RequestInit, target?: Connection) {
   const pin = target ? target.pin : getStoredPin()
   const base = target ? target.baseUrl : resolveApiBase()
@@ -553,17 +576,23 @@ export const api = {
   previewImport: (text: string, csv_file: boolean) =>
     req<unknown[]>('/api/pools/preview', {method: 'POST', body: JSON.stringify({text,csv_file})}),
   listPools: (signal?: AbortSignal) => req<DataPool[]>('/api/pools', { signal }),
+  poolBindings: (signal: AbortSignal) => req<BoundWorkflow[]>('/api/pools/usage/workflows', { signal }),
   aiGenerateTables: (prompt: string, signal?: AbortSignal, onUpdate?: OnChatUpdate) =>
     req<{ reply: string; primary_id: string; artifacts: ArchitectResult['artifacts']; usage?: AIUsageSummary }>('/api/pools/ai-generate', {
       method: 'POST',
       body: JSON.stringify({ prompt, stream: !!onUpdate }), signal,
     }, undefined, onUpdate),
-  poolPage: (id: string, page: number, query: string, status: string, signal: AbortSignal, viewId = '', sort?: ViewSortRule) =>
+  poolPage: (id: string, page: number, filters: PoolFilters, signal: AbortSignal) =>
     req<DataPool & { page: number; pages: number; matches: number }>(
-      `/api/pools/${encodeURIComponent(id)}?` + new URLSearchParams({
-        page: String(page), query, status, ...(viewId ? { view_id: viewId } : {}),
-        ...(sort ? { sort_field: sort.field, direction: sort.direction } : {}),
-      }), { signal }),
+      `/api/pools/${encodeURIComponent(id)}?` + new URLSearchParams({ page: String(page), ...filters }), { signal }),
+  exportPool: async (id: string, options: PoolFilters & {
+    format: 'xlsx' | 'json'; language: string; item_ids?: string[]
+  }) => {
+    const response = await request(`/api/pools/${encodeURIComponent(id)}/export`, {
+      method: 'POST', body: JSON.stringify(options),
+    })
+    return response.blob()
+  },
   editPoolItem: (id: string, itemId: string, previous: string, value: unknown) =>
     req<{ ok: boolean }>(`/api/pools/${encodeURIComponent(id)}/items/${encodeURIComponent(itemId)}`, {
       method: 'PUT', body: JSON.stringify({ previous, value }),
@@ -575,7 +604,7 @@ export const api = {
   createPool: (data: { name: string; description?: string; mode?: string; initial_items?: any[]; fields?: Array<{ name: string; field_key?: string; field_type?: DataFieldType; config?: Record<string, any> }> }) =>
     req<DataPool>('/api/pools', { method: 'POST', body: JSON.stringify(data) }),
   updatePool: (id: string, data: { name?: string; description?: string; mode?: string; primary_field_id?: string; default_view_id?: string }) =>
-    req<DataPool>(`/api/pools/${encodeURIComponent(id)}?summary=true`, { method: 'PUT', body: JSON.stringify(data) }),
+    req<DataPool & { synced_workflows?: number }>(`/api/pools/${encodeURIComponent(id)}?summary=true`, { method: 'PUT', body: JSON.stringify(data) }),
   deletePool: (id: string) => req<{ ok: boolean }>(`/api/pools/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   pushPoolItems: (id: string, payload: { items?: any[]; bulk_text?: string; parse_json_lines?: boolean },
                   options?:{summary?:boolean;signal?:AbortSignal}) =>
@@ -589,9 +618,9 @@ export const api = {
   clearPoolConsumed: (id: string) => req<DataPool>(`/api/pools/${encodeURIComponent(id)}/clear-consumed?summary=true`, { method: 'POST' }),
   createTableTemplate: (templateKey: 'account_proxy' | 'task_pipeline') =>
     req<{ created: string[]; primary_id: string }>(`/api/pools/templates/${encodeURIComponent(templateKey)}`, { method: 'POST' }),
-  createPoolField: (poolId: string, data: { name: string; field_key?: string; field_type: DataFieldType; config?: Record<string, any>; create_reverse?: boolean }) =>
+  createPoolField: (poolId: string, data: { name: string; field_key?: string; field_type: DataFieldType; config?: Record<string, any>; create_reverse?: boolean; is_indexed?: boolean; is_unique?: boolean }) =>
     req<DataField>(`/api/pools/${encodeURIComponent(poolId)}/fields`, { method: 'POST', body: JSON.stringify(data) }),
-  updatePoolField: (poolId: string, fieldId: string, data: { name?: string; field_key?: string; field_type?: DataFieldType; config?: Record<string, any>; order_index?: number }) =>
+  updatePoolField: (poolId: string, fieldId: string, data: { name?: string; field_key?: string; field_type?: DataFieldType; config?: Record<string, any>; order_index?: number; is_indexed?: boolean; is_unique?: boolean }) =>
     req<DataField>(`/api/pools/${encodeURIComponent(poolId)}/fields/${encodeURIComponent(fieldId)}`, { method: 'PUT', body: JSON.stringify(data) }),
   deletePoolField: (poolId: string, fieldId: string) =>
     req<{ ok: boolean }>(`/api/pools/${encodeURIComponent(poolId)}/fields/${encodeURIComponent(fieldId)}`, { method: 'DELETE' }),

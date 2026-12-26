@@ -201,7 +201,7 @@ export function AssistanceFields(fields: StepFields) {
 
       {/* ---- Consumable Data Pool & Multidimensional Table Inspector ---- */}
       {(step.type === 'pool_pop' || step.type === 'pool_push' || step.type === 'pool_update' || step.type === 'pool_find') && (() => {
-        const selectedPool = pools.find(pl => pl.name === p.pool_name || pl.id === p.pool_name)
+        const selectedPool = pools.find(pl => (p.pool_id && pl.id === p.pool_id) || pl.name === p.pool_name || pl.id === p.pool_name)
         const writableFields = (selectedPool?.fields || []).filter(f => !['lookup', 'rollup'].includes(f.field_type))
         const poolViews = selectedPool?.views || []
         const cellsObj: Record<string, any> = p.cells && typeof p.cells === 'object' ? p.cells : {}
@@ -223,8 +223,11 @@ export function AssistanceFields(fields: StepFields) {
               <label className="af-label">{step.type === 'pool_update' ? '目标数据表（留空默认取当前循环表）' : '选择数据表'}</label>
               <SimpleSelect
                 className="text-xs"
-                value={p.pool_name || ''}
-                onValueChange={(v) => updateParam('pool_name', v)}
+                value={selectedPool?.name || p.pool_name || ''}
+                onValueChange={(v) => {
+                  const matched = pools.find(pl => pl.name === v || pl.id === v)
+                  updateParams({ pool_id: matched?.id || '', pool_name: matched?.name || v })
+                }}
                 options={[
                   { value: '', label: step.type === 'pool_update' ? '-- 自动跟随当前循环数据表 --' : '-- 请选择数据表 --' },
                   ...pools.map((pl) => ({
@@ -242,7 +245,7 @@ export function AssistanceFields(fields: StepFields) {
                   ...poolViews.map(v => ({ value: v.id, label: `视图 · ${v.name}` })),
                 ])}
                 {breadcrumb?.some(({ step: parent }) => ['loop', 'loop_list'].includes(parent.type)) &&
-                  pools.some(pl => [pl.name, pl.id].includes(p.pool_name) && pl.mode === 'consume_once') && (
+                  selectedPool?.mode === 'consume_once' && (
                   <label className="flex items-center justify-between gap-2 rounded-xl bg-blue-50 px-3 py-2 text-xs text-blue-800">
                     {p.fresh ? '额外消耗一条' : '同一轮复用同一条'}
                     <Switch checked={!p.fresh} onCheckedChange={v => updateParam('fresh', !v)} />

@@ -1,4 +1,5 @@
 """Browser E2E smoke test for Multidimensional Tables (starter link tables, fields, views, kanban, add row)."""
+import json
 import os
 import sys
 import tempfile
@@ -17,8 +18,12 @@ sys.path.insert(0, str(ROOT / "backend"))
 def check():
     os.environ["AUTOFORGE_DATA_DIR"] = tempfile.mkdtemp(prefix="runfold-mt-")
     from app.api import approvals, blueprints, pools, runs, schedules
-    from app.models import DataFieldCreate, DataPoolCreate
+    from app.models import DataFieldCreate, DataPoolCreate, WorkflowCreate, WorkflowStep
     from app.database import db
+    from app.core.xlsx_engine import read_xlsx
+    workflow = db.create_workflow(WorkflowCreate(name="Ship labels", steps=[
+        WorkflowStep(type="pool_pop", name="Take shipment", params={"pool_name": "Shipments"}),
+    ]))
     app = FastAPI()
     for module in (approvals, blueprints, pools, runs, schedules):
         app.include_router(module.router)
@@ -32,6 +37,8 @@ def check():
             return r.abort()
         if u.path == "/api/runs/stats":
             return r.fulfill(json={})
+        if u.path == "/api/workflows":
+            return r.fulfill(json=[workflow.model_dump(mode="json")])
         if u.path.startswith(("/api/runs", "/api/pools", "/api/approvals", "/api/schedules", "/api/blueprints")):
             res = client.request(
                 req.method,
@@ -42,7 +49,7 @@ def check():
             )
             if res.status_code >= 400:
                 errors.append((u.path, res.status_code, res.text))
-            return r.fulfill(status=res.status_code, body=res.content, content_type="application/json")
+            return r.fulfill(status=res.status_code, body=res.content, content_type=res.headers["content-type"])
         if u.path == "/api/vault/variables":
             return r.fulfill(json=[{"key": "demo_secret", "is_secret": True}, {"key": "plain", "is_secret": False}])
         if u.path.startswith("/api/"):
@@ -194,12 +201,113 @@ def check():
         expect(shipment.locator('[data-type=rollup]')).to_have_text("0")
 
         # Adding a field must not reset the row or hide the new heading behind frozen cells.
-        db.create_pool(DataPoolCreate(name="Wide grid", initial_items=[
+        wide = db.create_pool(DataPoolCreate(name="Wide grid", initial_items=[
             {f"Column {c}": f"R{r} item {c}" for c in range(15)} for r in range(80)
         ]))
+        from app.storage.pool_engine import iso_to_ms, pool_table_name
+        wide_tbl = pool_table_name(wide["id"])
+        with db._pool_tx() as conn:
+            conn.execute(f"""UPDATE {wide_tbl} SET updated_at =
+                         CASE WHEN rid = 72 THEN ? ELSE ? END""", (
+                iso_to_ms("2026-02-01 23:59:59"),
+                iso_to_ms("2026-02-02 00:00:00"),
+            ))
         click("Refresh")
         page.locator(".pool-row").filter(has_text="Wide grid").click()
         grid = page.locator(".pool-table")
+        grid.locator("tbody tr").nth(39).wait_for()
+        # Export the whole pool, then just the selected record. Read back the actual downloads.
+        click("Export data")
+        with page.expect_download() as download:
+            click("Download")
+        assert download.value.suggested_filename == "Wide grid.xlsx"
+        records = read_xlsx(str(download.value.path()))
+        assert len(records) == 80 and records[-1]["Column 0"] == "R79 item 0"
+        grid.get_by_role("checkbox", name="Select record 3", exact=True).check()
+        click("Export")
+        click("JSON")
+        with page.expect_download() as download:
+            click("Download")
+        assert download.value.suggested_filename == "Wide grid.json"
+        records = json.loads(download.value.path().read_text(encoding="utf-8"))
+        assert len(records) == 1 and records[0]["Column 0"] == "R2 item 0"
+        grid.get_by_role("checkbox", name="Select record 3", exact=True).uncheck()
+        search = page.get_by_label("Search records or run ID")
+        search.fill("R71 item")
+        expect(grid.locator("tbody tr")).to_have_count(1)
+        click("Export data")
+        expect(page.get_by_role("button", name="Current results · 1")).to_have_attribute("aria-pressed", "true")
+        click("JSON")
+        with page.expect_download() as download:
+            click("Download")
+        records = json.loads(download.value.path().read_text(encoding="utf-8"))
+        assert len(records) == 1 and records[0]["Column 0"] == "R71 item 0"
+        search.fill("")
+        grid.locator("tbody tr").nth(39).wait_for()
+        # Right-click and pencil actions must target the indicated pool without changing the active one.
+        sidebar = page.locator(".pool-list-item").filter(has_text="Shipments")
+        expect(sidebar.locator(".pool-links")).to_have_attribute("title", "Ship labels")
+        page.locator(".pool-library h2").hover()
+        expect(sidebar.locator(".pool-row-tools")).to_be_hidden()
+        expect(page.locator(".pool-list-item[data-active=true] .pool-quick-edit")).to_be_visible()
+        before = sidebar.bounding_box()
+        counts = sidebar.locator(".pool-row-count")
+        count_left = counts.bounding_box()["x"]
+        sidebar.hover()
+        expect(sidebar.locator(".pool-links")).to_be_visible()
+        assert sidebar.bounding_box() == before
+        assert abs(counts.bounding_box()["x"] - count_left) < 1
+        page.locator(".pool-library h2").hover()
+        expect(sidebar.locator(".pool-row-tools")).to_be_hidden()
+        page.get_by_label("Find a pool").press("Tab")
+        while not sidebar.locator(".pool-row").evaluate("el => el === document.activeElement"):
+            if not page.locator(".pool-list-item :focus").count():
+                raise AssertionError("Keyboard navigation skipped Shipments")
+            page.keyboard.press("Tab")
+        expect(sidebar.locator(".pool-quick-edit")).to_be_visible()
+        sidebar.locator(".pool-row").click(button="right")
+        menu = page.locator(".pool-context-menu")
+        expect(menu).to_contain_text("Ship labels")
+        menu.get_by_text("Edit pool").click()
+        expect(page.locator("input[name=name]")).to_have_value("Shipments")
+        page.locator("input[name=name]").fill("Renamed")
+        expect(page.get_by_role("status")).to_contain_text("Ship labels")
+        click("Cancel")
+        sidebar.hover()
+        click("Edit pool Shipments")
+        expect(page.locator("input[name=name]")).to_have_value("Shipments")
+        page.locator("input[name=description]").fill("Edited from the sidebar")
+        page.get_by_role("dialog").get_by_role("button", name="Save", exact=True).click()
+        expect(sidebar.locator(".pool-row")).to_have_attribute("title", "Shipments · Use once · Edited from the sidebar · Linked workflows · 1")
+        assert db.get_pool("Shipments")["description"] == "Edited from the sidebar"
+        expect(grid).to_have_attribute("aria-label", "Wide grid")
+        click("Filter by date")
+        click("Updated at")
+        page.get_by_label("Start date", exact=True).fill("2026-02-01")
+        page.get_by_label("End date", exact=True).fill("2026-02-01")
+        page.get_by_label("Start time", exact=True).fill("23:59")
+        page.get_by_label("End time", exact=True).fill("23:59")
+        click("Apply filter")
+        expect(grid.locator("tbody tr")).to_have_count(1)
+        expect(grid.locator("tbody tr")).to_contain_text("R71 item")
+        click("Export data")
+        expect(page.get_by_role("button", name="Current results · 1")).to_have_attribute("aria-pressed", "true")
+        with page.expect_download() as download:
+            click("Download")
+        records = read_xlsx(str(download.value.path()))
+        assert len(records) == 1 and records[0]["Updated at"] == "2026-02-01 23:59:59"
+        click("Filter by date")
+        click("Consumed at")
+        click("Apply filter")
+        expect(grid.locator("tbody tr")).to_have_count(0)
+        click("Export data")
+        expect(page.get_by_role("button", name="Download", exact=True)).to_be_disabled()
+        click("All rows · 80")
+        click("JSON")
+        with page.expect_download() as download:
+            click("Download")
+        assert len(json.loads(download.value.path().read_text(encoding="utf-8"))) == 80
+        click("Clear dates")
         grid.locator("tbody tr").nth(39).wait_for()
         wrap = page.locator(".pool-table-wrap")
         wrap.evaluate("el => { el.scrollTop = 500; el.scrollLeft = 210 }")
@@ -227,6 +335,21 @@ def check():
         page.get_by_role("dialog").wait_for()
         expect(page.locator(".pool-col-menu")).to_have_count(0)
         page.keyboard.press("Escape")
+        click("Columns")
+        page.locator(".pool-col-menu").get_by_text("Updated at", exact=True).click()
+        page.keyboard.press("Escape")
+        expect(grid.locator("tbody tr").first.locator(".pool-time")).to_have_text("2026-02-02 00:00:00")
+        sidebar.hover()
+        sidebar.locator(".pool-links").click()
+        menu.get_by_text("Export entire table").click()
+        click("JSON")
+        with page.expect_download() as download:
+            click("Download")
+        assert download.value.suggested_filename == "Shipments.json"
+        sidebar.hover()
+        sidebar.locator(".pool-links").click()
+        menu.get_by_text("Ship labels").click()
+        page.locator(f'[data-step-id="{workflow.steps[0].id}"]').first.wait_for()
 
         # Exercise the real history API with tied timestamps and an older match.
         old = db.create_run("inventory", "Older record", "manual", 1, {"large": "payload"})
@@ -259,6 +382,24 @@ def check():
         expect(entries).to_have_count(1)
         page.get_by_label("Run date").fill("2026-01-01")
         page.get_by_text("No matching runs", exact=True).wait_for()
+
+        # Touch-generated hover must not put a workflow button under the first tap.
+        touch = browser.new_page(has_touch=True, locale="en-US", viewport={"width": 1320, "height": 850})
+        touch.set_default_timeout(5000)
+        touch.route("**/*", route)
+        touch.route_web_socket("**/*", lambda ws: None)
+        touch.goto("http://studio.invalid/")
+        touch.get_by_role("button", name="More tools", exact=True).tap()
+        touch.get_by_role("button", name="Data pools", exact=True).tap()
+        touch.locator(".pool-row").filter(has_text="Wide grid").tap()
+        target = touch.locator(".pool-list-item").filter(has_text="Shipments")
+        expect(target.locator(".pool-linked-dot")).to_be_visible()
+        expect(target.locator(".pool-row-tools")).to_be_hidden()
+        target.locator(".pool-row").tap()
+        expect(target).to_have_attribute("data-active", "true")
+        expect(target.locator(".pool-links")).to_be_visible()
+        target.locator(".pool-quick-edit").tap()
+        expect(touch.locator("input[name=name]")).to_have_value("Shipments")
         assert not errors, errors
         browser.close()
     print("Multitable browser smoke test passed!")

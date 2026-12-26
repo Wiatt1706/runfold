@@ -80,7 +80,8 @@ export function useBoundText(
       const loc = findStepLocation(workflow.steps, step.id)
       if (!loc) return
       const read = createNewStep('pool_pop')
-      read.params = {...read.params, pool_name: source, save_to: expr.slice(2, -2).split('.')[0]}
+      const matched = fields.pools.find(pl => pl.name === source || pl.id === source)
+      read.params = {...read.params, pool_id: matched?.id || '', pool_name: matched?.name || source, save_to: expr.slice(2, -2).split('.')[0]}
       const updated = updateStepInTree(workflow.steps, step.id, s => ({...s, params:{...s.params, text: value}}))
       onLink(insertStepAtLocation(updated, loc.parentId, loc.branch, read, loc.index), step.id)
     } else {

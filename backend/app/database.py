@@ -77,7 +77,7 @@ class Database(
             # Repository helpers use this connection directly. Calling the public
             # create methods here would commit the first object independently.
             return {
-                "table": {"id": self._insert_pool(conn, pool), "name": pool.name} if pool else None,
+                "table": {"id": self._insert_pool(conn, pool, schema="pools"), "name": pool.name} if pool else None,
                 "workflow": {"id": self._insert_workflow(conn, workflow), "name": workflow.name} if workflow else None,
             }
 

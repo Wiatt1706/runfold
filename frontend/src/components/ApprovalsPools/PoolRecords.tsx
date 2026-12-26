@@ -8,6 +8,8 @@ import { PasteRecords, type NewRows } from './PasteRecords'
 import { OpsDialog } from '../Operations'
 import { FIELD_TYPE_META } from './TableModals'
 import { ChoiceLabel, computedText, isChoice, LookupLabel, lookupSource, PoolPicker, useLinkPreview } from './PoolPicker'
+import { timeKeys, times } from './PoolDates'
+import type { PoolTimestamp } from '../../api/client'
 
 function keysOf(value: unknown) {
   return value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value) : []
@@ -24,7 +26,7 @@ function objectValue(item: DataPoolItem): Record<string, any> | null {
   return item.value && typeof item.value === 'object' && !Array.isArray(item.value) ? item.value : null
 }
 
-type ColumnLayout = { widths: Record<string, number>; hidden: string[] }
+type ColumnLayout = { widths: Record<string, number>; hidden: string[]; timestamps?: PoolTimestamp[] }
 
 type ColumnDef = { id: string; key: string; name: string; field?: DataField }
 
@@ -78,7 +80,7 @@ function readColumnLayout(poolId: string): ColumnLayout {
     const raw = localStorage.getItem(COLUMN_LAYOUT_PREFIX + poolId)
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ColumnLayout>
-      return { widths: parsed.widths || {}, hidden: parsed.hidden || [] }
+      return { widths: parsed.widths || {}, hidden: parsed.hidden || [], timestamps: parsed.timestamps || [] }
     }
   } catch { /* storage may be unavailable */ }
   return { widths: {}, hidden: [] }
@@ -312,7 +314,8 @@ export function PoolRecords({
       setRawDraft('')
     }
   }, [rawDraft, hasSchema, pool.fields, pool.primary_field_id])
-  const sideWidth = 36 + 46 + 96 + 38
+  const timestamps = timeKeys.filter(key => layout.timestamps?.includes(key))
+  const sideWidth = 36 + 46 + 96 + 38 + 165 * timestamps.length
   const { schemaFields, visibleFields, colDefs, widths } = useMemo(() => {
     const schemaFields = (pool.fields || []).filter(f => !view?.hidden_fields?.includes(f.id))
     const shown = schemaFields.filter(f => !layout.hidden.includes(f.id))
@@ -321,7 +324,7 @@ export function PoolRecords({
       ? visibleFields.map(fieldColumn)
       : sharedFields(rows).map(k => ({ id: k, key: k, name: k }))
     return { schemaFields, visibleFields, colDefs, widths: sizeColumns(colDefs, rows, layout, width - sideWidth) }
-  }, [pool.fields, hasSchema, view?.hidden_fields, rows, layout, width])
+  }, [pool.fields, hasSchema, view?.hidden_fields, rows, layout, width, sideWidth])
   const gridWidth = sideWidth + (colDefs.length ? widths.reduce((a, b) => a + b, 0) : Math.max(144, width - sideWidth))
   const all = rows.length > 0 && rows.every(i => selected.includes(i.id))
   const draftCols = colDefs.filter(col => isEditableField(col.field))
@@ -635,6 +638,7 @@ export function PoolRecords({
           <col style={{ width: 36 }} />
           <col style={{ width: 46 }} />
           {colDefs.length ? colDefs.map((col, i) => <col key={col.id} style={{ width: widths[i] }} />) : <col />}
+          {timestamps.map(key => <col key={key} style={{ width: 165 }} />)}
           <col style={{ width: 96 }} />
           <col style={{ width: 38 }} />
         </colgroup>
@@ -669,6 +673,15 @@ export function PoolRecords({
               </div>
             </th>
           })}
+          {timestamps.map(key => {
+            const field = 'system:' + key
+            const direction = sort?.field === field ? sort.direction : undefined
+            const Icon = direction === 'asc' ? ArrowUp : direction === 'desc' ? ArrowDown : ArrowUpDown
+            return <th key={key} className="pool-heading" aria-sort={direction ? direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
+              <button type="button" className="pool-col-head" onClick={() => onSort(direction === 'desc' ? undefined :
+                { field, direction: direction ? 'desc' : 'asc' })}><Icon />{times[key]}</button>
+            </th>
+          })}
           <th className="pool-status-cell">{t('状态', 'Status')}</th>
           <th className="pool-actions">
             <Popover.Root>
@@ -679,6 +692,19 @@ export function PoolRecords({
                 <Popover.Content className="ops-ui pool-menu pool-col-menu" sideOffset={6} align="end"
                   onCloseAutoFocus={event => event.preventDefault()}>
                   <Popover.Close asChild><button className="ghost" onClick={onAddField}><Plus />{addLabel}</button></Popover.Close>
+                  <small className="px-2 py-1">{t('系统字段', 'System fields')}</small>
+                  {timeKeys.map(key => {
+                    const visible = timestamps.includes(key)
+                    return <button key={key} type="button" className="ghost" aria-pressed={visible}
+                      onClick={() => {
+                        if (sort?.field === 'system:' + key) onSort(undefined)
+                        setLayout(current => ({ ...current, timestamps: visible
+                          ? timestamps.filter(k => k !== key) : [...timestamps, key] }))
+                      }}>
+                      <span className="pool-col-check">{visible && <Check />}</span>
+                      <span>{times[key]}</span>
+                    </button>
+                  })}
                   <small className="px-2 py-1">{t('显示列', 'Visible columns')}</small>
                   {schemaFields.map(f => {
                     const visible = visibleFields.includes(f)
@@ -721,6 +747,7 @@ export function PoolRecords({
                   {renderRaw(item, index)}
                 </td>
               )}
+              {timestamps.map(key => <td className="pool-time" key={key}>{item[key] || '—'}</td>)}
               <td className="pool-status-cell">
                 <button type="button" disabled={busy} data-status={item.status}
                   onClick={() => locked ? inspect(item) : onPatchRow(item.id, { status: item.status === 'available' ? 'consumed' : 'available' })}
@@ -752,6 +779,7 @@ export function PoolRecords({
                   placeholder={t('输入或粘贴，回车新增', 'Type or paste, then press Enter')}
                   onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitDraft() }} />
               </td>}
+            {timestamps.map(key => <td className="pool-time" key={key}>—</td>)}
             <td className="pool-status-cell">
               <button type="button" className="ghost" disabled={!canSave || submitting || busy} onClick={() => void submitDraft()}>
                 <Check />{t('保存', 'Save')}
@@ -843,9 +871,11 @@ export function RecordDrawer({ pool, record, busy, close, copy, remove, save, pa
       <div className="ops-body stack scroll" onKeyDown={e => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing && dirty && !locked && !busy) submit()
       }}>
-        {!isNew && <small>{poolStates[record.status]} · {record.created_at}</small>}
+        {!isNew && <dl className="pool-timestamps">{timeKeys.map(key => (
+          <div key={key}><dt>{times[key]}</dt><dd>{record[key] || '—'}</dd></div>
+        ))}</dl>}
         {locked && record.status === 'consumed' && <small>{t('在表格中切换为可用后即可编辑。', 'Set the record to Available in the table to edit it.')}</small>}
-        {record.consumed_at && <p>{record.consumed_at} · {record.consumed_by_run_id}</p>}
+        {record.consumed_by_run_id && <p>{t('运行 ID', 'Run ID')} · {record.consumed_by_run_id}</p>}
         {isPoolRowLocked(record) && (
           <div className={'note break-all ' + (record.status === 'review' ? 'warn' : 'info')}>
             <strong>{record.status === 'review'

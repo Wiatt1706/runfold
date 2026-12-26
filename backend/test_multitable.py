@@ -12,6 +12,7 @@ from app.api import pools as pools_api
 from app.core.code_sync import python_to_steps, steps_to_python
 from app.core.runner import WorkflowRunner
 from app.core.script_sdk import ExecutionContext
+from app.core.xlsx_engine import read_xlsx
 from app.models import (
     DataFieldCreate,
     DataPoolCreate,
@@ -19,6 +20,7 @@ from app.models import (
     ViewFilterRule,
     ViewSortRule,
     WorkflowSettings,
+    WorkflowCreate,
     WorkflowStep,
 )
 
@@ -281,3 +283,115 @@ class MultiTableTests(unittest.TestCase):
         self.assertEqual([r["seq"] for r in page], list(range(41, 81)))
         self.assertEqual(self.db.get_link_options(pid, "customer 345")[0]["seq"], 345)
         self.assertEqual(self.db.get_link_options(pid, "#345")[0]["seq"], 345)
+
+    def test_pool_exports_preserve_links_and_never_resolve_vault_values(self):
+        app = FastAPI()
+        app.include_router(pools_api.router)
+        self.db.upsert_variable("login", "not-in-the-file", is_secret=True)
+        pid = self.db.create_table_template("account_proxy")["primary_id"]
+        row = self.db.get_pool(pid)["items"][0]
+        self.db.patch_pool_row(pid, row["id"], cells={"登录密码": "login", "备注": "=1+2"})
+        with patch.object(pools_api, "db", self.db), TestClient(app) as client:
+            url = f"/api/pools/{pid}/export"
+            selection = {"item_ids": [row["id"]]}
+            result = client.post(url, json={"format": "json", **selection})
+            self.assertEqual(result.json(), [dict(row["value"], 登录密码="login", 备注="=1+2")])
+            self.assertIn("attachment", result.headers["content-disposition"])
+            result = client.post(url, json={"format": "xlsx", **selection})
+            self.assertEqual(result.status_code, 200)
+            path = Path(self.enterContext(TemporaryDirectory())) / "result.xlsx"
+            path.write_bytes(result.content)
+            records = read_xlsx(str(path))
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["登录密码"], "login")
+            self.assertEqual(records[0]["绑定代理"], "美西节点-01")
+            self.assertEqual(records[0]["代理IP(引用)"], "198.51.100.11")
+            self.assertEqual(records[0]["备注"], "=1+2")
+            self.assertEqual(records[0]["队列状态"], "可用")
+            self.assertNotIn("not-in-the-file", str(records))
+            self.assertEqual(client.post(url, json={"format": "xlsx", "item_ids": ["gone"]}).status_code, 409)
+            self.assertEqual(client.post(url, json={"format": "json", "item_ids": []}).status_code, 422)
+            self.assertEqual(client.post(url, json={"format": "json", "view_id": "gone"}).status_code, 409)
+
+    def test_export_spans_pages_and_respects_view_search_sort_and_status(self):
+        app = FastAPI()
+        app.include_router(pools_api.router)
+        values = [{"Index": i, "Group": "blue" if i % 2 else "orange", "nested": {"count": i}} for i in range(150)]
+        pool = self.db.create_pool(DataPoolCreate(name="测试/表", initial_items=values))
+        pid = pool["id"]
+        view = self.db.create_pool_view(pid, DataViewCreate(name="Blue", filters=[
+            ViewFilterRule(field="Group", op="eq", value="blue"),
+        ]))
+        self.db.patch_pool_row(pid, pool["items"][1]["id"], status="consumed")
+        with patch.object(pools_api, "db", self.db), TestClient(app) as client:
+            url = f"/api/pools/{pid}/export"
+            result = client.post(url, json={
+                "format": "json", "status": "available", "query": "nested", "view_id": view["id"],
+                "sort_field": pool["fields"][0]["id"], "direction": "desc",
+            })
+            self.assertEqual(result.json(), values[3::2][::-1])
+            self.assertEqual(len(client.post(url, json={"format": "json"}).json()), 150)
+            self.assertEqual(self.db.get_pool(pid)["consumed_count"], 1)
+
+    def test_date_filters_share_inclusive_boundaries_with_exports(self):
+        app = FastAPI()
+        app.include_router(pools_api.router)
+        pool = self.db.create_pool(DataPoolCreate(name="Calendar", initial_items=[f"row {n}" for n in range(60)]))
+        pid = pool["id"]
+        from app.storage.pool_engine import iso_to_ms, pool_table_name
+        tbl = pool_table_name(pid)
+        with self.db._pool_tx() as conn:
+            conn.execute(f"""UPDATE {tbl} SET
+                created_at = CASE WHEN rid = 1 THEN ?
+                                  WHEN rid = 60 THEN ?
+                                  WHEN rid = 59 THEN ?
+                                  ELSE ? END,
+                updated_at = CASE WHEN rid = 1 THEN 0 ELSE ? END,
+                consumed_at = CASE WHEN rid = 5 THEN ? END""", (
+                iso_to_ms("2026-01-09 23:59:59"),
+                iso_to_ms("2026-01-11 00:00:00"),
+                iso_to_ms("2026-01-10 23:59:59"),
+                iso_to_ms("2026-01-10 00:00:00"),
+                iso_to_ms("2026-01-11 09:00:00"),
+                iso_to_ms("2026-01-10 12:00:00"),
+            ))
+        url = f"/api/pools/{pid}"
+        with patch.object(pools_api, "db", self.db), TestClient(app) as client:
+            filters = dict(date_field="created_at", date_from="2026-01-10", date_to="2026-01-10",
+                           sort_field="system:created_at", direction="desc")
+            page = client.get(url, params={**filters, "page": 1}).json()
+            self.assertEqual((page["matches"], page["pages"], page["items"][0]["seq"]), (58, 2, 59))
+            rows = client.post(url + "/export", json={**filters, "format": "json"}).json()
+            self.assertEqual(rows, ["row 58"] + [f"row {n}" for n in range(1, 58)])
+            result = client.post(url + "/export", json={**filters, "format": "xlsx"})
+            path = Path(self.enterContext(TemporaryDirectory())) / "dates.xlsx"
+            path.write_bytes(result.content)
+            excel = read_xlsx(str(path))
+            self.assertEqual([row["数据内容"] for row in excel], rows)
+            self.assertEqual(excel[0]["创建时间"], "2026-01-10 23:59:59")
+            minute = {**filters, "time_from": "23:59", "time_to": "23:59"}
+            self.assertEqual(client.get(url, params={**minute, "page": 1}).json()["matches"], 1)
+            self.assertEqual(client.post(url + "/export", json={**minute, "format": "json"}).json(), ["row 58"])
+            for field, seq in [("consumed_at", 5), ("updated_at", 1)]:
+                response = client.get(url, params={"date_field": field, "date_to": "2026-01-10", "page": 1}).json()
+                self.assertEqual([item["seq"] for item in response["items"]], [seq])
+            for bad in ({"date_field": "id"}, {"date_from": "2026-02-30"}, {"time_to": "09:15"},
+                        {**filters, "time_from": "11:01", "time_to": "11:00"}, {**filters, "time_to": "24:45"},
+                        {"date_from": "2026-01-11", "date_to": "2026-01-10"}):
+                self.assertEqual(client.get(url, params=bad).status_code, 422)
+                self.assertEqual(client.post(url + "/export", json={"format": "json", **bad}).status_code, 422)
+
+    def test_direct_pool_bindings(self):
+        from app.core.pool_bindings import pool_bindings
+        nested = self.db.create_workflow(WorkflowCreate(name="Dispatch", steps=[
+            WorkflowStep(type="if", children=[WorkflowStep(type="pool_push", params={"pool_name": "Orders"})],
+                         else_children=[WorkflowStep(type="loop", params={"loop_mode": "data_pool", "pool_name": "pool_1"})]),
+            WorkflowStep(type="pool_find", params={"pool_name": "Orders"}),
+            WorkflowStep(type="loop", params={"loop_mode": "times", "pool_name": "ignored"}),
+            WorkflowStep(type="python_script", params={"code": "ctx.pool.remaining('Pending')"}),
+        ]))
+        script = self.db.create_workflow(WorkflowCreate(name="Sync", mode="script", script_code=(
+            "# ctx.pool.pop('ignore')\nctx.pool.pop(var)\nfor row in ctx.iter_pool(pool_name='Orders'):\n    pass"
+        )))
+        self.assertEqual([w["refs"] for w in pool_bindings([nested, script])],
+                         [["Orders", "Pending", "pool_1"], ["Orders"]])

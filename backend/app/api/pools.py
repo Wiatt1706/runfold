@@ -2,15 +2,18 @@ from __future__ import annotations
 import csv
 import io
 import json
-from fastapi import Body
+from datetime import date
+from urllib.parse import quote
 from typing import Any, Literal
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Query, Response
 
 from pydantic import BaseModel, Field
 
 from app.api.chat import chat_response
 from app.core.ai_architect import generate_tables_with_ai
 from app.core.ai_bridge import AIBridge, MissingModelConfig
+from app.core.pool_export import pool_excel
+from app.core.pool_bindings import pool_bindings
 from app.core.runner import broadcaster
 from app.database import db
 from app.storage.pool_claims import ClaimConflict
@@ -99,15 +102,101 @@ def list_pools():
     return db.list_pools()
 
 
+@router.get("/usage/workflows")
+def workflow_bindings():
+    return pool_bindings(db.list_workflows())
+
+
+@router.get("/storage/stats")
+def pool_storage_stats():
+    return db.get_pool_storage_stats()
+
+
+_CLOCK = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class PoolQuery(BaseModel):
+    query: str = ""
+    status: Literal["", "available", "consumed", "claimed", "review"] = ""
+    view_id: str = ""
+    sort_field: str = ""
+    direction: Literal["asc", "desc"] = "asc"
+    date_field: Literal["created_at", "updated_at", "consumed_at"] = "created_at"
+    date_from: date | None = None
+    date_to: date | None = None
+    time_from: str | None = Field(default=None, pattern=_CLOCK)
+    time_to: str | None = Field(default=None, pattern=_CLOCK)
+
+    def read(
+        self,
+        pool_id: str,
+        *,
+        page: int | None = None,
+        cursor_rid: int | None = None,
+        item_ids: list[str] | None = None,
+    ):
+        if (self.time_from and not self.date_from) or (self.time_to and not self.date_to):
+            raise HTTPException(422, "请填写对应日期 / A time requires a date")
+        start = f"{self.date_from} {self.time_from or '00:00'}" if self.date_from else None
+        end = f"{self.date_to} {self.time_to or '23:59'}" if self.date_to else None
+        if start and end and start > end:
+            raise HTTPException(422, "结束时间不能早于开始时间 / End time precedes start time")
+        pool = db.get_pool(pool_id, page=page, cursor_rid=cursor_rid, item_ids=item_ids, query=self.query, status=self.status,
+                           view_id=self.view_id, sort_field=self.sort_field, direction=self.direction,
+                           date_field=self.date_field, date_from=start, date_to=end)
+        if not pool:
+            raise HTTPException(404, "数据池不存在 / Pool not found")
+        return pool
+
+
+class PoolPage(PoolQuery):
+    page: int | None = None
+    cursor_rid: int | None = None
+
+
 @router.get("/{pool_id}")
-def get_pool(pool_id: str, page: int | None = None, query: str = "",
-             status: Literal["", "available", "consumed", "claimed", "review"] = "", view_id: str = "",
-             sort_field: str = "", direction: Literal["asc", "desc"] = "asc"):
-    p = db.get_pool(pool_id, page=page, query=query, status=status, view_id=view_id,
-                    sort_field=sort_field, direction=direction)
-    if not p:
-        raise HTTPException(status_code=404, detail="配置数据池不存在")
-    return p
+def get_pool(pool_id: str, params: PoolPage = Query()):
+    return params.read(pool_id, page=params.page, cursor_rid=params.cursor_rid)
+
+
+@router.post("/{pool_id}/fts")
+def toggle_pool_fts(pool_id: str, enabled: bool = Body(embed=True)):
+    try:
+        pool = db.toggle_pool_fts(pool_id, enabled)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    broadcaster.emit("pool_updated", {"pool_id": pool["id"], "name": pool["name"]})
+    return pool
+
+
+class PoolExport(PoolQuery):
+    format: Literal["xlsx", "json"]
+    item_ids: list[str] | None = Field(default=None, min_length=1, max_length=50)
+    language: Literal["zh", "en"] = "zh"
+
+
+@router.post("/{pool_id}/export")
+def export_pool(pool_id: str, data: PoolExport):
+    pool = data.read(pool_id, item_ids=data.item_ids)
+    if data.view_id and not any(v["id"] == data.view_id for v in pool["views"]):
+        raise HTTPException(409, "视图已变更，请刷新 / View changed. Refresh and try again.")
+    items = pool["items"]
+    if data.item_ids and len(items) != len(set(data.item_ids)):
+        raise HTTPException(409, "所选记录已变更，请刷新 / Selection changed. Refresh and try again.")
+    try:
+        if data.format == "json":
+            content = json.dumps([item["value"] for item in items], ensure_ascii=False, indent=2, allow_nan=False).encode()
+            mime = "application/json"
+        else:
+            content = pool_excel(pool, english=data.language == "en")
+            mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    filename = quote(pool["name"], safe="") + "." + data.format
+    return Response(content, media_type=mime, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+        "Cache-Control": "no-store",
+    })
 
 
 @router.post("")
@@ -132,7 +221,14 @@ def update_pool(pool_id: str, data: DataPoolUpdate, summary: bool = False):
         raise HTTPException(409, str(exc)) from exc
     if not pool:
         raise HTTPException(status_code=404, detail="配置数据池不存在")
-    broadcaster.emit("pool_updated", {"pool_id": pool["id"], "name": pool["name"]})
+    broadcaster.emit(
+        "pool_updated",
+        {
+            "pool_id": pool["id"],
+            "name": pool["name"],
+            "synced_workflows": pool.get("synced_workflows", 0),
+        },
+    )
     return pool
 
 

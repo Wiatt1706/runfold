@@ -409,6 +409,7 @@ export default function DesktopStudioApp() {
                   )}
                   {activeTab === 'pools' && (
                     <PoolsView
+                      onOpenWorkflow={id => { setSelectedWorkflowId(id); setActiveTab('editor') }}
                       approvals={rt.approvals}
                       activeRuns={activeRuns}
                       pools={rt.pools}
